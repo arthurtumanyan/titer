@@ -1,0 +1,10 @@
+# The data source of the titer dashboard: the Prometheus of titer-monitoring, at PROMETHEUS_LISTEN of
+# titer-monitoring.conf.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: $TITER_PROMETHEUS_URL
+    isDefault: true

@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The removal takes the login prometheus that titer-monitoring enable added out of titer's admin_users (only that
+# one), stops Prometheus and Grafana of titer-monitoring and takes the target out of the boot (dh_installsystemd
+# --no-start adds no stop; titer-monitoring enable started them); an upgrade restarts them in postinst.
+set -e
+
+if [ "$1" = remove ]; then
+    titer-monitoring remove-login || true
+fi
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop titer-monitoring.target titer-prometheus.service titer-grafana.service > /dev/null || true
+    deb-systemd-helper disable titer-monitoring.target > /dev/null || true
+fi
+
+#DEBHELPER#
+exit 0

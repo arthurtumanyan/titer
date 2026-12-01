@@ -1,0 +1,11 @@
+# what docker build (packaging/container/Dockerfile) does not need from the source tree
+.git
+build
+titer
+access.log
+debian/titer
+debian/.debhelper
+**/__pycache__
+**/*.o
+packaging/monitoring/.env
+packaging/monitoring/titer.password

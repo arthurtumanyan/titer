@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The user titer stays after a purge (as Debian policy suggests for system users); the state and
+# log directories are removed.
+set -e
+
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/titer /var/log/titer
+fi
+
+#DEBHELPER#
+exit 0

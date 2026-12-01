@@ -1,0 +1,3 @@
+# hosts format: IP NAME (as in /etc/hosts and common block lists); the address is ignored.
+0.0.0.0 ads.example
+0.0.0.0 tracker.example

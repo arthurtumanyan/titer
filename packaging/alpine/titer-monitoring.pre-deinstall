@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# the login prometheus that titer-monitoring enable added leaves titer's admin_users (only that one)
+titer-monitoring remove-login > /dev/null 2>&1
+# running services of titer-monitoring are stopped and left out of the runlevels before their scripts are removed
+for s in titer-prometheus titer-grafana; do
+	if [ -e /run/openrc/softlevel ] && rc-service --exists "$s" && rc-service "$s" status > /dev/null 2>&1; then
+		rc-service "$s" stop
+	fi
+	rc-update del "$s" default > /dev/null 2>&1
+done
+exit 0

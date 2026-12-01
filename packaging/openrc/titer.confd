@@ -1,0 +1,14 @@
+# Settings for /etc/init.d/titer (docs/INSTALL.md "Alpine").
+
+# the configuration; it has to contain "pid_file /run/titer/titer.pid"
+#TITER_CONF="/etc/titer/titer.conf"
+
+# the user titer runs as
+#TITER_USER="titer"
+
+# ambient capabilities: ^cap_net_bind_service for ports below 1024; tproxy listeners, keep_client_ip
+# and mark rules also need ^cap_net_admin, dev rules ^cap_net_raw (comma-separated)
+#TITER_CAPABILITIES="^cap_net_bind_service"
+
+# seconds a stop waits for titer to end before SIGKILL
+#TITER_STOP_TIMEOUT=60

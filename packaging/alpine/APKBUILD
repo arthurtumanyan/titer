@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Alpine Linux package (docs/INSTALL.md "Alpine"); built by "make apk" and packaging/docker-test.sh.
+# titer provides titer-bin; titer-openrc and titer-monitoring need titer-bin, titer-doc comes with it.
+pkgname=titer
+pkgver=1.0.0
+pkgrel=0
+pkgdesc="Hostname-aware traffic router that never decrypts"
+url="https://titer.network"
+arch="all"
+# titer's licence (LICENSE)
+license="AGPL-3.0-only"
+makedepends="bash linux-headers"
+checkdepends="coreutils procps-ng python3 py3-yaml util-linux"
+install="$pkgname.pre-install $pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall
+	$pkgname-openrc.pre-deinstall
+	$pkgname-monitoring.pre-install $pkgname-monitoring.post-upgrade $pkgname-monitoring.pre-deinstall"
+pkgusers="titer"
+pkggroups="titer"
+provides="$pkgname-bin=$pkgver-r$pkgrel"
+# titer-monitoring before titer-openrc, which would take its OpenRC scripts
+subpackages="$pkgname-doc $pkgname-monitoring:monitoring:noarch $pkgname-openrc"
+source="$pkgname-$pkgver.tar.gz"
+
+build() {
+	make CFLAGS="$CFLAGS -O2" LDFLAGS="$LDFLAGS" titer
+}
+
+check() {
+	TITER_TEST_NO_TIMING=1 make CFLAGS="$CFLAGS -O2" LDFLAGS="$LDFLAGS" test
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr SBINDIR=/usr/sbin MANDIR=/usr/share/man DOCDIR=/usr/share/doc/$pkgname \
+		install install-config install-doc install-openrc install-monitoring install-monitoring-openrc
+	# the licence and the third-party notices stay with the program (the documentation goes to titer-doc)
+	make DESTDIR="$pkgdir" LICENSEDIR=/usr/share/licenses/$pkgname install-licences
+}
+
+# Prometheus and Grafana for titer, started by titer-monitoring enable (docs/INSTALL.md "titer-monitoring")
+monitoring() {
+	pkgdesc="Prometheus and Grafana for titer, started on request"
+	license="AGPL-3.0-only"
+	depends="$pkgname-bin prometheus grafana"
+	amove usr/sbin/titer-monitoring usr/share/titer-monitoring etc/titer-monitoring \
+		etc/init.d/titer-prometheus etc/init.d/titer-grafana
+	install -D -m 644 "$builddir"/LICENSE "$subpkgdir"/usr/share/licenses/$subpkgname/LICENSE
+}
+
+# the manual pages and the guides
+doc() {
+	default_doc
+	pkgdesc="Manual pages, guides and handbook of titer"
+	install_if="docs $pkgname-bin=$pkgver-r$pkgrel"
+	# the licence and the third-party notices go with the guides
+	make -C "$builddir" DESTDIR="$subpkgdir" LICENSEDIR=/usr/share/licenses/$subpkgname install-licences
+}
+
+# the OpenRC script. It needs titer: apk removes titer-openrc, whose pre-deinstall stops the service, before the
+# program, and "apk del titer" alone leaves no running service without its program
+openrc() {
+	default_openrc
+	pkgdesc="OpenRC script of titer"
+	depends="$pkgname-bin"
+	install_if="openrc $pkgname-bin=$pkgver-r$pkgrel"
+}

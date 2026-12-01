@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="320" viewBox="0 0 800 320" font-family="DejaVu Sans, Arial, sans-serif">
+<title>A client&#x27;s TCP connection to port 80 or 443 and its UDP to port 443 arrive on eth1 unchanged; the mangle prerouting chain hands TCP to titer&#x27;s tproxy listener on 9443 and UDP to its quic listener on 4433 and sets mark 1; the rule fwmark 1 lookup 100 and the route local 0.0.0.0/0 dev lo of table 100 deliver the marked packets to titer&#x27;s sockets; titer connects from the client&#x27;s address with keep_client_ip, and the server&#x27;s answers to it are marked by socket transparent 1 and delivered to titer the same way</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+<rect width="800" height="320" fill="#fff"/>
+<rect x="10" y="60" width="130" height="70" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="75" y="93" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">client</text>
+<text x="75" y="107" font-size="9.5" text-anchor="middle" fill="#333">192.168.1.20</text>
+<rect x="180" y="20" width="300" height="150" rx="5" fill="#fff" stroke="#333"/>
+<text x="330" y="93" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111"></text>
+<text x="330" y="107" font-size="10" text-anchor="middle" fill="#333"></text>
+<text x="330" y="40" font-size="9.5" font-weight="bold" text-anchor="middle">table inet titer, chain prerouting (mangle)</text>
+<text x="330" y="60" font-size="9.5" text-anchor="middle">socket transparent 1: mark 1 (answers to titer)</text>
+<text x="330" y="80" font-size="9.5" text-anchor="middle">iifname eth1 tcp dport {80,443}</text>
+<text x="330" y="94" font-size="9.5" text-anchor="middle">tproxy to :9443, mark 1</text>
+<text x="330" y="114" font-size="9.5" text-anchor="middle">iifname eth1 udp dport 443</text>
+<text x="330" y="128" font-size="9.5" text-anchor="middle">tproxy to :4433, mark 1</text>
+<text x="330" y="152" font-size="9.5" text-anchor="middle">nothing rewritten: no NAT</text>
+<rect x="180" y="200" width="300" height="60" rx="5" fill="#fff" stroke="#333"/>
+<text x="330" y="228" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">ip rule fwmark 1 lookup 100</text>
+<text x="330" y="242" font-size="9" text-anchor="middle" fill="#333">table 100: local 0.0.0.0/0 dev lo, local ::/0 dev lo</text>
+<line x1="140" y1="95" x2="178" y2="95" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<line x1="330" y1="170" x2="330" y2="198" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<rect x="530" y="40" width="140" height="56" rx="5" fill="#dbe9f6" stroke="#333"/>
+<text x="600" y="66" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">tproxy :9443</text>
+<text x="600" y="80" font-size="9.5" text-anchor="middle" fill="#333">keep_client_ip</text>
+<rect x="530" y="120" width="140" height="56" rx="5" fill="#dbe9f6" stroke="#333"/>
+<text x="600" y="146" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">quic :4433</text>
+<text x="600" y="160" font-size="9" text-anchor="middle" fill="#333">name from the Initials</text>
+<path d="M480,230 L510,230 L510,68 L528,68" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<path d="M510,148 L528,148" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<rect x="700" y="60" width="90" height="100" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="745" y="108" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">server</text>
+<text x="745" y="122" font-size="8.5" text-anchor="middle" fill="#333">sees 192.168.1.20</text>
+<line x1="670" y1="68" x2="698" y2="90" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<line x1="670" y1="148" x2="698" y2="130" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="400" y="300" font-size="10" text-anchor="middle">CAP_NET_ADMIN for tproxy and quic listeners and for keep_client_ip (a systemd drop-in)</text>
+</svg>

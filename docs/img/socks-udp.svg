@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="501" viewBox="0 0 800 501" font-family="DejaVu Sans, Arial, sans-serif">
+<title>A SOCKS5 client offers the user/password method, sends its login, then CONNECT www.example.com:443, and titer reads the TLS hello inside the tunnel and applies the rules; for UDP the client sends UDP ASSOCIATE, titer answers with a relay address, and each datagram&#x27;s destination is decided once as proto udp and relayed from a socket of titer&#x27;s own</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+<rect width="800" height="501" fill="#fff"/>
+<rect x="10" y="10" width="118" height="40" rx="6" fill="#f2f2f2" stroke="#333"/>
+<text x="69" y="28" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">Client</text>
+<text x="69" y="42" font-size="10" text-anchor="middle" fill="#333">curl, Firefox, an app</text>
+<rect x="341" y="10" width="118" height="40" rx="6" fill="#dbe9f6" stroke="#333"/>
+<text x="400" y="28" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">titer</text>
+<text x="400" y="42" font-size="10" text-anchor="middle" fill="#333">socks :1080</text>
+<rect x="672" y="10" width="118" height="40" rx="6" fill="#f2f2f2" stroke="#333"/>
+<text x="731" y="28" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">Servers</text>
+<text x="731" y="42" font-size="10" text-anchor="middle" fill="#333">a site, a DNS server</text>
+<line x1="69" y1="50" x2="69" y2="485" stroke="#999" stroke-dasharray="4 3"/>
+<line x1="400" y1="50" x2="400" y2="485" stroke="#999" stroke-dasharray="4 3"/>
+<line x1="731" y1="50" x2="731" y2="485" stroke="#999" stroke-dasharray="4 3"/>
+<line x1="71" y1="74" x2="397" y2="74" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="234.5" y="69" font-size="10" text-anchor="middle" fill="#111">greeting: method 02 (user/password)</text>
+<line x1="398" y1="104" x2="72" y2="104" stroke="#333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a)"/>
+<text x="234.5" y="99" font-size="10" text-anchor="middle" fill="#444">method 02</text>
+<line x1="71" y1="134" x2="397" y2="134" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="234.5" y="129" font-size="10" text-anchor="middle" fill="#111">alice / password (RFC 1929)</text>
+<line x1="398" y1="164" x2="72" y2="164" stroke="#333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a)"/>
+<text x="234.5" y="159" font-size="10" text-anchor="middle" fill="#444">status 0 (or 1 and a close)</text>
+<line x1="71" y1="194" x2="397" y2="194" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="234.5" y="189" font-size="10" text-anchor="middle" fill="#111">CONNECT www.example.com:443</text>
+<line x1="398" y1="224" x2="72" y2="224" stroke="#333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a)"/>
+<text x="234.5" y="219" font-size="10" text-anchor="middle" fill="#444">success; then the TLS hello is read inside</text>
+<line x1="402" y1="254" x2="728" y2="254" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="565.5" y="249" font-size="10" text-anchor="middle" fill="#111">connect, the hello, relayed both ways</text>
+<line x1="71" y1="290" x2="397" y2="290" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="234.5" y="285" font-size="10" text-anchor="middle" fill="#111">a second connection: UDP ASSOCIATE</text>
+<line x1="398" y1="320" x2="72" y2="320" stroke="#333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a)"/>
+<text x="234.5" y="315" font-size="10" text-anchor="middle" fill="#444">relay at 192.168.1.1:PORT</text>
+<line x1="71" y1="350" x2="397" y2="350" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="234.5" y="345" font-size="10" text-anchor="middle" fill="#111">datagram to 9.9.9.9:53 (via the relay)</text>
+<text x="406" y="383" font-size="9.5" fill="#555">destination decided once: proto udp, host if named</text>
+<line x1="402" y1="410" x2="728" y2="410" stroke="#333" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="565.5" y="405" font-size="10" text-anchor="middle" fill="#111">from titer&#x27;s own socket</text>
+<line x1="729" y1="440" x2="403" y2="440" stroke="#333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a)"/>
+<text x="565.5" y="435" font-size="10" text-anchor="middle" fill="#444">answer</text>
+<line x1="398" y1="470" x2="72" y2="470" stroke="#333" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a)"/>
+<text x="234.5" y="465" font-size="10" text-anchor="middle" fill="#444">answer, with the SOCKS UDP header</text>
+</svg>

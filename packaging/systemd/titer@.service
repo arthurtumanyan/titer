@@ -1,0 +1,73 @@
+# One of several titer instances: titer@NAME.service runs /etc/titer/NAME.conf (docs/DEPLOYMENT.md
+# "Several instances"). Each instance has its own directories: /run/titer-NAME (RuntimeDirectory=, removed
+# when the instance stops, so not under /run/titer of titer.service), /var/lib/titer/NAME and
+# /var/log/titer/NAME. NAME.conf names its own listeners, admin address, pid_file and admin_socket, e.g.
+#   pid_file /run/titer-NAME/titer.pid
+#   admin_socket /run/titer-NAME/titer.sock
+# Apart from these lines the unit is titer.service (tests/integ/test_systemd.py compares them).
+# Local changes go into a drop-in (systemctl edit titer@NAME, or titer@.service for every instance).
+[Unit]
+Description=titer proxy %i
+Documentation=man:titer(8) man:titer.conf(5)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStartPre=/usr/sbin/titer -t -c /etc/titer/%i.conf
+# the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
+# CHANGES"), made as root ("+") and recorded in /var/lib/titer/changes.json; taken back when titer stops
+ExecStartPre=+/usr/sbin/titer system apply -c /etc/titer/%i.conf
+ExecStart=/usr/sbin/titer -c /etc/titer/%i.conf
+# synchronous: systemctl reload returns once titer has applied the configuration and rules, and fails when
+# titer refused them (titerctl reload through admin_socket); without admin_socket (titerctl exit status 3)
+# a SIGHUP is sent, which does not wait
+ExecReload=+/usr/sbin/titer system apply -c /etc/titer/%i.conf
+ExecReload=/bin/sh -c '/usr/sbin/titerctl -c /etc/titer/%i.conf reload; r=$$?; [ $$r -eq 3 ] || exit $$r; exec /bin/kill -HUP $$MAINPID'
+ExecStopPost=+/usr/sbin/titer system undo --stop -c /etc/titer/%i.conf
+# a new binary (or NAME.conf) without dropped connections: systemctl kill --kill-whom=main -s SIGUSR2 titer@NAME
+# titer exits with status 0 after "titerctl drain"; it is started again
+Restart=always
+RestartSec=1s
+# WATCHDOG=1 is sent every 10 s while every worker answers; a stuck worker gets titer restarted
+WatchdogSec=20s
+
+User=titer
+Group=titer
+# ports below 1024; tproxy listeners, keep_client_ip and mark rules also need CAP_NET_ADMIN,
+# dev rules CAP_NET_RAW (add them to both lines in a drop-in)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# /run/titer-%i (pid_file, admin_socket), /var/lib/titer/%i (lists), /var/log/titer/%i (access_log)
+RuntimeDirectory=titer-%i
+RuntimeDirectoryMode=0750
+StateDirectory=titer/%i
+LogsDirectory=titer/%i
+UMask=0027
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

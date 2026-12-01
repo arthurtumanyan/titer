@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+"""Run the examples in the documentation, so the docs cannot drift from the code.
+
+Fenced code blocks in README.md, docs/*.md and the handbook's chapters docs/handbook/*.md are checked by their
+info string:
+  ```titer-conf      a complete titer.conf; validated with `titer -t`. If it names
+                     `rules rules.conf`, the latest titer-rules block before it in
+                     the same file is provided as rules.conf.
+  ```titer-rules     a rules file; validated with `titer -t` inside a minimal config.
+  ```titer-conf-part directives of titer.conf shown alone (the lines an administrator adds); validated
+                     with `titer -t` after a listener and `rules rules.conf` (the latest titer-rules block
+                     before it, or "* -> allow"), with the same substitutions as a titer-conf block.
+  ```titer-conf needs=FEATURE, ```titer-conf-part needs=FEATURE, ```titer-rules needs=FEATURE,
+  ```titer-check needs=FEATURE,
+  ```sh doctest needs=FEATURE
+                     the same, skipped (and counted as skipped) where titer was built without
+                     FEATURE, a build feature the Makefile names.
+  ```sh doctest      shell commands run with bash -e from the repository root, with
+                     the freshly built titer first in PATH; must exit 0. If the next
+                     block is a plain ``` block, it must equal the command's stdout.
+  ```sh doctest needs=PROG
+                     the same, skipped (and counted as skipped) where PROG is not installed
+                     (systemd-analyze on Alpine).
+  ```titer-check     lines "FACTS => N" (or "=> default", or "=> forwarded" for a dns listener of the
+                     latest titer-conf block, which the check's configuration has too): with the latest titer-rules
+                     block, `titer --match FACTS` must report rule N of that block.
+  ```titer-list NAME the contents of host list NAME (an example feed). Rules and checks that
+                     use `hostlist NAME` get it as a file, and `list NAME PATH` lines of
+                     titer-conf blocks are pointed at it (an empty list if no block gives it).
+                     A proxy_users or admin_users file named by a titer-conf block is provided (one login),
+                     a deny_page template (one line with placeholders),
+                     and so is a client_address key file; `user` names the user running the test.
+                     Network rule sources in titer-conf blocks are replaced by the latest
+                     titer-rules block, so examples never reach out to the network.
+usage: tests/doctest.py [--needs-only] [path/to/titer]
+  --needs-only       only the blocks with needs=FEATURE (for a build with more features, whose -V and -t
+                     output differ from the documented default build's); the other titer-rules and titer-conf
+                     blocks are not run but still give the rules and listeners of the checks after them
+proves: F-EXAMPLES F-MON-FILES
+"""
+import glob, os, pwd, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+needs_only = "--needs-only" in sys.argv[1:]
+argv = [a for a in sys.argv[1:] if a != "--needs-only"]
+titer = os.path.abspath(argv[0] if argv else os.path.join(root, "titer"))
+files = [os.path.join(root, "README.md")] + sorted(glob.glob(os.path.join(root, "docs", "*.md"))) + \
+        sorted(glob.glob(os.path.join(root, "docs", "handbook", "*.md")))
+block_re = re.compile(r"^```([^\n]*)\n(.*?)^```\s*$", re.M | re.S)
+passed = failed = skipped = 0
+built = subprocess.run([titer, "-V"], capture_output=True, text=True).stdout.split("features:", 1)[-1].split()
+features = set()                                    # every build feature the Makefile knows
+for m in re.finditer(r"^FULL_FEATURES := ((?:.*\\\n)*.*)$", open(os.path.join(root, "Makefile")).read(), re.M):
+    features |= set(m.group(1).replace("\\", " ").split())
+
+def list_lines(d, rules_text, lists):
+    """Write the host lists the rules use into d; return the titer.conf lines for them."""
+    names = []
+    for m in re.finditer(r"\bhostlist\s+(\S+)", rules_text):
+        names += [n for n in m.group(1).split(",") if n not in names]
+    out = ""
+    for n in names:
+        open(os.path.join(d, f"list-{n}.txt"), "w").write(lists.get(n, ""))
+        out += f"list {n} list-{n}.txt\n"
+    return out
+
+
+def conf_lists(d, conf, lists):
+    """Point the list lines of a titer.conf example at files in d."""
+    def repl(m):
+        open(os.path.join(d, f"list-{m.group(1)}.txt"), "w").write(lists.get(m.group(1), ""))
+        return f"list {m.group(1)} list-{m.group(1)}.txt{m.group(3) or ''}"
+    conf = re.sub(r"^list\s+(\S+)\s+(\S+)(\s+format\s+\S+)?[ \t]*$", repl, conf, flags=re.M)
+    # a proxy_users file of the example: one login in d (titer -t reads it)
+    for key in ("proxy_users", "admin_users"):
+        if re.search(rf"^{key}\s", conf, re.M):
+            open(os.path.join(d, key), "w").write("user:password\n")
+            conf = re.sub(rf"^{key}\s+\S+[ \t]*$", f"{key} {os.path.join(d, key)}", conf, flags=re.M)
+    # a deny_page template of the example: a small page in d (titer -t reads and checks it)
+    if re.search(r"^deny_page\s", conf, re.M):
+        dp = os.path.join(d, "deny.html")
+        with open(dp, "w") as f:
+            f.write("<h1>{{host}} is blocked</h1><p>rule {{rule}}, request {{id}}</p>\n")
+        os.chmod(dp, 0o644)
+        conf = re.sub(r"^deny_page\s+\S+[ \t]*$", f"deny_page {dp}", conf, flags=re.M)
+    # the example's user need not exist here: the user running the test stands in (titer -t looks it up)
+    conf = re.sub(r"^user\s+\S+[ \t]*$", "user " + pwd.getpwuid(os.getuid()).pw_name, conf, flags=re.M)
+    # a client_address key file of the example: 16 bytes in d (titer -t reads it)
+    if re.search(r"^client_address\s+hash\s+\S+[ \t]*$", conf, re.M):
+        open(os.path.join(d, "client.key"), "w").write("00112233445566778899aabbccddeeff\n")
+        conf = re.sub(r"^client_address\s+hash\s+\S+[ \t]*$", f"client_address hash {os.path.join(d, 'client.key')}",
+                      conf, flags=re.M)
+    # network rule sources (redis://, riak://) are checked for their syntax by titer when it reads
+    # the configuration; the example is run with the latest rules block instead of fetching them
+    return re.sub(r"^rules\s+(redis|riak)://\S+[ \t]*$", "rules rules.conf", conf, flags=re.M)
+
+
+def run(cmd, cwd, env=None):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, timeout=120)
+
+for path in files:
+    text = open(path).read()
+    rel = os.path.relpath(path, root)
+    last_rules = None
+    dns_names = []                                  # dns listeners of the latest titer-conf block
+    lists = {}
+    blocks = list(block_re.finditer(text))
+    for bi, m in enumerate(blocks):
+        info, body = m.group(1).strip(), m.group(2)
+        line = text.count("\n", 0, m.start()) + 1
+        where = f"{rel}:{line}"
+        need = re.fullmatch(r"(titer-conf|titer-conf-part|titer-rules|titer-check|sh doctest) needs=(\S+)", info)
+        feat = need.group(2) if need and need.group(2) in features else None
+        if needs_only and not feat and info.startswith(("titer-conf", "titer-rules", "titer-check", "sh doctest")):
+            if info.split()[0] == "titer-rules":    # the context of the checks after it
+                last_rules = body
+            elif info.split()[0] == "titer-conf":
+                dns_names = re.findall(r"^listen\s+\S+\s+dns\b.*?\bname=([A-Za-z0-9_-]+)", body, re.M)
+            continue
+        if feat:
+            info = need.group(1)
+            if feat not in built:
+                skipped += 1
+                print(f"skip {where}: titer was built without {feat}")
+                continue
+        if info.startswith("titer-list "):
+            lists[info.split(None, 1)[1]] = body
+            continue
+        if info == "titer-check":
+            if last_rules is None:
+                failed += 1
+                print(f"FAIL {where}: titer-check without a preceding titer-rules block")
+                continue
+            with tempfile.TemporaryDirectory() as d:
+                open(os.path.join(d, "rules.conf"), "w").write(last_rules)
+                dns = "".join(f"listen 127.0.0.1:{2 + i} dns name={n}\n" for i, n in enumerate(dns_names))
+                open(os.path.join(d, "titer.conf"), "w").write("listen 127.0.0.1:1 transparent\nrules rules.conf\n" + dns +
+                                                               ("dns_upstream 127.0.0.1:1\n" if dns else "") +
+                                                               list_lines(d, last_rules, lists))
+                for ln, l in enumerate(body.splitlines()):
+                    if not l.strip():
+                        continue
+                    facts, _, want = l.partition("=>")
+                    want = want.strip()
+                    r = run([titer, "-c", os.path.join(d, "titer.conf"), "--match", facts.strip()], d)
+                    got = r.stdout.strip()
+                    ok = r.returncode == 0 and (
+                        got.startswith("no rule matched") if want == "default" else
+                        got.startswith("no rule of dns listener") if want == "forwarded" else got.startswith(f"rule {want} ("))
+                    if ok:
+                        passed += 1
+                    else:
+                        failed += 1
+                        print(f"FAIL {rel}:{line + 1 + ln}: --match '{facts.strip()}' want {want}, "
+                              f"got exit {r.returncode}: {got} {r.stderr.strip()}")
+            continue
+        with tempfile.TemporaryDirectory() as d:
+            if info == "titer-rules":
+                last_rules = body
+                open(os.path.join(d, "rules.conf"), "w").write(body)
+                open(os.path.join(d, "titer.conf"), "w").write("listen 127.0.0.1:1 transparent\nrules rules.conf\n" +
+                                                                       list_lines(d, body, lists))
+                r = run([titer, "-t", "-c", os.path.join(d, "titer.conf")], d)
+            elif info == "titer-conf":
+                dns_names = re.findall(r"^listen\s+\S+\s+dns\b.*?\bname=([A-Za-z0-9_-]+)", body, re.M)
+                crules = last_rules if "rules rules.conf" in body else None
+                open(os.path.join(d, "titer.conf"), "w").write(conf_lists(d, body, lists))
+                if last_rules is not None:
+                    open(os.path.join(d, "rules.conf"), "w").write(last_rules)
+                r = run([titer, "-t", "-c", os.path.join(d, "titer.conf")], d)
+            elif info == "titer-conf-part":
+                rules = last_rules if last_rules is not None else "* -> allow\n"
+                open(os.path.join(d, "rules.conf"), "w").write(rules)
+                conf = "listen 127.0.0.1:1 transparent\n" + ("" if re.search(r"^rules\s", body, re.M) else "rules rules.conf\n")
+                open(os.path.join(d, "titer.conf"), "w").write(conf_lists(d, conf + body, lists) +
+                                                                       list_lines(d, rules, lists))
+                r = run([titer, "-t", "-c", os.path.join(d, "titer.conf")], d)
+            elif info == "sh doctest" or info.startswith("sh doctest needs="):
+                need = info.partition("needs=")[2]
+                if need and not shutil.which(need):
+                    skipped += 1
+                    print(f"skip {where}: {need} is not installed")
+                    continue
+                env = dict(os.environ, PATH=os.path.dirname(titer) + os.pathsep + os.environ["PATH"])
+                r = run(["bash", "-e", "-c", body], root, env)
+                nxt = blocks[bi + 1] if bi + 1 < len(blocks) else None
+                between = text[m.end():nxt.start()] if nxt else ""
+                if r.returncode == 0 and nxt and nxt.group(1).strip() == "" and between.strip() == "":
+                    if r.stdout != nxt.group(2):
+                        failed += 1
+                        print(f"FAIL {where}: output differs from the documented output\n"
+                              f"--- documented\n{nxt.group(2)}--- actual\n{r.stdout}")
+                        continue
+            else:
+                continue
+        if r.returncode == 0:
+            passed += 1
+        else:
+            failed += 1
+            print(f"FAIL {where} ({info}): exit {r.returncode}\n{r.stdout}{r.stderr}")
+print(f"tests/doctest.py: {passed}/{passed + failed} documentation examples passed" +
+      (f", {skipped} skipped (program or feature not there)" if skipped else ""))
+sys.exit(1 if failed else 0)

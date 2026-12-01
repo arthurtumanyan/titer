@@ -1,0 +1,276 @@
+# 7. TPROXY and QUIC
+
+<!-- handbook: part II, kind task -->
+
+This chapter covers TPROXY (real client addresses) and QUIC (HTTP/3) on a router.
+
+## What it does and when to use it
+
+Chapter 6's redirect rewrites the destination address (NAT). TPROXY delivers the connection to titer unchanged and titer reads the destination from the socket; with `keep_client_ip` titer also connects to the server from the client's own address, so the servers and every firewall behind the router see the real client. This is for routers between internal networks (a server network, a DMZ, a site link); towards the internet the router masquerades anyway.
+
+The same mechanism takes UDP: browsers reach many sites over QUIC (HTTP/3, UDP port 443), where a TCP listener sees nothing. A `quic` listener reads the name from the client's first packets: the keys of a QUIC Initial follow from a connection ID the client sends in clear, so this needs no secret, and nothing after the Initials is decrypted. Then the same rules apply as to TLS over TCP (host, ALPN, JA4 with the `q` prefix, ECH, TLS version, client, listener, time) with `proto quic`. A refused name is dropped (Chrome forced onto QUIC shows `ERR_QUIC_PROTOCOL_ERROR`); the same name over TCP reaches the tproxy listener, which refuses it as well.
+
+## Diagram
+
+![A client's TCP connection to port 80 or 443 and its UDP to port 443 arrive on eth1 unchanged; the mangle prerouting chain hands TCP to titer's tproxy listener on 9443 and UDP to its quic listener on 4433 and sets mark 1; the rule fwmark 1 lookup 100 and the route local 0.0.0.0/0 dev lo of table 100 deliver the marked packets to titer's sockets; titer connects from the client's address with keep_client_ip, and the server's answers to it are marked by socket transparent 1 and delivered to titer the same way](../img/tproxy-routing.svg)
+
+![The router hands the connection to titer without address translation](../img/mode-tproxy.svg)
+
+![UDP flows of QUIC are taken over by TPROXY and decided from the hello in their Initial packets](../img/mode-quic.svg)
+
+## What is needed
+
+- A Linux router with nftables (with the kernel's nft_tproxy and nft_socket, in every distribution kernel) and policy routing (`ip rule`), the clients' gateway; it must also be the servers' route back to the clients (it is, when it is their gateway): their answers to the client's address pass through it.
+- `CAP_NET_ADMIN` for titer: tproxy and quic listeners and `keep_client_ip` need it; without it titer stops at start with "tproxy needs CAP_NET_ADMIN". A second systemd drop-in gives it.
+- titer with the build features `quic` for the quic listener and `firewall` for the directives below (every package and the default build).
+
+## Files
+
+titer.conf: TCP by TPROXY with the client's address kept, QUIC by TPROXY, and a rule for QUIC alone. As root on the router:
+
+```sh lab router
+mkdir -p /etc/titer /var/log/titer
+cat > /etc/titer/rules.conf <<'EOF'
+# The first matching rule decides. Test a rule with:  titer -c /etc/titer/titer.conf --match "host NAME"
+host .tiktok.com,.tiktokcdn.com    -> deny
+# video over QUIC goes back to TCP, where ratelimit applies
+proto quic host .googlevideo.com   -> deny
+host .googlevideo.com              -> ratelimit 8mbit per client
+*                                  -> allow
+EOF
+cat > /etc/titer/titer.conf <<'EOF'
+# TCP and QUIC through TPROXY; clients keep their own address
+listen 0.0.0.0:9443 tproxy keep_client_ip name=lan
+listen [::]:9443 tproxy keep_client_ip name=lan6
+listen 0.0.0.0:4433 quic keep_client_ip name=quic
+listen [::]:4433 quic keep_client_ip name=quic6
+firewall yes
+firewall_interfaces eth1
+forwarding yes
+rules rules.conf
+default allow
+idle_timeout 5m
+admin_socket /run/titer/titer.sock
+admin 127.0.0.1:9180
+admin_users none
+access_log /var/log/titer/access.log
+EOF
+mkdir -p /etc/systemd/system/titer.service.d
+cat > /etc/systemd/system/titer.service.d/tproxy.conf <<'EOF'
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+EOF
+systemctl daemon-reload
+titer -t -c /etc/titer/titer.conf | grep valid
+systemctl restart titer
+titerctl changes
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 4 listener(s), 4 rule(s) from 1 file(s)
+system changes recorded in /var/lib/titer/changes.json (undone by titerctl undo):
+   1. route IPv4 local 0.0.0.0/0 dev lo table 29801 (titer /etc/titer/titer.conf, this boot)
+   2. policy rule IPv4 fwmark 0x7469 lookup 29801 (titer /etc/titer/titer.conf, this boot)
+   3. route IPv6 local ::/0 dev lo table 29801 (titer /etc/titer/titer.conf, this boot)
+   4. policy rule IPv6 fwmark 0x7469 lookup 29801 (titer /etc/titer/titer.conf, this boot)
+   5. nftables table inet titer (titer /etc/titer/titer.conf, this boot)
+```
+
+Forwarding was on already on this router, so it is not in the journal; on a machine where `forwarding yes` turns it on, the journal starts with `sysctl net.ipv4.ip_forward 0 -> 1` and the same for IPv6, and `titerctl undo` turns it off again.
+
+With `firewall yes` the service loads the firewall and the policy routing before titer starts and removes them after it stops, as in chapter 6 (`titer system apply` and `titer system undo --stop`, as root). The chain `tproxy_prerouting` of the table `inet titer` marks the servers' answers to titer's own connections first (`socket transparent 1`: a socket titer holds with the client's address), then hands the clients' TCP to `firewall_ports` and UDP to `firewall_quic_ports` to titer, each with the mark 0x7469; the policy rule `fwmark 0x7469 lookup 29801` and the local default route of table 29801 deliver what carries the mark to the local sockets. The capability is the unit's (`tproxy.conf`); the firewall needs none of titer's.
+
+| Value | Meaning | Here |
+|---|---|---|
+| `eth1` | the router's interface towards the clients | |
+| `:9443`, `:4433` | titer's TCP and QUIC ports | |
+| `firewall_mark 0x7469`, `firewall_table 29801` | the defaults; another mark and table when the router uses these otherwise. A table with routes of another program, or a rule of the mark of another program, makes the start fail rather than take it over | |
+| `firewall_quic_ports 443` | the UDP ports taken (the default) | |
+| `keep_client_ip` | connect from the client's address (the server sees it); left out, the server sees the router's | on both listeners |
+| `8mbit per client` | the bandwidth of video once it is on TCP (`ratelimit` does not apply to UDP) | |
+
+**The rulesets alone**, for a firewall managed otherwise (`firewall no`; `titer system show` prints what `firewall yes` would load). TCP (the server's answers to `keep_client_ip` connections marked by `socket transparent 1`) and the routing, which serves TCP and UDP alike and is set up once:
+
+```nft titer-integ-tproxy
+table inet titer_tproxy {
+  chain prerouting {
+    type filter hook prerouting priority mangle; policy accept;
+    meta l4proto tcp socket transparent 1 meta mark set 1 accept
+    meta nfproto ipv4 tcp dport { 80, 443 } tproxy ip to :9443 meta mark set 1 accept
+    meta nfproto ipv6 tcp dport { 80, 443 } tproxy ip6 to :9443 meta mark set 1 accept
+  }
+}
+```
+
+```sh titer-integ-tproxy-routing
+ip -4 rule add fwmark 1 lookup 100
+ip -4 route add local 0.0.0.0/0 dev lo table 100
+ip -6 rule add fwmark 1 lookup 100
+ip -6 route add local ::/0 dev lo table 100
+```
+
+QUIC (the replies of titer's flow sockets delivered locally by `socket transparent 1`):
+
+```nft titer-integ-quic
+table inet titer_quic {
+  chain prerouting {
+    type filter hook prerouting priority mangle; policy accept;
+    meta l4proto udp socket transparent 1 meta mark set 1 accept
+    meta nfproto ipv4 udp dport 443 tproxy ip to :4433 meta mark set 1 accept
+    meta nfproto ipv6 udp dport 443 tproxy ip6 to :4433 meta mark set 1 accept
+  }
+}
+```
+
+```sh titer-integ-quic-routing
+ip -4 rule add fwmark 1 lookup 100
+ip -4 route add local 0.0.0.0/0 dev lo table 100
+ip -6 rule add fwmark 1 lookup 100
+ip -6 route add local ::/0 dev lo table 100
+```
+
+(The integration tests of TPROXY and QUIC load exactly these blocks: tests/integ/test_routing.py, tests/integ/test_quic.py, tests/integ/test_faults.py.)
+
+**How a QUIC flow is decided and relayed.**
+
+- A flow is one client address and port with one original destination. Its datagrams are held until the ClientHello is read (it may span several packets and datagrams, in any order). Limits:
+  - QUIC datagrams held before the decision: 16 per flow, 64 KiB;
+  - QUIC CRYPTO data per flow: 8192 bytes (real hellos are 1 to 2 KB).
+
+  Then the first matching rule decides the whole flow.
+- allow: the datagrams go to the original destination, with `bind`, `dev` and `mark` of the rule; the replies come back from that destination's address and port, as the client expects. `upstream` sends the flow to an upstream instead (`lb` and health state apply); a name is resolved for each flow within `connect_timeout` (`resolve-failed`, `resolve-timeout`); there is no failover to the next upstream of a list, since UDP gives no connect error.
+- deny: the datagrams are dropped. Over TCP the tproxy listener sees the same name: a deny rule for a host blocks it on both paths.
+- A flow that is not QUIC (no client Initial of version 1 or 2) is decided as `proto udp` without a host; so is one of an unknown QUIC version. Authenticated QUIC whose hello cannot be read (too big, malformed, CRYPTO data that contradicts itself, no complete hello within 16 datagrams or 64 KiB) is dropped as `bad-hello`: the server could still read a name the rules never saw.
+- Initials that a server discards are not read either, so that titer and the server read the same ClientHello: Initials in a datagram smaller than 1200 bytes, and packets whose packet number the flow used before.
+- On a relayed flow, a client Initial that starts another QUIC connection (another DCID, protected with that DCID's own keys) is dropped: the flow was decided for the name of the first connection. The client's later Initials of the same connection are relayed. After a server's Retry the client sends its hello again under the connection ID the Retry gave it: titer reads it again and relays it when it gets the same name and rule, else drops it.
+- `via`, `proxy_protocol`, `ratelimit` and `bind classifier` do not apply to UDP: a flow matched by such a rule is refused and logged (hence `proto quic` first in the rules above).
+- With `keep_client_ip` the socket to the server is bound to the client's address (the kernel picks the port), and the server's replies pass the `socket transparent 1` rule; a rule's `bind` takes precedence.
+- A flow sent to titer's own address (not by TPROXY) goes to the rule's `upstream`; without one, the name in the hello is resolved and the flow goes there on the listener's port, as on an `sni` listener (chapter 8), only for a flow sent to a private address of titer's unless `open_proxy yes`. A destination that is titer's own quic listener, or another address or port of titer's machine reached by TPROXY, is refused as a loop.
+- A flow ends after `idle_timeout` without a datagram either way (QUIC clients close idle connections after about 30 seconds); a hello not complete within `hello_timeout` ends it as `hello-timeout`. QUIC flows whose hello is not read: 256 at a time, 32 per client address; in all at most `max_connections` flows, from one client `max_connections_per_client` (counted apart from its TCP connections). Datagrams of more new flows are dropped, with a warning at most every 10 seconds.
+
+## Client side
+
+Nothing: the clients keep their settings, with the router as their gateway. Browsers use HTTP/3 where a site offers it (Chrome and Firefox learn it from the site's `Alt-Svc` answer or its DNS HTTPS record, and remember it); with the policy `QuicAllowed` false Chrome stays on TCP.
+
+## Checks
+
+From a client: TCP through the tproxy listener, and the address the server sees, which is the client's own (192.168.1.20), not the router's:
+
+```sh lab client
+curl -sS -o /dev/null -w '%{http_code}\n' https://www.example.com/
+curl -s -o /dev/null -w '%{http_code}\n' https://www.tiktok.com/ || true
+curl -sS https://ifconfig.me/ip
+```
+```
+200
+000
+192.168.1.20
+```
+
+HTTP/3: Chrome forced onto QUIC for a site (as a browser that learned HTTP/3 from the site does by itself) gets the page over UDP through the quic listener; the server answers with the name, its address and port, and the client address it sees (the lab's HTTP/3 server speaks only QUIC):
+
+```sh lab client needs=chrome,py:aioquic
+google-chrome --headless=new --enable-quic --origin-to-force-quic-on=www.example.com:443 \
+    --dump-dom https://www.example.com/ 2> /dev/null | grep -o 'www.example.com [0-9.]* 443 [0-9.]*'
+```
+```
+www.example.com 10.0.0.11 443 192.168.1.20
+```
+
+The refused name over QUIC: titer drops its datagrams, Chrome gets no answer:
+
+```sh lab client needs=chrome,py:aioquic
+timeout 20 google-chrome --headless=new --enable-quic --origin-to-force-quic-on=www.tiktok.com:443 \
+    --dump-dom https://www.tiktok.com/ 2>&1 | grep -o 'ERR_[A-Z_]*' | sort -u
+```
+```
+ERR_QUIC_PROTOCOL_ERROR
+```
+
+On the router: the QUIC flow of the allowed site is still open (it ends after `idle_timeout`), the refused one is logged at once:
+
+```sh lab router needs=py:aioquic
+titerctl conns | grep -o 'www.example.com .*proto=quic' | awk '{ print $1, $2, $NF }'
+grep -o 'www.tiktok.com quic rule=1 denied' /var/log/titer/access.log | sort -u
+```
+```
+www.example.com flow proto=quic
+www.tiktok.com quic rule=1 denied
+```
+
+Stopping titer takes the firewall and the policy routing away, so that the clients' traffic is forwarded directly; the next start puts them back:
+
+```sh lab router
+systemctl stop titer
+ip -4 rule | grep -c 0x7469 || true
+ip -4 route show table 29801 | grep -c local || true
+systemctl start titer
+ip -4 rule | grep -c 0x7469
+```
+```
+0
+0
+1
+```
+
+`titer --match` for a QUIC flow (the facts `proto quic` and the listener):
+
+```sh lab router
+titer -c /etc/titer/titer.conf --match 'listener quic proto quic host r3.googlevideo.com' 2> /dev/null
+titer -c /etc/titer/titer.conf --match 'listener lan proto tls host r3.googlevideo.com' 2> /dev/null
+```
+```
+rule 2 (/etc/titer/rules.conf:4): deny
+rule 3 (/etc/titer/rules.conf:5): ratelimit 1000000B per client
+```
+
+## Logs and Grafana
+
+One access-log line per flow, when it ends (a denied flow: when it is decided), with `proto quic` or `udp`, the bytes both ways, and the results `closed`, `denied`, `hello-timeout`, `bad-hello`, `refused`, `no-destination`, `resolve-failed`, `resolve-timeout`, `loop`, `drained` or `stopped`. `titerctl conns` lists the flows with the connections, `titerctl kill ID` ends one (result `killed`). With `log` on a rule each decision is logged:
+
+```
+titer[info]: quic 192.168.1.23:51344 -> 203.0.113.5:443 www.tiktok.com: denied
+```
+
+| Metric | Shows |
+|---|---|
+| `titer_quic_flows_active{listener}` | flows open now, per quic listener |
+| `titer_quic_flows_total{listener,result}` | flows ended, per listener and access-log result |
+
+The share of HTTP/3 among the router's traffic, and refused flows per second:
+
+```promql
+sum(titer_quic_flows_active) / (sum(titer_quic_flows_active) + titer_connections_active)
+sum by (listener) (rate(titer_quic_flows_total{result="denied"}[5m]))
+```
+
+One thread serves all quic listeners. A binary upgrade hands the listener socket to the new process; the old one keeps relaying its flows until they are idle (or `drain_timeout`). Flows sent to titer's own address end with the upgrade, and the clients connect again.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| titer does not start: "tproxy needs CAP_NET_ADMIN" | the `tproxy.conf` drop-in is missing, or `daemon-reload` was not run | the drop-in; `systemctl show titer -p AmbientCapabilities` |
+| the service does not start: `... exists already, made by another program` | the mark or the table is used by another program; titer takes nothing over | another `firewall_mark` or `firewall_table`; `ip rule show`; `ip route show table 29801` |
+| the service does not start: nft refuses the `tproxy` or `socket` rule | the kernel lacks nft_tproxy or nft_socket | `modprobe nft_tproxy nft_socket`; a kernel with them |
+| TCP hangs with `keep_client_ip` | the server's answers do not come back through the router | the servers' route to the clients via the router; `nft list table inet titer` shows `socket transparent 1` |
+| everything arrives, nothing is decided | the policy routing is missing: titer started without its service, or removed by hand | `titerctl changes`; `ip rule show`; `ip route show table 29801` |
+| browsers still use HTTP/3 to a refused site | no quic listener, or `firewall_interfaces` names another interface | `nft list table inet titer`; the access log shows `quic` lines |
+| a QUIC flow is dropped as `bad-hello` | the hello did not fit 16 datagrams or 64 KiB, or was malformed | nothing on titer's side: the same name over TCP is decided by the rules |
+| a flow with `ratelimit` or `via` gets nothing | these do not apply to UDP | `proto quic ... -> deny` before such a rule sends the browser to TCP |
+| `titerctl conns` lists a flow long after the tab closed | the flow ends after `idle_timeout` without datagrams | a shorter `idle_timeout`; QUIC clients send nothing once closed |
+
+## Undo
+
+As root on the router; stopping titer removes the firewall rules and the policy routing, `titerctl undo` puts forwarding back as it was:
+
+```sh lab router
+systemctl disable --now titer
+titerctl undo
+rm -f /etc/systemd/system/titer.service.d/tproxy.conf
+systemctl daemon-reload
+titerctl changes
+```
+```
+no system changes recorded (/var/lib/titer/changes.json)
+```

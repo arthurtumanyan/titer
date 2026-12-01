@@ -1,0 +1,8 @@
+# Prometheus and Grafana of titer-monitoring (titer-monitoring(8)); enabled only on request.
+[Unit]
+Description=Prometheus and Grafana for titer
+Documentation=man:titer-monitoring(8)
+Wants=titer-prometheus.service titer-grafana.service
+
+[Install]
+WantedBy=multi-user.target

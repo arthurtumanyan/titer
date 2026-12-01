@@ -1,0 +1,8 @@
+# Rules for chain-hq.conf (titer.conf(5), section RULES). First match wins; default deny.
+
+# The partner's names through the partner's SOCKS5 gateway (the third hop; SOCKS5 carries no Via).
+listener branches host .partner.example            -> via socks5://10.0.0.5:1080
+# The company's own servers directly.
+listener branches host .corp.example               -> allow
+# Nothing else: the branches reach the internet themselves.
+listener branches                                  -> deny

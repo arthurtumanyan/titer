@@ -1,0 +1,165 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# titer under procd (docs/INSTALL.md "OpenWrt"): started as root, titer drops to "user" from titer.conf
+# after opening its sockets; respawned when it ends; reload checks the configuration and has titer reload it (titerctl reload, which
+# waits and fails when titer refused it; SIGHUP, which does not wait, without titerctl or admin_socket).
+
+START=95
+STOP=10
+USE_PROCD=1
+PROG=/usr/sbin/titer
+NFT_TABLE=titer
+
+DIRS="/var/run/titer /var/log/titer"
+DIRS_USER=titer
+
+# One directory of DIRS for DIRS_USER, made as root without following a link someone else made:
+# on OpenWrt /var is /tmp (mode 1777), where every user may create names. Every name on the way
+# (a link too) belongs to root, the directory it is made in belongs to root and is not writable by
+# group or others, and the directory itself is not a link; it is made by mkdir (not -p).
+dir_safe() {
+	local d=$1 p= rest
+	rest=${d#/}
+	while [ "${rest#*/}" != "$rest" ]; do
+		p=$p/${rest%%/*}
+		rest=${rest#*/}
+		set -- $(ls -ld "$p" 2> /dev/null)
+		[ "$3" = root ] || { echo "$p is missing or not root's"; return 1; }
+	done
+	set -- $(ls -ld "$p/" 2> /dev/null)
+	case $3:$1 in
+	root:d????w* | root:d???????w*) echo "$p is writable by group or others"; return 1 ;;
+	root:d*) ;;
+	*) echo "$p is not a directory of root's"; return 1 ;;
+	esac
+	if [ -L "$d" ]; then
+		echo "$d is a link"; return 1
+	elif [ -e "$d" ]; then
+		set -- $(ls -ld "$d")
+		case $3:$1 in
+		root:d* | "$DIRS_USER":d*) ;;
+		*) echo "$d is not a directory of root's or $DIRS_USER's"; return 1 ;;
+		esac
+	else
+		mkdir "$d" || return 1
+	fi
+	chown -h "$DIRS_USER:$DIRS_USER" "$d" && chmod 0750 "$d"
+}
+
+dirs() {
+	local d why
+	for d in $DIRS; do
+		why=$(dir_safe "$d") || {
+			logger -t titer -p daemon.err "not started: $d: $why"
+			echo "titer: not started: $d: $why" >&2
+			return 1
+		}
+	done
+}
+
+check() {
+	"$PROG" -t -c "$1" > /dev/null || {
+		logger -t titer -p daemon.err "$1 has errors (titer -t -c $1)"
+		echo "titer: $1 has errors (titer -t -c $1)" >&2
+		return 1
+	}
+}
+
+# titer.conf $1 says firewall yes: table inet titer is titer system apply's (recorded in its journal), not this file's
+firewall_conf() {
+	grep -q '^[[:space:]]*firewall[[:space:]][[:space:]]*yes' "$1"
+}
+
+redirect_down() {
+	firewall_conf "$1" && return 0
+	nft delete table inet "$NFT_TABLE" 2> /dev/null
+	return 0
+}
+
+# the LAN's TCP connections to ports 80 and 443 to the transparent listener
+redirect_up() {
+	local redirect iface port
+	config_get_bool redirect main redirect 0
+	redirect_down "$1"
+	[ "$redirect" = 1 ] || return 0
+	config_get iface main redirect_iface br-lan
+	config_get port main redirect_port 8443
+	nft -f - <<-NFT
+		table inet $NFT_TABLE {
+			chain prerouting {
+				type nat hook prerouting priority dstnat; policy accept;
+				iifname "$iface" tcp dport { 80, 443 } redirect to :$port
+			}
+		}
+	NFT
+}
+
+start_service() {
+	local enabled conf term_timeout lv ldir fp why
+	config_load titer
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = 1 ] || return 0
+	config_get conf main conf /etc/titer/titer.conf
+	config_get term_timeout main term_timeout 30
+	dirs || return 1
+	check "$conf" || return 1
+	# the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
+	# CHANGES"), recorded in /var/lib/titer/changes.json; taken back by stop_service. The redirect option of this
+	# file owns the same table: one of the two
+	if [ "$(uci -q get titer.main.redirect)" = 1 ] && firewall_conf "$conf"; then
+		logger -t titer -p daemon.err "not started: redirect '1' and 'firewall yes' in $conf both set up table inet titer"
+		echo "titer: not started: redirect '1' and 'firewall yes' in $conf both set up table inet titer" >&2
+		return 1
+	fi
+	"$PROG" system apply -c "$conf" || return 1
+	redirect_up "$conf" || return 1
+
+	procd_open_instance main
+	procd_set_param command "$PROG" -c "$conf"
+	procd_set_param respawn 3600 5 5
+	procd_set_param term_timeout "$term_timeout"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	local conf
+	config_load titer
+	config_get conf main conf /etc/titer/titer.conf
+	redirect_down "$conf"
+	"$PROG" system undo --stop -c "$conf"
+}
+
+# titerctl waits for the reload and fails when titer refused it; exit status 3: the configuration has no
+# admin_socket. The variants without titerctl, and a configuration without admin_socket, get SIGHUP.
+reload_running() {
+	local r
+	if [ -x /usr/sbin/titerctl ]; then
+		/usr/sbin/titerctl -c "$1" reload
+		r=$?
+		[ "$r" -eq 3 ] || return "$r"
+	fi
+	procd_send_signal titer main HUP
+}
+
+reload_service() {
+	local enabled conf
+	config_load titer
+	config_get_bool enabled main enabled 1
+	config_get conf main conf /etc/titer/titer.conf
+	[ "$enabled" = 1 ] || { stop; return 0; }
+	check "$conf" || return 1
+	"$PROG" system apply -c "$conf" || return 1
+	redirect_up "$conf" || return 1
+	if [ "$(ubus call service list "{\"name\":\"titer\"}" 2> /dev/null | jsonfilter -e '@.titer.instances.main.running')" = true ]; then
+		reload_running "$conf"
+	else
+		start
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger titer
+}

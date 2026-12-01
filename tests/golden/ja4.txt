@@ -1,0 +1,30 @@
+chrome t13d1517h2_8daaf6152771_cb7bf5808d99 chrome.example.com
+curl-tls12 t12d3108h1_4b2b6b592ffe_4cab50e7e0e3 api.example.org
+curl-tls13 t13d3513h2_bfa337485184_8d7351bd871b example.com
+firefox t13d1517h2_8daaf6152771_3e9721a6796e firefox.example.com
+openssl-alpn t13d3513h2_bfa337485184_a141b6f9fa1c alpn.example.com
+openssl-nosni t13i351100_bfa337485184_a141b6f9fa1c 
+openssl-tls12 t12d310800_4b2b6b592ffe_00a1ab59e4ae tls12.example.net
+syn-99 t13i999900_de6c5f742c58_d18426c0f0c6 
+syn-alpn-brace t13d050570_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-edge-09 t13d050509_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-edge-az t13d0505az_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-edge-AZ t13d0505AZ_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-high t13d0505f1_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-mixed1 t13d05056f_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-mixed2 t13d050521_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-one t13d0505xx_e133e205ac38_beb9f91c6f80 a.example
+syn-alpn-slash t13d05052f_e133e205ac38_beb9f91c6f80 a.example
+syn-dupciph t13i030300_00a5f0977583_beb9f91c6f80 
+syn-ext128 t13i059900_e133e205ac38_ce2a5cb84268 
+syn-grease t13i050200_e133e205ac38_3953dc75acc4 
+syn-many t13i999900_78cd3e4e4f62_9a9de1c47dc2 
+syn-noext t12i050000_e133e205ac38_000000000000 
+syn-nosig t13i050200_e133e205ac38_b0ac53b37fa7 
+syn-onlysni t12d0502h2_e133e205ac38_000000000000 only.example
+syn-sid32 t13i050300_e133e205ac38_beb9f91c6f80 
+syn-sni-case t13d050400_e133e205ac38_beb9f91c6f80 WWW.Example.ORG.
+syn-ssl3 ts3i050100_e133e205ac38_032c60bb0d32 
+syn-tls10 t10i050100_e133e205ac38_032c60bb0d32 
+syn-tls11 t11i050100_e133e205ac38_032c60bb0d32 
+syn-v-unknown t00i050100_e133e205ac38_b9a491fefe05 

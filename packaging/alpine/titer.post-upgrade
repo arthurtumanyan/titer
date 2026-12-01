@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# a running titer starts the new binary and hands its listening sockets over (SIGUSR2): no
+# connection is dropped, no restart (docs/INSTALL.md "Upgrades")
+if [ -e /run/openrc/softlevel ] && rc-service --exists titer && rc-service titer status > /dev/null 2>&1; then
+	rc-service titer upgrade || echo "titer: the upgrade did not take over; rc-service titer restart starts the new binary" >&2
+fi
+exit 0

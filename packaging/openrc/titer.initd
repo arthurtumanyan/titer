@@ -1,0 +1,108 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# titer under OpenRC (docs/INSTALL.md "Alpine"). Settings are in /etc/conf.d/titer.
+# reload: titerctl reload (configuration and rules again; waits, and fails when titer refused them; SIGHUP
+# without admin_socket); upgrade: SIGUSR2 (a new binary, the listening
+# sockets handed over, no connection dropped; the package's post-upgrade script sends it).
+
+name="titer"
+description="hostname-aware traffic router that never decrypts"
+extra_commands="checkconfig"
+extra_started_commands="reload upgrade"
+
+: "${TITER_CONF:=/etc/titer/titer.conf}"
+: "${TITER_USER:=titer}"
+: "${TITER_CAPABILITIES:=^cap_net_bind_service}"
+: "${TITER_WAIT:=50}"
+
+command="/usr/sbin/titer"
+command_args="-c $TITER_CONF"
+command_user="$TITER_USER:$TITER_USER"
+# ambient capabilities (^): ports below 1024; tproxy, keep_client_ip and mark also need cap_net_admin,
+# dev rules cap_net_raw
+capabilities="$TITER_CAPABILITIES"
+# titer stays in the foreground and writes its own pid_file (a binary upgrade rewrites it with the
+# new process), so start-stop-daemon only puts it in the background and does not write the file
+pidfile="/run/titer/titer.pid"
+start_stop_daemon_args="--background"
+# titer's own messages (error_log stderr, the default) to syslog
+error_logger="logger -t titer -p daemon.notice"
+output_logger="logger -t titer -p daemon.info"
+# SIGTERM: titer closes its listeners and connections and ends ("titerctl drain" instead ends it once
+# its connections have finished); SIGKILL if it has not ended within TITER_STOP_TIMEOUT seconds
+retry="TERM/${TITER_STOP_TIMEOUT:-60}/KILL/5"
+
+depend() {
+	use net logger dns
+	after firewall
+}
+
+checkconfig() {
+	ebegin "Checking $TITER_CONF"
+	"$command" -t -c "$TITER_CONF" > /dev/null
+	eend $?
+}
+
+start_pre() {
+	# /run/titer (pid_file, admin_socket), /var/lib/titer (lists), /var/log/titer (access_log)
+	checkpath -d -m 0750 -o "$TITER_USER:$TITER_USER" /run/titer /var/lib/titer /var/log/titer || return 1
+	if ! grep -q "^[[:space:]]*pid_file[[:space:]]\+$pidfile[[:space:]]*\$" "$TITER_CONF"; then
+		eerror "$TITER_CONF needs \"pid_file $pidfile\" for this script"
+		return 1
+	fi
+	"$command" -t -c "$TITER_CONF" > /dev/null || return 1
+	# the firewall, policy routing and forwarding of the directives firewall and forwarding, made as root and
+	# recorded in /var/lib/titer/changes.json (titer(8) "SYSTEM CHANGES"); taken back by stop_post
+	"$command" system apply -c "$TITER_CONF" || return 1
+}
+
+stop_post() {
+	# the runtime changes of titer system apply taken back: the clients go directly while titer is stopped
+	"$command" system undo --stop -c "$TITER_CONF"
+}
+
+start_post() {
+	# ready once titer has written the pid file (bounded: TITER_WAIT tenths of a second)
+	local i=0
+	while [ ! -s "$pidfile" ] || ! kill -0 "$(cat "$pidfile")" 2> /dev/null; do
+		i=$((i + 1))
+		if [ "$i" -ge "$TITER_WAIT" ]; then
+			eerror "titer did not start (see syslog: titer)"
+			return 1
+		fi
+		sleep 0.1
+	done
+}
+
+reload() {
+	ebegin "Reloading $name"
+	local r
+	"$command" -t -c "$TITER_CONF" > /dev/null || { eend 1; return 1; }
+	"$command" system apply -c "$TITER_CONF" > /dev/null || { eend 1; return 1; }
+	# titerctl waits for the reload and fails when titer refused it; 3: titer.conf has no admin_socket
+	/usr/sbin/titerctl -c "$TITER_CONF" reload
+	r=$?
+	if [ "$r" -eq 3 ]; then
+		start-stop-daemon --signal HUP --pidfile "$pidfile" --exec "$command"
+		r=$?
+	fi
+	eend "$r"
+}
+
+upgrade() {
+	ebegin "Starting the new $command"
+	local old i=0
+	old=$(cat "$pidfile")
+	start-stop-daemon --signal USR2 --pidfile "$pidfile" --exec "$command" || { eend 1; return 1; }
+	# the new process writes its pid into the pid file once it is ready (bounded: 30 s)
+	while [ "$(cat "$pidfile" 2> /dev/null)" = "$old" ]; do
+		i=$((i + 1))
+		if [ "$i" -ge 300 ]; then
+			eend 1 "no new process within 30 s (see syslog: titer upgrade)"
+			return 1
+		fi
+		sleep 0.1
+	done
+	eend 0
+}

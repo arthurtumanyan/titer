@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# An installation over a package under another name that provides titer-bin (a local or distribution build): its
+# service still runs, with the binary that was removed; it starts the new one and hands its listening sockets over
+# (SIGUSR2), as on an upgrade. On a first installation the service is not running and nothing is done.
+if [ -e /run/openrc/softlevel ] && rc-service --exists titer && rc-service titer status > /dev/null 2>&1; then
+	rc-service titer upgrade || echo "titer: the new binary did not take over; rc-service titer restart starts it" >&2
+fi
+exit 0

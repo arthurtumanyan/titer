@@ -1,0 +1,12 @@
+# titer service settings (docs/INSTALL.md "OpenWrt"); titer itself is configured in /etc/titer/titer.conf.
+
+config titer 'main'
+	option enabled '1'
+	option conf '/etc/titer/titer.conf'
+	# '1': nftables (table inet titer) sends the TCP connections to ports 80 and 443 arriving on
+	# redirect_iface to titer's transparent listener on redirect_port, while titer runs
+	option redirect '0'
+	option redirect_iface 'br-lan'
+	option redirect_port '8443'
+	# seconds titer gets to close its connections on stop before it is killed
+	option term_timeout '30'

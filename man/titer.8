@@ -1,0 +1,396 @@
+.\" SPDX-License-Identifier: AGPL-3.0-only
+.\" Copyright (c) 2026 Arthur Tumanyan
+.TH TITER 8 2026-11-05 "titer 1.0.0" "System Administration"
+.SH NAME
+titer \- hostname-aware traffic router and proxy
+.SH SYNOPSIS
+.B titer
+.RB [ \-c
+.IR file ]
+.RB [ \-t ]
+.RB [ \-m
+.IR facts ]
+.RB [ \-V ]
+.RB [ \-\-licences ]
+.RB [ \-h ]
+.br
+.B titer ctl
+.RI [ options ]
+.I command
+.RI [ args ...]
+.br
+.B titer system
+.BR show | apply
+.RB [ \-c
+.IR file ]
+.br
+.B titer system undo
+.RB [ \-\-stop ]
+.RB [ \-c
+.IR file ]
+.br
+.B titer system status
+.RB [ \-\-json ]
+.SH DESCRIPTION
+.B titer
+routes TCP connections by what the client announces in clear text: the TLS server name (SNI), ALPN protocols,
+TLS version, Encrypted Client Hello presence and JA4 fingerprint, or the HTTP Host.
+It never terminates TLS and needs no certificates.
+Rules in
+.BR titer.conf (5)
+decide per connection whether to allow or refuse it and how to reach the destination.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIfile\fR"
+Configuration file; default
+.IR /etc/titer/titer.conf .
+.TP
+.BR \-t ", " \-\-test
+The configuration and all rule files are read, the first error is reported with file and line, and titer exits.
+.TP
+.BR \-m ", " \-\-match " \fIfacts\fR"
+Load the configuration and print the rule that would decide a connection with these facts, as
+.IP
+.RS
+.B rule
+.I N
+.RI ( file : line ):
+.I actions
+.RE
+.IP
+or
+.B no rule matched: default allow|deny
+when none does. For the
+.B listener
+fact naming a
+.B dns
+listener only the rules that name that listener decide; when none matches, the answer is
+.B no rule of dns listener
+.I NAME
+.B matched: forwarded to dns_upstream.
+No traffic is involved. Facts are written like rule conditions:
+.BI host " NAME" ,
+.BI client " IP" ,
+.BI dst " IP" ,
+.BI listener " NAME" ,
+.BR proto " tls|http|quic|udp" ,
+.BI alpn " P1,P2" ,
+.BI ja4 " FINGERPRINT" ,
+.BR ech " yes|no" ,
+.BR connect_mismatch " yes|no" ,
+.BR tls " 1.0|1.1|1.2|1.3" ,
+.BI time " DAY HH:MM" .
+Facts left out: no hostname, client 192.0.2.1, no destination address (rules with
+.B dst
+do not match; a name is not looked up), no listener, proto tls, no ALPN, no JA4, ech no, connect_mismatch no, TLS 1.3 (none for
+.BR "proto http" ),
+current local time. Example:
+.IP
+.B titer \-m \(dqhost www.example.com client 10.0.0.5 time wed 10:00\(dq
+.TP
+.BR \-V ", " \-\-version
+The version and the features this binary was built with are printed, and titer exits. A configuration that
+uses a feature the binary was built without is refused with the feature's name.
+.TP
+.BR \-\-licences ", " \-\-licenses
+Print titer's licence (the file LICENSE), an empty line and the third-party notices (the file
+THIRD-PARTY-NOTICES: the components the binaries and the handbook contain and their licence texts), and exit;
+exit status 1 when the output cannot be written. The texts are built into the binary, so a binary on its
+own (a static binary, a binary copied out of a package) carries them; the packages also install both files
+(see LICENCE).
+.TP
+.BR \-h ", " \-\-help
+Print a short usage text and exit.
+.SH SYSTEM CHANGES
+Build feature firewall.
+Everything titer changes on the machine outside its own files is made by
+.B titer system
+as root and recorded, before it is made, in the journal
+.I /var/lib/titer/changes.json
+(root's, mode 0644, replaced atomically; at most 64 changes and 64 KiB). The daemon itself changes nothing.
+Only these changes exist:
+.B nft-table
+(the nftables table
+.BR "inet titer" ,
+the only table titer writes),
+.B ip-rule
+and
+.B ip-route
+(the policy rule
+.B fwmark
+.I MARK
+.B lookup
+.I TABLE
+and the local default route of that table, for TPROXY) and
+.B sysctl
+(net.ipv4.ip_forward and net.ipv6.conf.all.forwarding, with the value before). All of them
+are runtime state: each carries the boot and network namespace it was made in, and after a reboot it is dropped
+from the journal without an undo (its state went with that boot). Every read of the journal checks it: a file that
+is not a regular file of root's, is writable by others, or names anything outside these changes, is refused and
+nothing is run.
+.TP
+.B titer system show
+Prints what
+.B apply
+would do for the configuration (the
+.BR firewall ,
+.B firewall_*
+and
+.B forwarding
+directives of
+.BR titer.conf (5)):
+the commands and the nftables ruleset, for a firewall managed otherwise. Needs no root and changes nothing.
+.TP
+.B titer system apply
+Makes the configuration's changes and takes back those of the same configuration it no longer asks for (a
+firewall turned off, the leftovers of a titer that crashed). The packaged services run it as root before titer
+starts and in a reload (systemd
+.BR ExecStartPre=+ " and " ExecReload=+ ,
+OpenRC
+.BR start_pre ,
+OpenWrt
+.BR start_service ).
+Root acts only on a configuration file of root's, neither writable by group or others, reached through
+directories that are all root's and not writable by group or others (every directory a name of the path is looked
+up in, from /, those of followed links included). A
+configuration that sets no
+.BR firewall ,
+.B firewall_*
+or
+.B forwarding
+directive needs no such file: apply then does nothing and leaves the journal as it is, whoever owns the file.
+One that sets such a directive in a file of another user,
+or one others may write, is refused with the file, its owner, its mode and the fix named, nothing is applied, and
+the service does not start: the firewall is never built from a file the service's user could change. Only the
+first word of each line of such a file is looked at, nothing else of it is parsed as root. The file is opened
+without following a symbolic link of its own name, and only after it is found to be a regular file (a FIFO or a
+device is refused unopened); owner and mode are taken from that open file and its text is read from it. The path
+is walked from / one name at a time; a symbolic link anywhere on it, of a directory or of the file, is followed
+only in a directory of root's not writable by others (at most 8 in all); in any other directory it is refused,
+neither the file it names nor its text used. In a directory root may not trust, a file that belongs to root or to
+another user than the directory's owner is refused unread, with or without firewall directives (a hard link to a
+file elsewhere, whatever its link count), and so is a file with more than one name. Of a trusted file only the
+text is parsed and its firewall directives checked: the files it names (rules, lists, users, keys, pages)
+are neither opened nor checked by apply, since titer reads them as the user it runs as (the unit's
+.BR User=titer ),
+and
+.B titer \-t
+run as that user checks them. A change that fails takes back
+every runtime change of the configuration (the clients go directly, as with titer stopped) and exits 1, so the
+service does not start. A policy rule or route of another program in the way is refused, never taken over. Each
+entry names its configuration: instances of titer@.service keep apart, and a change one configuration made is
+refused for another one.
+.TP
+.B titer system undo
+Takes back every change of the journal, newest first (the removal of the package runs it;
+.B titerctl undo
+is the same).
+With
+.B \-\-stop
+(the services' stop:
+.BR ExecStopPost=+ ,
+.BR stop_post ,
+.BR stop_service )
+only the configuration's
+.RB ( \-c )
+table and policy routing go; forwarding stays on, so that the clients keep their route while titer is stopped.
+An undo is idempotent: a change that is gone already counts as undone, a sysctl someone
+changed since is left as it is. A change that cannot be undone stays in the journal (exit 1).
+.TP
+.B titer system status
+The journal, one line per change with its configuration and whether it is of this boot
+.RB ( "titerctl changes" ;
+.B \-\-json
+as one JSON object). Any user may run it.
+.PP
+.B TITER_JOURNAL
+names another journal file (an absolute path; the tests). Exit status 0, 1 when a change failed or the journal is
+refused, 2 for a wrong argument; a titer without the feature has no journal (apply, undo and status exit 0).
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT
+Stops titer: the listeners and all connections are closed, the pid file is removed, and titer exits with status 0. Under systemd,
+.B STOPPING=1
+is sent first. A SIGTERM that comes during a drain
+.RB ( "titerctl drain" ,
+the old process of a binary upgrade) with an end lets the drain go on to that end instead: titer exits when the
+open connections have ended, at the latest at the drain's deadline or
+.B drain_timeout
+after the signal, whichever comes first (logged once). So a Kubernetes
+.B preStop
+handler
+.B titerctl drain 25s
+followed by the kubelet's SIGTERM finishes the open connections. A drain without any end (no duration,
+.BR "drain_timeout 0" )
+stops at once as before; a second SIGTERM, and SIGINT, always stop at once.
+.TP
+.B SIGHUP
+Reloads: the configuration file and every rule source are read again and used for new connections; also
+.BR "titerctl reload" .
+Connections already open keep the settings and the rules they started with. The settings that only a new
+process can apply (listeners, workers, user, admin sockets and the others listed under RELOADING in
+.BR titer.conf (5))
+keep their values; the log names the ones that changed. A file in the access log is opened again at its path,
+so a log moved away by logrotate is continued in a new file. If the configuration file or a rule source cannot
+be read, has an error, or uses a feature this version cannot run, the error is logged and nothing changes.
+A signal reports nothing back:
+.B "titerctl reload"
+waits for the result and fails when the reload was refused, and the packaged service files reload with it
+.RB ( "systemctl reload" ,
+.BR "rc-service titer reload" ,
+.BR "/etc/init.d/titer reload" ),
+falling back to SIGHUP where the configuration has no
+.BR admin_socket .
+With
+.BR user ,
+titer reads the files as that user. Rule files are also read again by themselves when one of them changes (see
+.BR titer.conf (5),
+.BR rules ).
+.TP
+.B SIGUSR2
+Binary upgrade: titer starts the binary at the path it was started by (a symbolic link is followed anew, so
+the file it names at that time runs), with the same arguments, and hands
+it every listening socket, the admin sockets, the access log and the systemd connection. The new process reads
+the configuration and the rules, takes the descriptors its configuration still names (by address and path)
+and closes the others; it opens listeners that are new, and runs as the user the old one runs as by then
+(after
+.BR user ,
+without root: a new listener on a port below 1024 needs CAP_NET_BIND_SERVICE, and the files it reads have to be
+readable by that user). titer runs with no_new_privs and a bounding set cut to the capabilities it keeps, so
+file capabilities set on the titer binary
+.RB ( setcap )
+are ignored by the new process; capabilities come from the start (root, or the service manager's
+.BR AmbientCapabilities= )
+and those kept as ambient carry over. Unlike SIGHUP, it applies every setting of the configuration file, and what the old
+process holds in memory (counters, accounting, rules added with titerctl, upstream health, rate limits) starts
+empty. Once its workers run, the old process tells systemd the new main pid
+.RB ( MAINPID= ),
+leaves the admin sockets and the pid file to it, and drains: no new connections, exit with status 0 when
+its connections have ended (or at
+.BR drain_timeout ).
+No connection is refused meanwhile: both processes accept on the same sockets until the old one stops. If the
+new process exits, cannot be started or is not ready within
+.BR upgrade_timeout ,
+the reason is logged, the pid file is written again, and the old process goes on as before. Another SIGUSR2
+while a new process starts, or while titer drains, is ignored and logged. A titer built without the
+.B upgrade
+feature (as with
+.BR "make FEATURES=minimal" )
+logs that it was built without it and goes on; started by an upgrading titer, it refuses to take over and
+exits with status 1, so the old one goes on. Under systemd:
+.BR "systemctl kill \-\-kill\-whom=main \-s SIGUSR2 titer"
+(without
+.B \-\-kill\-whom=main
+every process of the unit gets the signal) or
+.BR "titerctl upgrade" .
+.SH ENVIRONMENT
+titer works with systemd without libsystemd; see
+.I packaging/systemd
+for the unit files.
+.TP
+.B NOTIFY_SOCKET
+titer sends
+.B READY=1
+once its workers run (systemd
+.BR Type=notify ),
+and
+.B STOPPING=1
+on SIGTERM, SIGINT and
+.BR "titerctl drain" .
+The socket is connected at start, before
+.B user
+switches the user. A socket that cannot be reached is logged, and titer runs without notifications. After a
+binary upgrade the old process sends
+.BI MAINPID= PID
+for the new one and nothing more; the new one uses the old one's connection and sends no
+.BR READY=1 .
+.TP
+.BR WATCHDOG_USEC ", " WATCHDOG_PID
+titer sends
+.B WATCHDOG=1
+every half of
+.B WATCHDOG_USEC
+(systemd
+.BR WatchdogSec= ),
+each time only after every worker has answered: a worker stuck in a loop or a lock stops the pings, and
+systemd restarts titer. Ignored when
+.B WATCHDOG_PID
+names another process. A binary upgrade does not pass
+.B WATCHDOG_PID
+on: the new process is the one that pings.
+.TP
+.BR LISTEN_PID ", " LISTEN_FDS
+Socket activation: the listening sockets from descriptor 3 on are used for the
+.B listen
+directives with the same address (a
+.B *:PORT
+listener takes a socket for IPv4 and IPv6,
+.B [::]:PORT
+an IPv6-only one, a tproxy listener a transparent one); the workers share such a socket. Listeners without a
+socket are opened by titer itself, and so are always those of
+.B dns
+and
+.B quic
+listeners (a TCP socket at the address of one, with no other listener there, is an error that says so). A socket that is not a listening TCP socket, matches no
+.B listen
+directive or differs from it is an error at start. The variables are removed from the environment.
+.TP
+.BR TITER_FDS ", " TITER_READY
+Set by titer for the new process of a binary upgrade: the descriptors handed over, and the pipe on which the
+new process says that it is ready. Removed from the environment at start.
+.TP
+.B TITER_SECCOMP
+Set by titer once its system call filter is in place
+.RB ( yes " or " log ;
+see
+.B seccomp
+in
+.BR titer.conf (5)),
+so that the new process of a binary upgrade does not add the same filter again. Ignored unless that process
+was started by an upgrade and a filter is in place.
+.TP
+.B TITER_LANDLOCK
+Set by titer once its Landlock rules are in place (see
+.B landlock
+in
+.BR titer.conf (5)),
+so that the new process of a binary upgrade can tell that rules it cannot lift stay. Ignored unless that
+process was started by an upgrade.
+.TP
+.BR JOURNAL_STREAM ", " INVOCATION_ID
+When set (titer runs under systemd), log lines have no timestamp: journald adds its own.
+.SH EXIT STATUS
+.TP
+.B 0
+success (with
+.BR \-t :
+the configuration is valid)
+.TP
+.B 1
+the configuration or a rule file is invalid or cannot be read, something it asks for cannot be carried out
+(for example
+.B bind classifier
+without a
+.BR classifier ,
+or a
+.B tproxy
+listener without CAP_NET_ADMIN), a
+listening socket cannot be opened, or a socket from systemd does not fit the configuration
+.TP
+.B 2
+wrong command-line usage, or invalid
+.B \-\-match
+facts
+.SH LICENCE
+titer is free software, Copyright (c) 2026 Arthur Tumanyan, licensed under the GNU Affero General Public
+License, version 3 only (AGPL-3.0-only). The licence is the file LICENSE: in /usr/share/doc/titer/copyright
+(Debian, Ubuntu), /usr/share/licenses/titer (Fedora, RHEL, Alpine Linux), /usr/share/doc/titer (OpenWrt, the
+container image) and beside the static binaries, with THIRD-PARTY-NOTICES in the same place (Debian, Ubuntu:
+/usr/share/doc/titer). Contact: arthurtumanyan@gmail.com; the project's site: https://titer.network.
+.SH SEE ALSO
+.BR titer.conf (5),
+.BR titerctl (8);
+docs/HANDBOOK.md (the handbook)
+.SH BUGS
+Problems are reported as issues of the project's repository,
+https://github.com/arthurtumanyan/titer/issues; other enquiries go to arthurtumanyan@gmail.com.

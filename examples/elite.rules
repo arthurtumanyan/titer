@@ -1,0 +1,7 @@
+# Rules for elite.conf (titer.conf(5), section RULES). First match wins; default allow.
+
+# Trackers get nothing, through either listener.
+host .tracker.example                              -> deny
+# Plain HTTP of the office network: also without cookies and with a common User-Agent (header anonymous goes
+# further than elite, which keeps them).
+client 192.168.1.0/24 host .private.example proto http -> header anonymous

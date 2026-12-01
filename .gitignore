@@ -1,0 +1,15 @@
+/build/
+/titer
+*.o
+debian/titer/
+debian/titer-doc/
+debian/titer-monitoring/
+debian/.debhelper/
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+debian/debhelper-build-stamp
+__pycache__/
+*.pyc
+packaging/monitoring/.env
+packaging/monitoring/titer.password

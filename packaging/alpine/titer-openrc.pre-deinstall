@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# a running titer is stopped before its init script and binary are removed (removed first: titer-openrc); then every
+# system change titer recorded is taken back (titer(8) "SYSTEM CHANGES"): the stop took back the service's runtime
+# ones, changes made without the service go now. titer-openrc stays while any package provides titer-bin (the
+# virtual package of the titer binary), so this runs only when the service goes.
+if [ -e /run/openrc/softlevel ] && rc-service --exists titer && rc-service titer status > /dev/null 2>&1; then
+	rc-service titer stop
+fi
+[ ! -x /usr/sbin/titer ] || /usr/sbin/titer system undo || true
+exit 0

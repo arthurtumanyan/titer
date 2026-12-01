@@ -1,0 +1,42 @@
+# Prometheus and Grafana for titer (docs/MONITORING.md "Prometheus and Grafana"): make monitoring-up.
+# Both use the host's network and listen on 127.0.0.1 only: Prometheus :9090, Grafana :3000.
+# Prometheus reads titer's admin endpoint at 127.0.0.1:9180 with the login in titer.password
+# (prometheus.yml); Grafana asks for the admin login (password in .env).
+name: titer-monitoring
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    network_mode: host
+    restart: unless-stopped
+    # the user that owns titer.password (mode 600) and the data directory, written into .env by make monitoring-up
+    user: "${MONITORING_UID:?make monitoring-up writes it into .env}:${MONITORING_GID:?make monitoring-up writes it into .env}"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=127.0.0.1:9090
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./titer.password:/etc/prometheus/titer.password:ro
+      - ${MONITORING_DATA:?make monitoring-up writes it into .env}/prometheus:/prometheus
+  grafana:
+    image: grafana/grafana-oss:12.1.0
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: "3000"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?make monitoring-up writes it into .env}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/titer.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+volumes:
+  grafana-data:

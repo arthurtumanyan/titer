@@ -1,0 +1,214 @@
+.\" SPDX-License-Identifier: AGPL-3.0-only
+.\" Copyright (c) 2026 Arthur Tumanyan
+.TH TITERCTL 8 "2026" "titer 1.0.0" "System Administration"
+.SH NAME
+titerctl \- control a running titer
+.SH SYNOPSIS
+.B titerctl
+.RB [ \-s
+.I SOCKET
+|
+.B \-c
+.IR CONFIG ]
+.I COMMAND
+.RI [ ARGS ...]
+.br
+.B titer ctl
+.RB [ \-s
+.I SOCKET
+|
+.B \-c
+.IR CONFIG ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+.B titerctl
+is the
+.BR titer (8)
+program called by that name (a link), or
+.B titer ctl
+with the same options and commands (no link needed, as with the static binary). It sends one command to a running titer through its
+.B admin_socket
+(see
+.BR titer.conf (5))
+and prints the answer. titer answers only root and the user it runs as (no password: the
+.B admin_users
+logins are for the HTTP endpoint); commands that change something are logged by titer with the caller's uid
+and pid. The control socket has a thread of its own in titer: clients of the HTTP endpoint cannot delay it.
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-socket " \fIPATH\fR"
+The control socket (default
+.IR /run/titer/titer.sock ).
+.TP
+.BR \-c ", " \-\-config " \fIFILE\fR"
+Take the socket from the
+.B admin_socket
+line of this configuration file.
+.TP
+.BR \-h ", " \-\-help
+Print a short usage text and exit.
+.SH COMMANDS
+.TP
+.BR stats " [\fIN\fR]"
+Counters, upstreams and the N largest hosts and clients (default 20, at most 100000) as JSON, the same as
+.B "GET /stats"
+(which counts N above 1000 as 1000), rendered for this command.
+.TP
+.B metrics
+The counters in the Prometheus text format, the same as
+.B "GET /metrics"
+(the 10000 host names with the most bytes), rendered for this command.
+.TP
+.BR top " [\fBhosts\fR|\fBclients\fR] [\fIN\fR] [\fBbytes\fR|\fBconns\fR|\fBdenied\fR]"
+A table of the N largest rows (default: hosts, 20, ordered by bytes; \fBconns\fR orders them by connections, \fBdenied\fR by denied connections): connections, denied connections,
+bytes up (from the client) and down. Needs
+.B account_max
+above 0, and for
+.B clients
+also
+.B account_clients
+yes. Clients are named as
+.B client_address
+says.
+.TP
+.B conns
+One line per open connection:
+.I ID LISTENER CLIENT DESTINATION HOST STATE
+.BI up= N
+.BI down= N
+.BI age= N s.
+STATE is hello, classify, connect, via or relay; on proxy and socks listeners also request, socks (the SOCKS5 or
+SOCKS 4 handshake), udp (a SOCKS5 UDP association; the destination is its relay address) and resolve; closing after a last answer (a refusal, 403, 407 or a TLS alert), while titer waits up to
+1 s for the client to close. The destination is \- while the hello is read.
+The flows of quic listeners are listed the same way, with
+.BI proto= quic
+or
+.BI proto= udp
+at the end of the line; their STATE is hello (the ClientHello is being read), resolve (an upstream name is being
+looked up), flow (relayed) or dropped (denied: its datagrams are dropped until it is idle). Connections and flows
+share one sequence of IDs.
+.TP
+.BI kill " ID"
+Close that connection now, with a reset to both sides (access log result
+.BR killed ),
+or end that flow (the same result; a dropped flow was logged when it was decided).
+.TP
+.B reload
+The configuration file and every rule source are read again, as on SIGHUP, and the result is waited for:
+.B reloaded
+when they are used,
+.B "reloaded; changed but kept until titerctl upgrade:"
+and the directives that only a new process applies when some of them changed, or exit status 1 and the reason
+when nothing changed (the configuration and rules in use stay). titer waits at most 10 seconds for the reload;
+when network sources are still being fetched then, the answer is
+.B "the reload is still running after 10 s"
+with exit status 1, and the result goes to titer's log.
+.TP
+.BR drain " [\fIDURATION\fR]"
+No more connections are accepted (the listening sockets are closed); titer exits when the open connections have ended,
+or after DURATION (e.g. 30s, 5m; without one,
+.B drain_timeout
+of
+.BR titer.conf (5)),
+when the rest are closed (access log result
+.BR drained ).
+titer exits with status 0. A SIGTERM during the drain waits for it (see
+.BR titer (8),
+SIGNALS).
+.TP
+.B upgrade
+A binary upgrade, as on SIGUSR2 (see
+.BR titer (8)):
+answered at once with
+.IR "upgrade started; the log has the outcome" .
+From then on titerctl reaches the new process. A titer built without the
+.B upgrade
+feature answers with exit status 1 and says so.
+.TP
+.B rules show
+Every rule in use, in order, as it was written:
+.I N ORIGIN:LINE: RULE.
+.TP
+.BI "rules add" " RULE"
+A rule is added ahead of all others, used at once by new connections. Added rules stay across reloads, until titer
+stops (at most 1000; a binary upgrade starts without them); their origin is
+.BR titerctl .
+A rule that does not parse, or that the rules cannot be built with, is refused and nothing changes.
+.TP
+.BI "rules del" " N"
+The N-th rule added with
+.B rules add
+(as numbered in its origin,
+.BI titerctl: N\fR)
+is removed.
+.TP
+.B lists
+Every host list of titer.conf: its source (a URL without its password), its format, and the entries added with
+.BR "list add" .
+.TP
+.BI "list add" " NAME PATTERN"
+A host pattern
+.RI ( NAME ", *." NAME " or ." NAME ,
+as in the plain list format) to the list
+.IR NAME
+is added, used at once by new connections (rules with
+.BR hostlist ).
+Added entries stay across reloads, also when the list's own source changes, until titer stops (at most 10000;
+a binary upgrade starts without them).
+A list that titer.conf does not name, a pattern that is not one, or one added already is refused.
+.TP
+.BI "list del" " NAME PATTERN"
+A pattern added with
+.B "list add"
+is removed;
+entries of the list's own source are changed there.
+.TP
+.BR changes " [" \-\-json ]
+The system changes recorded in titer's journal
+.I /var/lib/titer/changes.json
+(the firewall and forwarding of
+.BR "titer system apply" ),
+read from the file without titer
+.RB ( "titer system status" ;
+titer(8), SYSTEM CHANGES). Build feature firewall.
+.TP
+.B undo
+Takes back every change of that journal as root
+.RB ( "titer system undo" ):
+titer's nftables table and policy routing, forwarding to its earlier value.
+A running titer service gets them back at its next start or reload. Exit status 1 when a change
+stays.
+.TP
+.B status
+titer's version.
+.TP
+.B help
+The list of commands.
+.SH EXIT STATUS
+.TP
+.B 0
+done; the answer is on standard output
+.TP
+.B 1
+titer refused the command; the reason is on standard error
+.TP
+.B 2
+usage error, or titer cannot be reached
+.TP
+.B 3
+the configuration file given with
+.B \-c
+has no
+.B admin_socket
+line (the packaged service scripts then reload with SIGHUP, without waiting)
+.SH EXAMPLES
+.nf
+titerctl top clients 10
+titerctl rules add 'host ads.example.net -> deny'
+titerctl conns | grep ' relay '
+titerctl drain 5m
+.fi
+.SH SEE ALSO
+.BR titer (8),
+.BR titer.conf (5)

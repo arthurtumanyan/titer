@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Grafana of titer-monitoring under OpenRC (titer-monitoring(8)); in no runlevel until titer-monitoring enable.
+
+name="titer-grafana"
+description="Grafana of titer-monitoring"
+command="/usr/sbin/titer-monitoring"
+command_args="exec grafana"
+command_user="titer-monitoring:titer-monitoring"
+command_background=yes
+pidfile="/run/titer-grafana.pid"
+# the server's messages to syslog
+error_logger="logger -t titer-grafana -p daemon.notice"
+output_logger="logger -t titer-grafana -p daemon.info"
+retry="TERM/30/KILL/5"
+
+depend() {
+	use net logger
+	after titer
+}
+
+start_pre() {
+	checkpath -d -m 0755 -o root:root /var/lib/titer-monitoring || return 1
+	checkpath -d -m 0750 -o titer-monitoring:titer-monitoring /var/lib/titer-monitoring/grafana
+}

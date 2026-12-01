@@ -1,0 +1,14 @@
+# Rules for dns.conf (titer.conf(5), section RULES). First match wins.
+# On a dns listener: allow = answer with titer's address, deny = 0.0.0.0 and ::,
+# no matching rule for the listener = relayed to dns_upstream.
+
+# Blocked names get 0.0.0.0 and :: (the client connects nowhere).
+listener lan,lan6 hostlist blocked                 -> deny
+# Names whose HTTPS goes through titer.
+listener lan,lan6 host .video.example,.social.example -> allow
+listener edge host .example.com                    -> allow
+
+# The sni listeners: a name the dns rules sent here may connect, with a rate limit for video.
+listener sni,sni6 host .video.example              -> ratelimit 8mbit per client
+listener sni,sni6 host .social.example             -> allow
+listener sni,sni6                                  -> deny close

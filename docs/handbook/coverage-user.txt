@@ -1,0 +1,69 @@
+# What the handbook states that only a machine or an account of the user proves (another operating system, the
+# dialogs of a desktop, a cloud provider's service): tests/handbook_check.py fails for a line of a chapter that
+# names one (its USER_ONLY words) and is not listed here, and for an entry whose words are no longer in its chapter.
+# Each entry was verified on such a system; that verification is outside this tree's tests and cannot be repeated
+# with them.
+# CHAPTER | exact words of the line (8 characters or more) | what proves it
+
+18 | ![titerctl talks to the admin socket, mode 0600, answered for root and titer's user only, | verified on that system, outside this tree's tests
+03 | **Chrome, Chromium, Edge** (Linux): a start with `--proxy-server=http://192.168.1.1:3910`, | verified on that system, outside this tree's tests
+03 | settings, which they read. GNOME Settings (48): Network, Proxy, "Network Proxy" on, Configur | verified on that system, outside this tree's tests
+03 | host 192.168.1.1`); KDE Plasma: chapter 4. Chrome 158, Chromium 160 and Edge 158 ran both t | verified on that system, outside this tree's tests
+03 | settings in a desktop session of their own; the dialog was c | verified on that system, outside this tree's tests
+03 | Settings 48.4 of Debian 13, and the settings it wrote too | verified on that system, outside this tree's tests
+04 | **Browsers, with the PAC file** (Firefox ESR 153, Chrome 158, Chromium 160 and Edge 158 ra | verified on that system, outside this tree's tests
+04 | through titer, the policies and the dialog's labels included, the GNOME and KDE Plasma set | verified on that system, outside this tree's tests
+04 | the desktop's setting (the next rows), or the policies | verified on that system, outside this tree's tests
+04 | `gsettings set org.gnome.system.proxy mode auto` and `gsettings set org.gnome.sy | verified on that system, outside this tree's tests
+04 | `~/.config/kioslaverc`, group `[Proxy Settings]`: `ProxyType=2` and `Proxy | verified on that system, outside this tree's tests
+04 | `3910`, "Also use this proxy for HTTPS"; Chrome, Chromium, Edge: `--proxy-server=http://19 | verified on that system, outside this tree's tests
+04 | or on KDE Plasma System Settings, Network, Settings, Proxy: | verified on that system, outside this tree's tests
+04 | The desktops' dialogs were clicked through in GNOME Settings 48.4 (Debian 13) and in the Sys | verified on that system, outside this tree's tests
+04 | `kcmshell5 kcm_proxy`), and the settings they wrote took Chrome, Chromium and Edge through t | verified on that system, outside this tree's tests
+04 | Firefox ESR 153 with its default, the system's settings, took GNOME's | verified on that system, outside this tree's tests
+04 | Automatic and Manual settings as well. GNOME's "Network Proxy" switch takes effect at once: | verified on that system, outside this tree's tests
+04 | WPAD (below) and found the proxy through it. Plasma's page says that Firefox and Chromium do | verified on that system, outside this tree's tests
+04 | Chrome, Chromium and Edge used them, in a session with `XDG_CURRENT_DESKTOP=KDE`; Plasma's s | verified on that system, outside this tree's tests
+05 | `--proxy-server=socks5://192.168.1.1:1080` (they send the names | verified on that system, outside this tree's tests
+05 | `gsettings set org.gnome.system.proxy mode manual`, `host` `192.168.1.1` and `po | verified on that system, outside this tree's tests
+05 | takes GNOME's SOCKS host. SOCKS 4 has no password | verified on that system, outside this tree's tests
+05 | Firefox on GNOME's SOCKS host against a listener with | verified on that system, outside this tree's tests
+11 | Chrome, Chromium, Edge | verified on that system, outside this tree's tests
+11 | Each answer was loaded with Firefox ESR 153, Chrome 158, Chromium 160 and Edge 158 (Linux) | verified on that system, outside this tree's tests
+03 | **Windows** (11): Settings, Network & internet, Proxy, under "Manual proxy setup" the row | verified on that system, outside this tree's tests
+03 | `ProxyServer` `192.168.1.1:3910`), which Edge, Chrome and Firefox (with its default, the s | verified on that system, outside this tree's tests
+03 | The dialog was clicked through in Windows 11 Enterprise (Microsoft's evaluation, OS build | verified on that system, outside this tree's tests
+03 | Edge 157, Chrome 158 and Firefox ESR 153 went through titer with what it wrote; with the p | verified on that system, outside this tree's tests
+03 | The files under `/etc/titer` stay for the next chapters. Windows: the same dialog, the swi | verified on that system, outside this tree's tests
+03 | which Edge no longer went through titer). | verified on that system, outside this tree's tests
+04 | setting or Windows' "Manual proxy setup" (chapter 3), or on KDE Plasma System Settings, Ne | verified on that system, outside this tree's tests
+04 | Chrome and Firefox fetched the PAC file and went through titer; a script URL that answered | verified on that system, outside this tree's tests
+04 | through titer, and the registry policies took Edge and Chrome through titer and, removed, | verified on that system, outside this tree's tests
+09 | tests/integ/test_units_systemd.py), or `nameserver 192.168.1.1` in `/etc/resolv.conf`. Win | verified on that system, outside this tree's tests
+09 | `Set-DnsClientServerAddress -InterfaceAlias Ethernet -ResetServerAddresses`). Windows then | verified on that system, outside this tree's tests
+09 | name got 0.0.0.0 and a name of `listener dns host .example.com -> allow` titer's address, | verified on that system, outside this tree's tests
+11 | Edge 157, Chrome 158 and Firefox ESR 153 on Windows 11 showed the same codes and pages | verified on that system, outside this tree's tests
+04 | Settings, Network & internet, Proxy, under "Automatic proxy setup" the row "Use setup script" | verified on that system, outside this tree's tests
+20 | on Windows the "Port" of "Manual proxy setup" | verified on that system, outside this tree's tests
+20 | Firefox on Windows ignores policies set as registry values (none active) | verified on that system, outside this tree's tests
+04 | Android (16) | verified on that system, outside this tree's tests
+04 | On Android the Wi-Fi network's dialog above with Proxy | verified on that system, outside this tree's tests
+04 | Save; Android notes there | verified on that system, outside this tree's tests
+04 | "The HTTP proxy is used by the browser but may not be used by the other apps." Chrome on Android | verified on that system, outside this tree's tests
+09 | Android (16): the Wi-Fi network | verified on that system, outside this tree's tests
+11 | and Chrome 133 on Android 16 | verified on that system, outside this tree's tests
+20 | Chrome on Android loads a name that titer's dns listener denies, and titer logs no query of it | verified on that system, outside this tree's tests
+09 | DNS server of the phone's default network. Android keeps the mobile network up beside Wi-F | verified on that system, outside this tree's tests
+09 | "Mobile data always active", on by default, even with mobile data off), and while Wi-Fi is | verified on that system, outside this tree's tests
+09 | (with Android's check pointed at a port that refuses, and in one run where Chrome loaded a | verified on that system, outside this tree's tests
+20 | `gpupdate /force` on a domain member: "Windows could not resolve the computer name", and the GPO's proxy does | verified on that system, outside this tree's tests
+08 | AWS NLB: "Proxy protocol v2" on the target group; nginx stream: `proxy_protocol on;`). The | verified on that system, outside this tree's tests
+08 | client behind the balancer; no real NLB was run. A connection without a valid | verified on that system, outside this tree's tests
+15 | The list is the site's: other metadata services (AWS over IPv6 `fd00:ec2::254`, Alibaba Cl | verified on that system, outside this tree's tests
+15 | 169.254.169.254 through the proxy and the socks listener, while `fd00:ec2::254` and `100.1 | verified on that system, outside this tree's tests
+15 | dst 127.0.0.0/8,::1/128,169.254.0.0/16,fe80::/10,fd00:ec2::254/128,100.100.100.200/32 -> d | verified on that system, outside this tree's tests
+15 | host intranet.example dst fd00:ec2::254       => 1 | verified on that system, outside this tree's tests
+19 | **A load balancer in front of a gateway** that sends the PROXY protocol (AWS NLB with prox | verified on that system, outside this tree's tests
+19 | options of other providers; the NLB's header with AWS's TLVs emulated by HAProxy in tests/ | verified on that system, outside this tree's tests
+19 | no real NLB run) gives titer the clients' addresses on reverse and sni listeners (`listen | verified on that system, outside this tree's tests
+20 | with SOCKS v4, its own setting or GNOME's SOCKS host | verified on that system, outside this tree's tests

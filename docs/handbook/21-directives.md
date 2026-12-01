@@ -1,0 +1,480 @@
+# 21. Directives
+
+<!-- handbook: part V, kind reference -->
+
+This chapter covers every directive of titer.conf.
+
+## What it lists
+
+Every directive titer.conf takes, in the order of titer.conf(5): its synopsis, whether a reload applies it or a new process is needed (`titerctl upgrade`, chapter 16), and its full description; at the end the forms of durations, sizes and rates. The task chapters show the directives in working setups; this chapter is where a directive is looked up. `titer -t` checks a configuration against the same rules.
+
+## How it is made
+
+The entries are those of the DIRECTIVES section of man/titer.conf.5; whether a reload applies a directive comes from the settings src/live.c names as kept until a new process. tests/doccheck.py fails when a directive of src/config.c has no item in the man page. The text is the man page's, with its fonts dropped.
+
+## Entries
+
+59 directives, in the order of titer.conf(5).
+
+### listen
+
+`listen ADDRESS:PORT MODE [name=NAME] [proxy_protocol] [keep_client_ip] [elite] [backlog=N] [answer=IP,...] [ttl=N] [deny_answer=titer|unspecified]`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Accept connections (a dns listener: queries). May be given up to 32 times. ADDRESS:PORT is 192.0.2.1:8443, \[2001:db8::1\]:443 or \*:443 (all IPv4 and IPv6 addresses). MODE says where the destination comes from:
+
+- **transparent**: the original destination of a connection redirected by nftables or iptables REDIRECT (or DNAT).
+
+- **tproxy**: the local address of a connection delivered by nftables/iptables TPROXY. Needs CAP\_NET\_ADMIN.
+
+- **reverse**: the upstream of the matching rule; clients connect to titer directly.
+
+- **sni**: the host name the client sent (TLS SNI, or the HTTP Host header), resolved by titer, on the port the client connected to; clients connect to titer directly, typically because a DNS server answers their names with titer's address. A rule's upstream or via applies as on other listeners (with via the name goes to that proxy, which resolves it). A connection without a host name is closed (no-destination), an unknown name is logged as resolve-failed, and a name that resolves to titer itself is refused as a loop. An sni listener connects to any name a client sends, so it must be on a loopback, private or link-local address (see open\_proxy).
+
+- **dns**: a DNS server on UDP and TCP (build feature dns), for clients that use titer as their DNS server: the names the rules choose are answered with titer's address, so that their connections come to titer's other listeners on that address (an sni listener on ports 443 and 80, typically), and every other query is relayed to dns\_upstream. A query is matched against the rules that name this listener in a listener condition, and only those (a rule without one, such as \* -&gt; allow, never decides a query): its host is the name asked for, its client the address it came from; a rule with proto, alpn, ja4, tls, ech yes or connect\_mismatch yes never matches a query. A name such a rule allows (also with upstream or via) is answered by titer: A with the IPv4 address the query came to, AAAA with the IPv6 one (an empty answer for the other family), or the addresses of answer=; a denied name gets 0.0.0.0 and :: (with deny\_answer=titer the answer of an allowed name instead), and a name denied with deny close gets NXDOMAIN without records, for every type (the answer Firefox's DNS-over-HTTPS canary use-application-dns.net is to get). Other types of these names (HTTPS, SVCB, MX, ...) get an empty answer, so that no HTTPS record sends a client elsewhere. The TTL of these answers is ttl= (seconds, 0-86400, default 60).
+
+Every other query (and every query of a dns listener without name=) is relayed as it is, except its ID: each one goes out from a socket of its own (a new port) with a random ID, a reply counts only when it comes from that server with that ID and the same question, and the client gets it with its own ID. A server that does not answer within 2 seconds is replaced by the next one (a single server is asked twice); when none answers, the client gets SERVFAIL. A TCP query is forwarded over TCP; a truncated UDP answer goes to the client as it is (the client asks again over TCP). A query that is not a standard query gets NOTIMP, a malformed one FORMERR, a response or a message shorter than a header no answer. At most 1024 forwarded queries are under way at a time (more get SERVFAIL); at most 256 TCP clients are served, each one query at a time; a TCP connection without a query for 10 seconds, or that does not take its whole answer within 10 seconds, is closed. A dns listener must be on a loopback, private or link-local address (an open resolver is used to flood others with answers; see open\_proxy). titer opens its sockets itself, never from systemd socket activation (port 53 needs root or CAP\_NET\_BIND\_SERVICE before the user switch); a UDP or TCP port that is in use already is an error at the start (the UDP socket is never shared with another program). A binary upgrade hands both sockets to the new process; a drain takes no more queries (the UDP socket stays open only for the answers), answers the forwarded queries under way (until drain\_timeout) and closes TCP clients that wait for nothing (no query forwarded, none partly read or unread in the socket, no answer being written).
+
+- **proxy**: an explicit HTTP proxy (build feature httpproxy): clients are configured to use titer as their proxy. A CONNECT host:port request opens a tunnel. titer decides it first on the host asked for, connects to the destination, and only then answers 200 (see ANSWERS): a refusal gets 403, a failure 502 or 504, both before any tunnel. A rule that needs what only the tunnel's first bytes tell (proto, alpn, ja4, ech, tls\_min, tls\_max, connect\_mismatch; for an address asked for, also the host conditions) and would allow is decided after the 200, as is the deny answer that belongs inside a TLS session (deny alert). Then titer reads the TLS hello inside the tunnel, so every rule works as for the other listeners, and connect\_mismatch compares the TLS name with the host asked for: the tunnel's first bytes are decided again, by every rule, and a connection made for the CONNECT carries the tunnel when the same rule decides it (another rule makes its own, as does a destination that closed it while the client was silent: nothing was sent on it yet). A tunnel whose first bytes are then refused leaves the destination a connection that carried nothing. A plain HTTP request in proxy form (GET http://host/path) is passed on as GET /path, with the Host header taken from the URL, Proxy-Authorization, Proxy-Connection, Connection and Keep-Alive removed, and Via: 1.1 NAME (see proxy\_name) and Connection: close added: one request per connection, which ends with its answer (by Content-Length or chunked coding, else when the server closes). The destination is the host and port asked for (a name is resolved by titer, its addresses tried in turn), unless the rule has an upstream; with via the name is sent to that proxy, which resolves it. A failure before an answer gives a plain HTTP request 502 (504 for a timeout; 508 when the via proxy answered 508 Loop Detected) with the page of error\_page and a Proxy-Status field (RFC 9209), also the first request inside a CONNECT tunnel (nothing was sent into it yet), a denied one 403 (unless the rule says deny reset); a request that is not a proxy request gets 400 (431 when its head is longer than hello\_max, 408 when it is not complete within hello\_timeout), a missing or wrong login 407, a request whose Via already names this titer 508 (a loop). Without proxy\_users a proxy listener must be on a loopback, private or link-local address (see open\_proxy).
+
+- **socks**: a SOCKS5 server (RFC 1928; build feature socks), for clients set to use a SOCKS proxy (curl -x socks5h://, browsers, ssh ProxyCommand), that also serves SOCKS 4 and SOCKS 4a (below). CONNECT and UDP ASSOCIATE are served (BIND gets reply 7). The target of a CONNECT may be an IPv4 or IPv6 address or a host name, which titer resolves. As a proxy listener's CONNECT, it is decided on the name or address asked for and connected before the answer: a refusal gets reply 2 (connection not allowed by ruleset), a failure its code (see ANSWERS), the rest success; then titer reads the first bytes inside the tunnel: the rules see the TLS hello (or the HTTP Host), and connect\_mismatch compares the TLS name with the name asked for. With proxy\_users the client must log in with user/password (RFC 1929); without it, no login is asked for and the same address rule as for proxy applies. A request that is refused gets its RFC 1928 reply code (4 for a target that is not a host name or port 0, 8 for an unknown address type) and a close; a denied or failed CONNECT gets the code of ANSWERS; one decided after the success answer (by the tunnel's first bytes) gets the TLS alert or is closed.
+
+SOCKS 4 and 4a (a first byte 4: Firefox with SOCKS v4 and on GNOME's SOCKS host, curl --socks4, --socks4a): CONNECT to an IPv4 address (4) or, with the address 0.0.0.x (x not 0), to the host name after the user-id (4a), which titer resolves; served as a SOCKS5 CONNECT (the same rules, facts, limits and timeouts), answered with reply 90 (granted) once connected, or 91 (rejected) for a refusal or a failure before it. The user-id (at most 255 bytes) is read past: it is no login, is not logged and matches no rule. BIND, port 0, the address 0.0.0.0 or a name that spells it (0, 0.0.0.0., 0x0), a user-id or a name of more than 255 bytes (without its NUL), a name that is no host name, and every SOCKS 4 request on a listener with proxy\_users (SOCKS 4 has no password) get reply 91 (rejected) and a close; logged as bad-request or, with proxy\_users, auth-required. SOCKS 4 has no UDP.
+
+UDP ASSOCIATE (RFC 1928 section 7) answers with the address of a UDP relay: titer's address the client connected to, with a port of its own. Datagrams are taken only from the client's IP address (and from one port: the one the request named, otherwise the first one used); fragments (FRAG not 0) are dropped. Each destination, an address or a name that titer resolves, is decided by the rules once, as proto udp with the name as host; datagrams to a denied destination are dropped and logged. A destination gets a socket of its own, connected to it, with the rule's bind, dev and mark; only that destination's answers are passed back. A rule with upstream, via, proxy\_protocol, ratelimit or bind classifier cannot be followed for UDP: its datagrams are dropped (never sent another way). At most 16 destinations are in use per association; a new one replaces the one used longest ago. The association ends with its TCP connection, after idle\_timeout without datagrams, or when the client sends anything on the TCP connection.
+
+- **quic**: QUIC and other UDP flows delivered by nftables/iptables TPROXY (build feature quic), for HTTP/3: the name, ALPN and JA4 are read from the ClientHello in the client's QUIC Initial packets (version 1 and 2; nothing else is decrypted), and the first matching rule decides the flow (one client address and port with one original destination). Its datagrams are held until then (at most 16 or 64 KB). allow sends them to the original destination (or the rule's upstream; a name is resolved for each flow, within connect\_timeout), with bind, dev and mark; the replies leave from the original destination's address and port. deny drops them, so that browsers fall back to TCP. A flow that is not QUIC is decided as proto udp without a host. via, proxy\_protocol, ratelimit and bind classifier do not apply: such a flow is refused. With keep\_client\_ip the socket to the destination is bound to the client's address, so that the server sees the real client (not for a flow sent to titer's own address). A flow sent to titer's own address goes to the rule's upstream (none: to the name in the hello, resolved, on the listener's port, as on an sni listener; from a public address of titer's only with open\_proxy yes; no name: no-destination); a flow TPROXY sends to titer's own machine is refused as a loop. A flow ends after idle\_timeout without datagrams; a hello not complete after hello\_timeout ends it as hello-timeout. At most max\_connections flows (and max\_connections\_per\_client from one client address), and 256 waiting for a hello, 32 of them from one client address. Needs CAP\_NET\_ADMIN.
+
+Every listener accepts both TLS and plain HTTP and detects which from the first byte. name= (1-31 characters of A-Z a-z 0-9 \_ -) is used by the listener rule condition. proxy\_protocol expects a PROXY protocol v1 or v2 header from the connecting side; its client address is then used for rules, limits and logs, and a connection without a valid header is reset. Not on proxy, socks, dns and quic listeners. keep\_client\_ip (only with tproxy and quic) connects to the destination from the client's own address, so that the server sees the real client. elite (not on dns and quic) makes the listener an elite (high-anonymity) proxy: every plain HTTP request head titer rewrites (absolute-form requests of a proxy listener, requests rewritten by header rules) goes to the server without titer's Via, without the client's Via entries and without the fields that name a client or a proxy: Forwarded, X-Forwarded-\*, X-Real-IP, Client-IP, True-Client-IP, X-Client-IP, X-Cluster-Client-IP, X-Originating-IP, CF-Connecting-IP, Proxy-Connection, X-Proxy-ID and the like. Cookies, User-Agent and header set fields stay. Loop detection is unchanged: the CONNECT to a via http:// proxy still carries titer's Via (it goes to that proxy, not to the server), and a request naming titer is still refused with 508. backlog= sets the listen queue (1-65535, default 4096; of a dns listener: its TCP socket). answer= (only dns) gives the addresses of titer's answers in place of the one the query came to: at most 4 IPv4 and 4 IPv6 addresses, comma-separated (for titer behind a NAT, or listeners on other machines). ttl= (only dns): see above. deny\_answer= (only dns) says what a name denied by a rule of the listener gets (other than with deny close, which is NXDOMAIN): unspecified (the default) 0.0.0.0 and ::, so that the client connects nowhere; titer the answer of an allowed name (the address the query came to, or those of answer=, with ttl=), so that the client's connection comes to titer's other listeners on that address and gets the deny answer of their rules there: the 403 page over plain HTTP, the alert of deny alert in TLS. The listener the client reaches decides the connection by its own rules, not by the dns listener's rule: a rule such as listener sni hostlist blocked -&gt; deny alert gives the alert there. The query is counted and logged as blocked as the default is; the log of a rule names the answer as "blocked, titer's address". At least one listen is required.
+
+### user
+
+`user NAME`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Switch to this user, its group and its supplementary groups (from /etc/passwd and /etc/group) once the listening sockets, the admin sockets, the logs and the pid file are open, before any connection is accepted. titer must start as root for this, or as that user already (then nothing changes, and the start logs the same "running as user" line with "started as that user: nothing to switch"); a user that does not exist is an error of titer -t. Real, effective and saved ids all change, so there is no way back to root. Of root's capabilities titer keeps only what the configuration it starts with needs: CAP\_NET\_ADMIN for a quic listener, a tproxy listener with keep\_client\_ip or a rule with mark, CAP\_NET\_RAW for a rule with dev (kernels before 5.7 need it for SO\_BINDTODEVICE); they are ambient, so a binary upgrade keeps them. With or without user, seccomp and landlock, titer sets no\_new\_privs and cuts its capability bounding set down to the capabilities it keeps (all those it holds when it does not switch), so that no program it starts, the new process of a binary upgrade included, gains a capability from file capabilities or a set-user-ID bit. Everything later runs as the user: rule files, lists and the key file of client\_address hash are read with its rights when they are reloaded, a reload that brings a mark rule while titer has no CAP\_NET\_ADMIN is refused, and the pid file and the admin\_socket (handed over to the user on the socket's own descriptor; when a link or another file has taken the socket's place by then, the start is refused) are removed at the stop only when the user may remove them. The files titer opens as root before the switch (access\_log and pid\_file) are opened without following a link that someone else may have planted: a link on the path is followed only when root made it in a directory that only root may change (as /var/run -&gt; /run or /dev/stdout), and an existing file must have one name and belong to root, titer or the user; otherwise the start is refused with the reason. A missing log file and its missing directories, and a missing pid file, are made by root for the user (owner the user; mode 0640, 0750 and 0644), so that the user opens them again after a rotation, at a reload and in a binary upgrade.
+
+### seccomp
+
+`seccomp yes|no|log`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+A seccomp-bpf filter that allows titer only the system calls it makes, installed after the user switch and before any thread starts; it holds for every thread and for a binary upgrade. Calls with another architecture's numbers (x32 on x86\_64, i386 calls through int 0x80) are refused too. Namespaces are refused: unshare, setns, and clone with a CLONE\_NEW\* flag; clone3, whose flags a filter cannot read, fails with ENOSYS, and the C library uses clone instead. ioctl is allowed only with the requests made for titer (FIONREAD in name resolution, SIOCGIFINDEX for a link-local nameserver in resolv.conf, TCGETS and TIOCGPGRP for a bash wrapper script at titer's path, TCGETS2 where glibc asks it instead of TCGETS (glibc 2.44), TIOCGWINSZ for musl's isatty and stdout); any other request (TIOCSTI among them) is refused. yes (default): a refused call, in any thread, stops titer with SIGSYS after the line titer: seccomp: system call N is not allowed on stderr; the kernel also writes an audit record of type 1326 with code=0x30000 (Linux 4.14 or later; in the kernel log, or in auditd's log when auditd runs), unless trap is missing from /proc/sys/kernel/seccomp/actions\_logged, audit is off or the kernel's printk rate limit drops it. log: refused calls are allowed but the kernel logs each (Linux 4.14 or later), to find a call titer is missing before switching to yes. no: no filter. On an architecture titer has no filter for (it has one for x86\_64, i386, aarch64, arm, riscv64, mips o32 and n64, ppc64 and s390x) or a kernel without seccomp, titer warns and runs without one. A binary upgrade cannot lift a filter: what runs at titer's path runs under it (a wrapper script there may only exec titer), the new titer adds its own only for a stricter mode, and a switch to no or from yes to log applies after a restart.
+
+### landlock
+
+`landlock yes|no`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Landlock file system rules, set after the user switch and before any thread starts; they hold for every thread and for a binary upgrade. yes (default): titer may read beneath the directories of titer.conf, the rules files, list paths (a list directory itself), proxy\_users and proxy\_user\_features (when files), admin\_users, client\_key and beneath /etc, /usr, /lib, /lib64 and /sys/devices/system/cpu (name resolution, time zone, CPU count), the file /proc/sys/net/ipv4/ip\_local\_port\_range (split among the workers, read again by the new titer of a binary upgrade), and the directory that /etc/resolv.conf, /etc/hosts, /etc/nsswitch.conf, /etc/host.conf or /etc/gai.conf links to when it is a link out of /etc (Ubuntu: /run/systemd/resolve); write and create files and directories beneath that of the access\_log; write, truncate, create and remove files in that of the pid\_file; remove files and create sockets in that of the admin\_socket; and, with the feature upgrade, run programs beneath its own directory (also that of the file a link at its path points to), /usr, /lib and /lib64 (a wrapper script at titer's path may start nothing elsewhere). Everything else is refused (EACCES); a reload that reads a file outside fails with that reason and the note titer.conf(5) landlock: outside the file system rules, and the configuration and rules in use stay. The rules name directories, so a file replaced by a rename (an editor, logrotate) stays reachable; a directory that titer.conf names only after the start needs a restart. With Landlock ABI 6 (Linux 6.12) titer may also not signal processes or connect to abstract unix sockets outside its own rules. The network is not restricted. A kernel without Landlock (before 5.13, or without landlock in its lsm= list) logs a warning, and titer runs without rules. no: no rules. A binary upgrade cannot lift them: the new titer adds its own for its titer.conf, which can only narrow them (until the kernel's limit of 16 nested rule sets; then the inherited ones stay), and a switch to no applies after a restart.
+
+### workers
+
+`workers auto|N`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Worker threads (1-1024). Default auto: one per CPU.
+
+### max_connections
+
+`max_connections N`  
+Applied by a reload.
+
+Connections at the same time (1-1000000, default 65536). titer raises its open-file limit, as far as the hard limit allows, to 6 descriptors per connection, 2 more per connection with quic listeners (their flows), 1280 more with dns listeners (forwarded queries and TCP clients), 64 per worker (the empty pipes it keeps for its next connections), and 1024 to spare. It warns, at the start and at a reload, when the limit stays below the descriptors needed plus 64. When the descriptors run out all the same, a listener that cannot accept is left alone for 100 ms and the new clients wait in the kernel's queue meanwhile; one warning a second says so (accept: Too many open files; new connections wait).
+
+### max_connections_per_client
+
+`max_connections_per_client N`  
+Applied by a reload.
+
+Connections at the same time from one client address (0 = unlimited, the default). Flows of quic listeners are counted apart from TCP connections, with the same limit.
+
+### hello_timeout
+
+`hello_timeout DURATION`  
+Applied by a reload.
+
+Time a client has to send its TLS ClientHello or HTTP request head (default 5s). A ClientHello or request head that has started but is not complete by then is refused (bad-hello); a connection that sent nothing, or bytes of another protocol, is decided without a hostname.
+
+### connect_timeout
+
+`connect_timeout DURATION`  
+Applied by a reload.
+
+Time allowed to connect to the destination (default 5s). With via it applies to the connection to the proxy and, again, to the proxy's answer. Each upstream of a list that is tried gets its own connect\_timeout.
+
+### idle_timeout
+
+`idle_timeout DURATION`  
+Applied by a reload.
+
+A relayed connection with no traffic in either direction for this long is closed (default 5m).
+
+### upgrade_timeout
+
+`upgrade_timeout DURATION`  
+Applied by a reload.
+
+A binary upgrade (SIGUSR2, titerctl upgrade; see titer(8)) waits this long for the new process to start its workers (default 60s). A new process that is not ready by then is stopped, and titer goes on as before. Needs the build-time feature upgrade.
+
+### drain_timeout
+
+`drain_timeout DURATION`  
+Applied by a reload.
+
+How long a drain waits for the open connections: after a binary upgrade the old process, and titerctl drain without a duration. The connections still open then are closed (access log result drained). 0 (the default) waits as long as they last. It also bounds a SIGTERM that comes during a drain (see titer(8)).
+
+### hello_max
+
+`hello_max SIZE`  
+Applied by a reload.
+
+Bytes buffered while waiting for the ClientHello or request head (1k-64k, default 16704). The response head an HTTP proxy listener reads from the server starts in a buffer of this size and may grow up to 256 KiB; a longer one ends the connection as bad-response.
+
+### health_check
+
+`health_check off|tcp|tls`  
+Applied by a reload.
+
+How the upstreams of rules with two or more upstreams (and no via) are checked, every health\_interval, by one thread, independently of traffic (default tcp). tcp needs the connection to be accepted within health\_timeout. tls also sends a ClientHello (TLS 1.2 and 1.3; the server name is the rule's first exact host pattern, if it has one) and needs a TLS record back (a handshake message or an alert). Checks leave like the rule's connections do (bind, dev, mark). An upstream named by several rules is checked once, with the first of them. off runs no checks: an upstream that is down is tried again by one real connection after health\_interval.
+
+### health_interval
+
+`health_interval DURATION`  
+Applied by a reload.
+
+Time between checks (100ms-1h, default 5s).
+
+### health_timeout
+
+`health_timeout DURATION`  
+Applied by a reload.
+
+Time a check may take (100ms-1h, default 2s); at most health\_interval.
+
+### health_rise
+
+`health_rise N`  
+Applied by a reload.
+
+Successful checks in a row that bring a down upstream up again (1-100, default 2). A real connection that succeeds brings it up at once.
+
+### health_fall
+
+`health_fall N`  
+Applied by a reload.
+
+Failures in a row, of checks or of real connections, that take an upstream down (1-100, default 3).
+
+### admin
+
+`admin ADDRESS:PORT`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Read-only HTTP endpoint: GET /metrics (the Prometheus text format) and GET /stats (JSON, with titer's proxy\_name and its listen modes as roles; /stats?top=N for the N largest hosts and clients, default 20; N above 1000 counts as 1000). Nothing can be changed through it. Without admin\_users anyone who can reach it can read the statistics (host names and client addresses), on loopback every local user: bind it to a loopback or management address. titer -t and the start warn when it has no admin\_users (on loopback too), unless admin\_users none says that no login is wanted, and the start warns when it is not a loopback address. The per-host families of /metrics name the 10000 host names with the most bytes (so that the answer stays far below its 64 MiB limit with account\_max up to 1000000); /stats and titerctl top show the others.
+
+The endpoint has a thread of its own (titerctl has another, so HTTP clients cannot delay it) that serves every connection without blocking, one request per connection, within these fixed limits: 64 connections at a time (another is answered 503 at once and closed); per client address (an IPv6 address counts by its /64) 8 connections at a time and 10 requests a second, 20 at once (beyond that: 429 at once); a request head of at most 8192 bytes, read within 2 s, and its answer written within 2 s (else the connection is closed without an answer). A body (/metrics, and /stats for each value of N) is rendered at most once a second and the requests in between get the same body; at most 8 bodies are rendered a second in all (beyond that: 429). With admin\_users, a request without a login is answered 401 ("authorization required") and counts as no failure, so that a browser's first request does not delay the login typed after it; a wrong login is answered 401 ("login failed"), and then the logins of that client address are not checked for 250 ms, doubled with each further failure up to 8 s: such a request is answered 401 with the time left in its body and in Retry-After (counted as backoff). The count starts again after a successful login or a minute without failure. Failed logins also count per network (IPv4 /24, IPv6 /48): once two of its addresses have failed in a row, every failure from it steps the network's backoff and holds the failing address as long; in each backoff two logins of its untrusted addresses are checked, the others refused unchecked ("too many failed logins from this network"). Logins of untrusted addresses are checked at most 5 a second, 10 at once, in all, those of networks with recent failures at most 3 a second, 6 at once, of it (beyond: 429, counted as auth-rate). An address that logged in well in the last day is trusted: always checked. A new operator address inside an attacked network gets in within one backoff (8 s at most), or from another network or titerctl. Up to 256 client addresses and 256 networks are remembered (the one seen longest ago is replaced; one with a failed login in the last minute only after the others, an address with a good login in the last day last). Refused requests are counted in titer\_admin\_refused\_total by reason (auth, limit, rate, backoff) and the bodies rendered in titer\_admin\_renders\_total; /stats has both under admin.
+
+### admin_users
+
+`admin_users FILE|none`  
+Applied by a reload.
+
+none says that the endpoint is meant to have no login (no warning about it). Otherwise logins for the admin endpoint, in the format of proxy\_users: one user:password per line, read when titer starts and at every reload (and checked by titer -t); the start and every reload warn when the file is readable by its group or others. With it, every request needs Authorization: Basic with one of these logins (the password compared in constant time); one without it, or with a wrong one, gets 401 with WWW-Authenticate: Basic realm="titer". The login travels unencrypted: on an address that is not a loopback one, titer warns about it. Needs admin. The control socket (admin\_socket) takes no password: its file mode and peer check decide.
+
+### admin_socket
+
+`admin_socket PATH`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Unix socket for titerctl(8), at most 107 bytes long (a relative path also after it is joined to the directory of the configuration file). titer creates it with mode 0600 (a socket file left by an earlier run is replaced; any other file there stops the start) and answers only root and its own user, whatever the file's mode. Commands that change something are logged with the caller's uid and pid. Removed when titer stops.
+
+### proxy_users
+
+`proxy_users FILE|URL`  
+Applied by a reload.
+
+Logins for proxy and socks listeners: one user:password per line (users 1-63, passwords 1-127 characters), \# starts a comment. Each user once: a name given again refuses the source, naming both lines. At most proxy\_users\_max users (1024 unless set): from the next one on, the users are not used (they cannot log in), and the start, every reload and titer -t log a warning that names the source and says no more users are allowed, with how many are left out and the line of the first. It is read when titer starts and at every reload (and checked by titer -t); the file is meant to be readable by titer only: the start and every reload warn when it is readable by its group or others. A client of a proxy listener without a valid Proxy-Authorization: Basic login gets 407; a SOCKS5 client must log in with user/password (RFC 1929); a SOCKS 4 client, which has no password, is refused (reply 91).
+
+With build feature netsrc the logins may come from a network source, written as for rules: redis://\[\[USER\]:PASSWORD@\]HOST\[:PORT\]\[/DB\]/KEY is a hash, read with HGETALL, each field a user and its value the password (HSET KEY alice secret adds or changes one, HDEL KEY alice removes one; a field holding : is refused, as is a field starting with \# (it would make a comment line); the fields are taken in byte order of their names, so the users past the limit are the last names; a Redis ACL user needs SELECT, HGETALL and, for redis\_channel, SUBSCRIBE); riak://HOST\[:PORT\]/BUCKET/KEY is an object holding the text of the file. Besides the start and every reload, titer fetches it again every source\_interval and, for Redis, at each message on redis\_channel; when its text changed, the configuration in use is made a new version with the new logins: only they are read (titer.conf, admin\_users, deny\_page and error\_page are not read again, the version in use shares them); the log says proxy\_users reloaded and how many users. A build that fails (a bad line, a features file with a mistake) keeps the logins in use, is logged, and is tried again at every source\_interval and redis\_channel message until it succeeds. The fetches run beside the other work of titer (a slow server holds up no titerctl command), and a stop ends a fetch under way. A hash that is empty or does not exist and an empty Riak object mean no logins at all: every client of the proxy and socks listeners is refused, and a warning says so (a file without users stays an error). A fetch that fails (the server down or too slow, a key of another type, a refused command, a text of more than 1 MiB (for a Redis hash the reply: with its protocol around the fields, about twice the text for short fields), a hash reply that is not pairs, Riak's 404, which it also answers while nodes are down, another HTTP status) keeps the logins in use and is logged, without the URL's password; at the start and for titer -t it is an error.
+
+When the logins change (a network source, a reload), every open connection whose login is not in the new logins, whose password changed (the connection logged in with the old one), or that no longer has the feature of proxy\_user\_features that the connection uses, is ended and logged as user-revoked; the log says how many. A connection accepted before the change whose login arrives after it is checked against the new logins.
+
+With redis:// and riak:// the passwords cross the network in clear, and Riak's HTTP interface has no login: whoever can write to the hash or the object can give themselves a login. Neither has TLS here: the servers belong on the same machine (a loopback address) or on a network only titer and the administrators reach; a Redis ACL user for titer may only read (the commands above).
+
+### proxy_users_max
+
+`proxy_users_max N`  
+Applied by a reload.
+
+The most logins proxy\_users holds (1-1000000, default 1024); the users past it cannot log in, and a warning says no more users are allowed. A reload applies a change. A login costs the same whatever N (a check compares a few entries of a hash bucket). Each user takes about 220 bytes: only the logins in use are kept (an older version of the configuration that open connections still use keeps no table of them; its connections are checked against the logins in use), so at 1000000 users titer holds about 214 MB, and a change of the logins briefly twice that. A network source of the logins may be 256 bytes a user (at least 1 MiB). The admin endpoint's admin\_users keep a limit of 1024.
+
+### proxy_user_features
+
+`proxy_user_features FILE|URL`  
+Applied by a reload.
+
+What each login of proxy\_users may use: one user:feature,... per line, \# starts a comment; the features are http (plain HTTP requests through a proxy listener, GET http://...), connect (CONNECT tunnels through a proxy listener), socks (SOCKS5 CONNECT), udp (SOCKS5 UDP ASSOCIATE), all and none. Without this directive every login has every feature; with it, a login has only the features its line names, and one without a line none. A line for a user not in proxy\_users is passed over; an unknown feature or a malformed line refuses the whole source (the message names the line and the position of the word, never the word itself, which could be a password of a source given by mistake; the start, titer -t, a reload or a refetch fails with the line named, and the features in use stay). A login refused for a feature gets 403 (proxy) or reply 2, connection not allowed by ruleset (socks), and is logged as user-feature with its user; an open connection whose login loses the feature it uses is ended (user-revoked, see proxy\_users). A network source as for proxy\_users (Redis: a hash, each field a user and its value the features, as in HSET KEY alice connect,socks), fetched at the same times. Needs proxy\_users.
+
+### open_proxy
+
+`open_proxy yes|no`  
+Applied by a reload.
+
+Allow a proxy or socks listener without proxy\_users on a public address or on all addresses, and an sni or dns listener on one (they have no login) (default no: titer refuses to start, so that it is never an open proxy by mistake).
+
+### dns_upstream
+
+`dns_upstream IP[:PORT] ...`  
+Applied by a reload.
+
+The DNS servers that dns listeners forward to, 1-4, asked in this order (port 53 unless given; an IPv6 address with a port is written \[IPv6\]:PORT). Default: the nameserver lines of /etc/resolv.conf (at most 4; a link-local address such as fe80::1%eth0 keeps its interface), without titer's own dns listeners, so that a machine whose resolv.conf names titer forwards to the other servers; when none is left, titer refuses to start. A dns\_upstream that is one of titer's own dns listeners is an error (queries would loop). A reload reads it (and resolv.conf) again, for the dns listeners in use: a reload keeps them even when the file names others or none, so resolv.conf is read for them when the file read has no dns listener, and a dns\_upstream that is one of them refuses the reload.
+
+### dns_access_log
+
+`dns_access_log yes|no`  
+Applied by a reload.
+
+With yes (the default) and an access\_log, every query a dns listener answers gets a line there (time, listener, client, name, type, dns, rule, answer kind, rcode, milliseconds; JSON with access\_log ... json); no leaves these lines out (a busy resolver), the counters of the metrics go on. A reload applies it.
+
+### proxy_name
+
+`proxy_name NAME`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+titer's name in the Via fields it adds (RFC 9110 7.6.3): 1-63 letters, digits, ., \_ or -. Default: a random name, titer- and 8 hex digits, new at each start (it names no host and no version). titer adds Via: 1.1 NAME to the requests it writes: plain HTTP requests of a proxy listener, the CONNECT request to a via http:// proxy (after the Via entries the client's request came with), and requests rewritten by header rules (unless the rule removes or sets Via, as header anonymous does). A request that comes back with this name in its Via (on a proxy listener, or through a header rule) is answered 508 Loop Detected and logged as loop, as is one whose Via entries take 1024 bytes or more. Give each titer of a chain its own name, or keep the default. The name and the listen modes are in /stats.
+
+### account_max
+
+`account_max N`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Rows in each accounting table, per host name and per client address (0-1000000, default 1024; 0 turns accounting off). Each table takes 144 to 288 bytes per row (slots kept at most half full, their number rounded up to a power of two) and 64 bytes per row for the names (written only as rows are used; when names are longer than that on average, the table counts as full earlier). Each row counts finished connections, denied connections and bytes in each direction; a connection is counted when it ends. When a table is full, further names count under (other); connections without a host name count under (none). The rows are shown by titerctl top, /stats and, per host, by /metrics.
+
+### account_redis
+
+`account_redis URL`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+The counters are added to Redis hashes every account\_interval, and once more when titer stops: HINCRBY PREFIX:host:NAME and PREFIX:client:ADDRESS with the fields conns, denied, up and down (only what changed since the last push). URL: redis://\[\[USER\]:PASSWORD@\]HOST\[:PORT\]\[/DB\]/PREFIX. If a push fails, the changes of that interval are not sent again (they would be counted twice if Redis had applied them): the totals in Redis are a lower bound, and the failure is logged and counted in /metrics.
+
+### account_interval
+
+`account_interval DURATION`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+How often the counters are pushed to account\_redis (1s-1d, default 60s).
+
+### account_clients
+
+`account_clients yes|no`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Whether the per-client accounting table is kept (default yes). With no, only the per-host totals are kept: /stats has "account\_clients":false and no clients, titerctl top clients says that accounting per client is off, and account\_redis writes no PREFIX:client: hashes.
+
+### client_address
+
+`client_address full|truncate [V4BITS [V6BITS]]|hash [KEYFILE]`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+How titer's own records name a client: the access log, events, the per-client accounting rows (/stats, titerctl top clients, account\_redis) and titerctl conns. full (the default) is the address, with the port where the record has one. truncate keeps the network only, without a port: the first V4BITS bits of an IPv4 address (1-32, default 24) or V6BITS of an IPv6 address (1-128, default 48), as in 192.168.2.0/24 and 2001:db8:7::/48. hash names the client h: and 16 hex digits, SipHash-2-4 of the address (16 bytes, IPv4 as IPv4-mapped IPv6) under a 128-bit key, without a port. The key is read from KEYFILE (32 hex digits, white space around them allowed), at start and by titer -t; without KEYFILE it is random and new at each start. Rules, limits, the PROXY header and keep\_client\_ip still use the real address; titer's error log names no client address.
+
+### events
+
+`events URL`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Send an event for every denied connection (up to 4 lines, each a destination): one JSON object with the fields of the JSON access log (time, listener, client, dst, host, proto, rule, result, up, down, ms). redis://\[\[USER\]:PASSWORD@\]HOST\[:PORT\]\[/DB\]/CHANNEL publishes each event on CHANNEL; unix:PATH sends each as one datagram to a unix datagram socket (when its queue is full, titer waits up to source\_timeout for room; a receiver that is restarted is found again); http://HOST\[:PORT\]/PATH POSTs a JSON array of up to 100 events (any 2xx answer is success). Events wait in a queue of 1024; when it is full, events are dropped. Dropped, sent and failed deliveries are counted in /metrics; a destination that fails is logged once, and again when it works. source\_timeout limits each connection and answer.
+
+### rules
+
+`rules FILE|URL`  
+Applied by a reload.
+
+Rules are read from FILE or from a network source (see SOURCES); up to 16, read in the order given. A relative path is relative to the configuration file. titer watches the directory of each file and reads all rule files again 200 ms after one of them was written and closed, renamed into place, removed or touched. A file that is a symbolic link is followed (up to 4 links): a change of its target, or of the first name of a relative target in the link's directory (the ..data link that Kubernetes replaces to update a mounted ConfigMap), counts as a change of the file (at most 2 s after the first change, if changes keep coming), and on SIGHUP. New connections use the new rules; open connections keep theirs. A change that cannot be loaded (unreadable file, an error in a rule, a feature this version cannot run) is logged and the rules in use stay. To change a file in one step, write the new version under another name in the same directory and rename it over the old one.
+
+### list
+
+`list NAME PATH|URL [format auto|hosts|plain|adblock]`  
+Applied by a reload.
+
+A named host list for the rule condition hostlist, read from a network source (see SOURCES), from the file PATH or from every file in the directory PATH (in name order; not hidden files or names ending in ~), at start and on every reload; the files are watched like rule files. Up to 64 lists, names of 1-31 characters of A-Z a-z 0-9 \_ -. Formats, by line:
+
+- **hosts**: IP NAME \[NAME...\]: each name exactly (as a hosts file resolves it), e.g. 0.0.0.0 ads.example.com.
+
+- **plain**: NAME exactly, \*.NAME the names below it, .NAME both (the same as host patterns in rules).
+
+- **adblock**: \|\|NAME^ the name and the names below it; other adblock rules (exceptions, options, paths, cosmetic filters) are skipped.
+
+- **auto**: (default) each line by its look: adblock if it starts with \|\|, hosts if its first word is an IP address, plain otherwise.
+
+\# starts a comment, also after an entry; in adblock lists ! and \[ lines are comments. Lines that cannot be used are skipped and counted, and the log names the first one; the rest of the list is used. A missing file or directory is an error. A list takes about 50 bytes per name.
+
+### classifier
+
+`classifier PATH`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+The unix socket of a classifier for bind classifier, a service that answers per host name: titer sends GET /cc HTTP/1.0 with the host name in Host:, and reads the first line of the answer (after an HTTP head, if there is one); its second tab-separated field is the source address. Titer reads only up to that line and never waits on the data path: the connection waits, nothing else.
+
+### classifier_timeout
+
+`classifier_timeout DURATION`  
+Applied by a reload.
+
+Time the classifier has to answer (10ms-10s, default 500ms).
+
+### classifier_ttl
+
+`classifier_ttl DURATION`  
+Applied by a reload.
+
+How long an answer is reused for the same host name, by all workers (0-1d, default 60s; 0 asks every time). Only answers are reused: no answer within classifier\_timeout, an error, or a connection that ends before an answer line is asked again next time.
+
+### source_interval
+
+`source_interval DURATION`  
+Applied by a reload.
+
+How often network sources are fetched again (1s-1d, default 60s). Rules are rebuilt only when one of them changed. The fetches of a poll, of a redis\_channel message and of a reload run before titer takes the lock of its rule builds, so a slow server holds up no titerctl command; a reload that names a source of logins without any copy (it cannot be fetched) is refused with the reason at once; a stop ends a fetch under way, and a reload that it cuts short is not applied.
+
+### source_timeout
+
+`source_timeout DURATION`  
+Applied by a reload.
+
+Time allowed to connect to a network source, and for each read and write (100ms-60s, default 3s). A whole fetch of one source (connecting, the request and the whole answer) ends within 10 times this (30s by default): a server that sends a byte now and then fails like an unreachable one.
+
+### redis_channel
+
+`redis_channel NAME|off`  
+Applied by a reload.
+
+The Redis channel titer subscribes to on every Redis server it reads from; any message on it reloads all sources at once (default titer:reload). Connecting and subscribing take at most one source\_timeout; a subscription that fails or ends is tried again after source\_interval (at most 5 s), the wait doubling with each failure in a row up to 60 s, and the outage is logged once; when it is back, every source is fetched once (a message sent meanwhile was missed).
+
+### default
+
+`default allow|deny`  
+Applied by a reload.
+
+Verdict when no rule matches (default allow).
+
+### deny_page
+
+`deny_page FILE`  
+Applied by a reload.
+
+The page a denied plain HTTP request is answered with (see deny under Actions): 403 Forbidden with Content-Type: text/html; charset=utf-8, Cache-Control: no-store and Connection: close, for a request whose Accept field names text/html (with a q other than 0); any other request gets the line Forbidden as text/plain, a HEAD request the head alone. Without the directive a built-in page is sent: titer's mark as inline SVG, light and dark, phone width to desktop, no outside resources, the host, the rule, the client, the time and the request number, with a Content-Security-Policy that allows inline styles only. FILE is a template of at most 64 KiB without a NUL byte in which the placeholders {{host}} (the name asked for), {{rule}} (the rule's position in the rule set, default for the default verdict; never a file name), {{client}} (the client as client\_address writes it), {{time}} (UTC, 2026-11-19T10:00:00Z) and {{id}} (the connection's number, as titerctl conns shows it) are replaced, each value HTML-escaped (& &lt; &gt; " ' and control bytes); any other {{name}} of lower-case letters refuses the file (other braces stay as they are), and so do more than 256 placeholders, a link, a FIFO, a file writable by group or others and one owned by another user than root or titer's. It is read at the start, by titer -t, and again on every reload (a refused file leaves the configuration in use as it was); connections take the page of the configuration they were accepted with. A relative path is relative to the directory of this file; only its directory is on Landlock's read list, so a reload may name another file there. The placeholders of error\_page ({{status}}, {{reason}}, {{detail}}) may be used too: 403 Forbidden, denied and a sentence on the policy.
+
+### error_page
+
+`error_page FILE`  
+Applied by a reload.
+
+The page an HTTP client gets when its connection failed before anything was relayed (see ANSWERS): the status of the failure (502 Bad Gateway, 504 Gateway Timeout, 508 Loop Detected) with the head of deny\_page, the page for a request whose Accept field names text/html, else the phrase of the status and the cause as one line of text/plain (Bad Gateway: The destination refused the connection.). Without the directive a built-in page is sent, in the look of the built-in deny page. The template has the placeholders of deny\_page and {{status}} (the status line, 502 Bad Gateway), {{reason}} (the access-log result: resolve-failed, resolve-timeout, connect-failed, connect-timeout, loop, no-destination, via-failed, error) and {{detail}} (one sentence of titer's own on the cause), and the same checks: read at the start, by titer -t, and on every reload, refused (with the configuration in use kept) as a deny\_page file is.
+
+### log_level
+
+`log_level error|warn|info|debug`  
+Applied by a reload.
+
+Default info.
+
+### error_log
+
+`error_log stderr|syslog`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Where titer's own messages go. stderr (default): one line each with the level, and a timestamp unless run by systemd (journald adds its own). syslog: to /dev/log with facility daemon, tag titer\[PID\] and the level as severity (err, warning, info, debug). Messages before the configuration is loaded, such as configuration errors, always go to stderr.
+
+### access_log
+
+`access_log PATH|syslog|off [json]`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+One line per connection; off by default. A file is opened once at start, for appending (mode 0640); directories of PATH that do not exist are created (mode 0750). syslog sends each line to /dev/log as one message, facility daemon, severity info; a line that the syslog socket cannot take at once is dropped instead of holding up connections. With syslog in either directive, titer does not start when /dev/log cannot be reached.
+
+### access_log_format
+
+`access_log_format FIELD...`  
+Applied by a reload.
+
+The fields of each access-log line (text or JSON) and their order: any of time, conn (the id of titerctl conns), listener, client (as client\_address says, with the port in full mode), client\_ip (the address alone, as client\_address says), client\_port (only with client\_address full), dst, host, proto, rule, result, up, down, ms, user (the proxy login that succeeded, as log\_user says; never a name tried with a wrong password), alpn, ja4 (build feature ja4; without it the field has no value), tls (the highest version the ClientHello offered), ech (the TLS facts of the ClientHello) and socks (the SOCKS version of a socks listener's request: 4, 4a or 5), each at most once. A field left out is never written; one without a value on a connection (no login, no TLS) is left out of that line, except the positional ones of the text line (time, listener, client, dst, host, proto, result), written as -. The default writes the line titer always wrote, with user= after the duration: time listener client dst host proto rule result up down ms user. In the text line the positional fields are bare values, the others NAME=VALUE; a value is never split: a byte outside ! to ~, and % itself, is written as %XX. Changed by a reload, for connections that begin after it.
+
+### events_format
+
+`events_format FIELD...`  
+Applied by a reload.
+
+Build feature events: the fields of deny events, from the same list (always JSON). Default: every field but client\_ip and client\_port (which client holds).
+
+### log_user
+
+`log_user full|hash|none`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+How titer's records name a proxy login (the access log, deny events, the per-login metrics): full (the default) the name; hash "h:" and 16 hex digits of a keyed SipHash-2-4 of it, under the key of client\_address hash or a key drawn at each start; none not at all. Needs a restart to change.
+
+### pid_file
+
+`pid_file PATH`  
+A new process applies it (`titerctl upgrade` or a restart); a reload keeps the old value.
+
+Write the process id to this file. After a binary upgrade it names the new process, which writes it as the user titer runs as then: with user, the file has to be writable by that user (in a directory the user owns), otherwise the upgrade fails and the old process goes on; a pid file titer makes as root belongs to that user, one that root made or owns stays root's. It is opened as the logs are (no planted link followed, see user). Landlock lets titer create and remove files in the file's directory, so the start and every reload warn when that directory is not owned by the user titer runs as (naming the directory and its owner's uid).
+
+### firewall
+
+`firewall yes|no`  
+Applied by a reload.
+
+Build feature firewall: whether titer system apply (titer(8), SYSTEM CHANGES), run as root by the service before titer starts, loads the firewall of the transparent, tproxy and quic listeners into the nftables table inet titer (default no: titer changes nothing). The table is titer's alone (a table of that name is replaced) and titer writes into no other table; it is recorded in the journal /var/lib/titer/changes.json and removed when the service stops, so that the clients go directly while titer is not running. Root applies these directives (firewall, firewall\_\*, forwarding) only from a titer.conf of root's in a directory of root's, neither writable by others, with every directory above it root's and not writable by others as well; with one of them in a file of the service's user the service does not start. A transparent listener on a loopback address takes this machine's own TCP connections to firewall\_ports (nat output: all but those of the user titer runs as, the user directive or titer, and none to the machine itself); one on any other address takes those of the clients that arrive on firewall\_interfaces (nat prerouting, by redirect to the listener's port, or to its address when it has one; connections to the machine's own addresses are left alone). A tproxy listener takes them by TPROXY instead, a quic listener takes UDP to firewall\_quic\_ports; both mark the packets with firewall\_mark and add the policy routing that delivers them (a rule fwmark MARK lookup TABLE, and a local default route of firewall\_table, for each family that has such a listener). One listener of each kind per family; a transparent and a tproxy listener for the LAN of the same family are refused, as is a tproxy or quic listener on a loopback address. titer system show prints the commands and the ruleset without changing anything (the ruleset for a firewall managed otherwise). nftables (the nft program, with TPROXY: the kernel's nft\_tproxy and nft\_socket) is needed. The service's reload applies a change (systemd and OpenRC run titer system apply before titerctl reload; titerctl reload alone does not).
+
+### firewall_interfaces
+
+`firewall_interfaces IFACE...|any`  
+Applied by a reload.
+
+Build feature firewall: the interfaces whose clients' connections the firewall takes (1 to 16 names of at most 15 characters, or a prefix with a final \*, such as wlan\*), or any for every interface. Required with firewall yes and a listener for the LAN (not one on a loopback address only).
+
+### firewall_ports
+
+`firewall_ports PORT...`  
+Applied by a reload.
+
+Build feature firewall: the TCP ports the firewall sends to the transparent or tproxy listener, 1 to 32 (default 80 443). A port of another TLS protocol (993, 8443) may be added: titer decides it by its SNI.
+
+### firewall_quic_ports
+
+`firewall_quic_ports PORT...`  
+Applied by a reload.
+
+Build feature firewall: the UDP ports sent to a quic listener, 1 to 32 (default 443).
+
+### firewall_mark
+
+`firewall_mark MARK`  
+Applied by a reload.
+
+Build feature firewall: the packet mark of TPROXY, 1 to 0xffffffff, decimal or 0x hexadecimal (default 0x7469). A mark the machine uses otherwise (a mark rule of titer's own included) is to be avoided: such packets are delivered locally.
+
+### firewall_table
+
+`firewall_table TABLE`  
+Applied by a reload.
+
+Build feature firewall: the policy routing table of TPROXY, 1 to 4294967295 other than 253, 254 and 255 (default 29801). A table with routes titer did not make, or a rule fwmark MARK lookup TABLE of another program, makes titer system apply fail (it takes nothing over).
+
+### forwarding
+
+`forwarding no|ipv4|ipv6|yes`  
+Applied by a reload.
+
+Build feature firewall: IP forwarding for the clients of a router, set by titer system apply (net.ipv4.ip\_forward, net.ipv6.conf.all.forwarding or both to 1; default no: left as it is). The value before is recorded in the journal; forwarding stays on when titer stops (the clients keep their route) and goes back to it with titerctl undo and the removal of the package (unless something else changed it since). Forwarding that was on already is not recorded. IPv6 forwarding makes Linux ignore router advertisements on interfaces that accept them by default: a router whose IPv6 address comes from them sets accept\_ra 2 or uses ipv4.
+
+### Values
+
+The values that directives take, as titer.conf(5) "Values" gives them:
+
+- **DURATION**: a whole number with ms, s, m, h or d (a bare number is seconds), at most 30d. Examples: 500ms, 5s, 2m.
+- **SIZE**: bytes, or a whole number with k, m or g (powers of 1024).
+- **RATE**: bytes per second, or with KB, MB, GB (powers of 1024) or bit, kbit, mbit, gbit (powers of 1000, in bits). Examples: 800kbit, 10mbit, 2MB.

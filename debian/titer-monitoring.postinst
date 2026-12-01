@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+set -e
+
+if [ "$1" = configure ]; then
+    # the user Prometheus and Grafana of titer-monitoring run as (/usr/lib/sysusers.d/titer-monitoring.conf)
+    if ! getent passwd titer-monitoring > /dev/null; then
+        if command -v systemd-sysusers > /dev/null 2>&1; then
+            systemd-sysusers titer-monitoring.conf
+        else
+            adduser --system --group --home /var/lib/titer-monitoring --no-create-home \
+                --shell /usr/sbin/nologin --gecos "titer monitoring" titer-monitoring > /dev/null
+        fi
+    fi
+fi
+
+#DEBHELPER#
+
+# an upgrade restarts the services that run, with the new files; stopped ones stay stopped
+if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke try-restart titer-prometheus.service titer-grafana.service || true
+fi
+exit 0

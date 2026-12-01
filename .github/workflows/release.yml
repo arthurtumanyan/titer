@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# A release: a tag vX.Y.Z pushed to the repository.
+#   version    the tag is the version of the tree (.github/scripts/version.sh: src/titer.h, the spec, the APKBUILD,
+#              debian/changelog, a section of CHANGELOG.md) and its commit is on main; a tag that fails here builds
+#              nothing
+#   packages   the source tarball, the source RPM and the packages (packages.yml)
+#   release    SHA256SUMS over every file, signed with the OpenPGP release key (SHA256SUMS.asc), the SPDX document
+#              of the release, the build provenance and the SPDX attestations of every file, and the GitHub
+#              release with the notes of the version's section of CHANGELOG.md
+#   ppa        the signed source packages of the Ubuntu series, uploaded to the Launchpad PPA (which builds them);
+#              only when the repository variable PPA_TARGET names the PPA
+#   copr       a build of the source RPM in the Fedora COPR project; only when the secret COPR_CONFIG is set
+# The secrets (RELEASE_SIGNING_KEY, COPR_CONFIG) are read by the jobs of the environment "release" only.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Tag, tree and changelog agree
+        id: version
+        run: |
+          set -eu
+          version=$(sh .github/scripts/version.sh "$GITHUB_REF_NAME")
+          sh .github/scripts/notes.sh "$version" > /dev/null
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+              || { echo "the commit of $GITHUB_REF_NAME is not on main" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: version
+    uses: ./.github/workflows/packages.yml
+
+  release:
+    if: github.server_url == 'https://github.com'
+    needs: [version, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - name: Files, SPDX document and SHA256SUMS
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          sh .github/scripts/assets.sh artifacts release
+          python3 .github/scripts/sbom.py "$VERSION" "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              release "release/titer-$VERSION.spdx.json"
+          sh .github/scripts/assets.sh --sums release
+          cat release/SHA256SUMS
+      - name: Signature of SHA256SUMS
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill all 2> /dev/null; rm -rf "$GNUPGHOME"' EXIT
+          key=$(sh .github/scripts/key.sh)
+          gpg --batch --yes --armor --local-user "$key" --detach-sign -o release/SHA256SUMS.asc release/SHA256SUMS
+          gpg --batch --verify release/SHA256SUMS.asc release/SHA256SUMS
+      - name: Build provenance of every file
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+      - name: SPDX attestation of every file
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+          sbom-path: release/titer-${{ needs.version.outputs.version }}.spdx.json
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          sh .github/scripts/notes.sh "$VERSION" > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "titer $VERSION" --notes-file notes.md release/*
+
+  ppa:
+    if: github.server_url == 'https://github.com' && vars.PPA_TARGET != ''
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    env:
+      PPA_TARGET: ${{ vars.PPA_TARGET }}
+      PPA_SERIES: ${{ vars.PPA_SERIES || 'noble resolute' }}
+      PPA_REVISION: ${{ vars.PPA_REVISION || '1' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+          path: source
+      - name: Tools of the source package
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq -y install --no-install-recommends devscripts debhelper dput gnupg > /dev/null
+      - name: Source packages of the series
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          # shellcheck disable=SC2086
+          sh .github/scripts/ppa.sh source/titer-*.tar.gz ppa $PPA_SERIES
+      - name: Signature and upload
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          case $PPA_TARGET in
+          ppa:*/*) ;;
+          *) echo "PPA_TARGET is not ppa:OWNER/NAME" >&2; exit 1 ;;
+          esac
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill all 2> /dev/null; rm -rf "$GNUPGHOME"' EXIT
+          key=$(sh .github/scripts/key.sh)
+          for changes in ppa/*/titer_*_source.changes; do
+              debsign --no-re-sign -k"$key" "$changes"
+              dput "$PPA_TARGET" "$changes"
+          done
+
+  copr:
+    if: github.server_url == 'https://github.com'
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: release
+    env:
+      COPR_PROJECT: ${{ vars.COPR_PROJECT || 'atumanyan/titer' }}
+    steps:
+      - name: COPR access
+        id: access
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          set -eu
+          if [ -z "$COPR_CONFIG" ]; then
+              echo "the secret COPR_CONFIG is not set: no COPR build"
+              echo "have=false" >> "$GITHUB_OUTPUT"
+              exit 0
+          fi
+          umask 077
+          mkdir -p "$RUNNER_TEMP/copr"
+          printf '%s\n' "$COPR_CONFIG" > "$RUNNER_TEMP/copr/copr"
+          echo "have=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.access.outputs.have == 'true'
+        with:
+          name: source
+          path: source
+      - name: COPR build of the source RPM
+        if: steps.access.outputs.have == 'true'
+        run: |
+          set -eu
+          trap 'rm -rf "$RUNNER_TEMP/copr"' EXIT
+          docker run --rm -e COPR_PROJECT -v "$RUNNER_TEMP/copr":/root/.config:ro -v "$PWD/source":/source:ro \
+              fedora:latest sh -c '
+              set -eu
+              dnf -y -q install copr-cli > /dev/null
+              copr-cli build "$COPR_PROJECT" /source/titer-*.src.rpm'

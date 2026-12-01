@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="260" viewBox="0 0 800 260" font-family="DejaVu Sans, Arial, sans-serif">
+<title>A client asks titer&#x27;s dns listener: www.tiktok.com is denied and gets 0.0.0.0, www.example.com is allowed and gets titer&#x27;s own address 192.168.1.1, so the client connects to titer&#x27;s sni listener on port 443, which resolves the name with the real DNS server and connects to it with the rule&#x27;s actions; every other name is forwarded to dns_upstream 9.9.9.9 and the client connects directly</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+<rect width="800" height="260" fill="#fff"/>
+<rect x="10" y="90" width="130" height="60" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="75" y="118" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">client</text>
+<text x="75" y="132" font-size="9" text-anchor="middle" fill="#333">DNS: 192.168.1.1</text>
+<rect x="200" y="20" width="200" height="60" rx="5" fill="#dbe9f6" stroke="#333"/>
+<text x="300" y="48" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">dns :53</text>
+<text x="300" y="62" font-size="9.5" text-anchor="middle" fill="#333">listener dns rules</text>
+<rect x="200" y="160" width="200" height="60" rx="5" fill="#dbe9f6" stroke="#333"/>
+<text x="300" y="188" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">sni :443, :80</text>
+<text x="300" y="202" font-size="9.5" text-anchor="middle" fill="#333">the name in the hello</text>
+<rect x="470" y="20" width="140" height="60" rx="5" fill="#fff" stroke="#333"/>
+<text x="540" y="48" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">9.9.9.9</text>
+<text x="540" y="62" font-size="9.5" text-anchor="middle" fill="#333">dns_upstream</text>
+<rect x="650" y="90" width="140" height="60" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="720" y="118" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">www.example.com</text>
+<text x="720" y="132" font-size="9" text-anchor="middle" fill="#333">resolved by titer</text>
+<rect x="470" y="110" width="140" height="40" rx="5" fill="#fff" stroke="#333"/>
+<text x="540" y="128" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">0.0.0.0</text>
+<text x="540" y="142" font-size="9" text-anchor="middle" fill="#333">www.tiktok.com</text>
+<line x1="140" y1="105" x2="198" y2="55" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="160" y="70" font-size="9.5" text-anchor="middle">queries</text>
+<line x1="400" y1="50" x2="468" y2="50" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="434" y="42" font-size="9" text-anchor="middle">the rest: forwarded</text>
+<line x1="400" y1="70" x2="468" y2="125" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="450" y="100" font-size="9" text-anchor="middle">denied</text>
+<line x1="140" y1="135" x2="198" y2="185" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="150" y="172" font-size="9.5" text-anchor="middle">TLS</text>
+<path d="M400,190 L620,190 L620,135 L648,135" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="520" y="205" font-size="9" text-anchor="middle">allowed: titer&#x27;s address, then the rules&#x27; actions</text>
+<text x="400" y="248" font-size="9.5" text-anchor="middle">titer&#x27;s own resolver (/etc/resolv.conf) must give the real addresses, not titer&#x27;s</text>
+</svg>

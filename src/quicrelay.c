@@ -1,0 +1,1378 @@
+/* SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2026 Arthur Tumanyan */
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/random.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "account.h"
+#include "clientaddr.h"
+#include "climit.h"
+#include "egress.h"
+#include "events.h"
+#include "feature.h"
+#include "lb.h"
+#include "live.h"
+#include "log.h"
+#include "logfmt.h"
+#include "proxy.h"
+#include "quic.h"
+#include "quicrelay.h"
+#include "resolve.h"
+#include "rules.h"
+#include "upgrade.h"
+#include "util.h"
+
+enum { K_WAKE = 1, K_LISTEN, K_CLIENT, K_SERVER, K_DEAD };
+enum { F_HELLO, F_RELAY, F_DROP, F_RESOLVE };    /* F_RESOLVE: decided, waiting for a name's lookup */
+#ifndef QUIC_BUCKETS
+#define QUIC_BUCKETS 4096               /* test_quicrelay builds this file with 1: one chain for all flows */
+#endif
+
+typedef struct {
+    int      kind;                      /* K_LISTEN */
+    int      fd;
+    uint32_t li;                        /* index of the listener */
+} lsock;
+
+typedef struct dgram {
+    struct dgram *next;
+    size_t   len;
+    uint8_t  d[];
+} dgram;
+
+struct flow;
+typedef struct {
+    int          kind;                  /* K_CLIENT, K_SERVER or K_DEAD */
+    struct flow *f;
+} tag;
+
+typedef struct flow {
+    tag      tc, ts;                    /* epoll tags of cfd and sfd */
+    int      cfd;                       /* bound to orig, connected to peer; -1: replies via the listener */
+    int      sfd;                       /* connected to dst */
+    uint32_t li;
+    struct sockaddr_storage peer, orig, dst;   /* unmapped */
+    uint8_t  state, proto;
+    quic_hello_state *qs;               /* F_HELLO */
+    uint8_t  dcid_len;                  /* the DCID of the client Initial decided on (0: none) */
+    uint8_t  dcid[QUIC_CID_MAX];
+    bool     retried;                   /* the server sent a Retry (only the first one counts) */
+    uint8_t  rdcid_len;                 /* its connection ID: the client's next DCID, until its hello is read */
+    uint8_t  rdcid[QUIC_CID_MAX];
+    quic_hello_state *rqs;              /* that hello (with rdcid_len) */
+    dgram   *held, **held_tail;
+    size_t   n_held, held_bytes;
+    char     host[TITER_HOST_MAX + 1];
+    ruleset *rs;
+    const rule_t *rule;
+    res_job *res;                       /* F_RESOLVE: the lookup */
+    struct qheld *hf;                   /* a decision waiting for the name's address ('dst' rules) */
+    struct sockaddr_storage ddst;       /* the address that decision was made with (none: no lookup for it) */
+    bool     hello_ok;                  /* the hello was read (QUIC_OK): for a decision made after a lookup */
+    uint64_t res_ms;                    /* when it was started */
+    backend *be;                        /* the upstream chosen (leastconn counts it) */
+    uint64_t up, down, start_ms, last_ms;
+    uint64_t up_acct, down_acct, acct_ms;   /* of up and down, what accounting holds already, and since when */
+    uint64_t id;                        /* for titerctl, from the connections' counter */
+    uint8_t  addr[16];                  /* the client's, as the per-client limits count it */
+    bool     limit_held, hello_held;    /* counted in g_climit, in g_hellos */
+    struct flow *hnext;                 /* hash chain */
+    struct flow *prev, *next;           /* all flows */
+} flow;
+
+static const config *g_c;               /* the configuration started with: the listeners */
+static lsock g_ls[CFG_MAX_LISTENERS];
+static size_t g_nls;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     /* g_ls against quic_fds */
+static int g_ep = -1, g_wake = -1;
+static pthread_t g_th;
+static bool g_running;
+static atomic_bool g_stop, g_drain;
+static atomic_uint_fast64_t g_deadline;
+static bool g_drained;
+static flow *g_flows, *g_dead;
+static flow *g_hash[QUIC_BUCKETS];
+static size_t g_nflows, g_npending;
+static uint64_t g_seed;
+static uint64_t g_dropped, g_drop_logged_ms;    /* new flows refused by the limits, and when last logged */
+/* flows per client address (max_connections_per_client, counted apart from TCP connections), and
+ * flows waiting for a hello per client address (QUIC_PENDING_CLIENT); NULL: not started (tests) */
+static climit *g_climit, *g_hellos;
+static uint32_t g_climit_max, g_climit_cap;     /* what g_climit was set to */
+static uint8_t g_buf[65536], g_scratch[65536];
+static res_done_q g_resq = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = -1 };    /* names resolved for flows */
+static quic_hello_state g_probe;          /* new_connection(): a fresh reader for one datagram */
+
+/* The counters for the metrics: written by the quic thread, read by the admin thread. */
+const char *const quic_result_name[QR_COUNT] = { "closed", "denied", "refused", "loop", "no-destination", "bad-hello",
+                                                 "hello-timeout", "resolve-failed", "resolve-timeout", "drained", "stopped", "killed" };
+static atomic_uint_fast64_t g_m_total[CFG_MAX_LISTENERS][QR_COUNT], g_m_active[CFG_MAX_LISTENERS];
+static atomic_uint_fast64_t g_m_up[2], g_m_down[2];     /* [0] quic flows, [1] udp */
+
+/* A titerctl request (quic_conns, quic_kill), served by the quic thread in its loop. */
+typedef struct {
+    uint64_t id;                        /* the flow to end; 0: list every flow into out */
+    sbuf    *out;
+    bool     found, done;               /* under g_req_lock */
+} qctl_req;
+static qctl_req *_Atomic g_req;
+static pthread_mutex_t g_req_one = PTHREAD_MUTEX_INITIALIZER;    /* one request at a time */
+static pthread_mutex_t g_req_lock = PTHREAD_MUTEX_INITIALIZER;   /* the answer to it */
+static pthread_cond_t g_req_cond = PTHREAD_COND_INITIALIZER;
+static atomic_bool g_alive, g_exited;    /* the thread was started; its loop has ended */
+static void serve_req(void);
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static socklen_t sa_len(const struct sockaddr_storage *ss)
+{
+    return ss->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+}
+
+static uint16_t port_of(const struct sockaddr_storage *ss)
+{
+    return ntohs(ss->ss_family == AF_INET ? ((const struct sockaddr_in *)ss)->sin_port
+                                          : ((const struct sockaddr_in6 *)ss)->sin6_port);
+}
+
+/* IPv4-mapped IPv6 as plain IPv4 (a dual-stack listener's IPv4 clients) */
+static void unmap(struct sockaddr_storage *ss)
+{
+    const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+    if (ss->ss_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr))
+        return;
+    struct sockaddr_in a4 = { .sin_family = AF_INET, .sin_port = a6->sin6_port };
+    memcpy(&a4.sin_addr, a6->sin6_addr.s6_addr + 12, 4);
+    memset(ss, 0, sizeof *ss);
+    memcpy(ss, &a4, sizeof a4);
+}
+
+/* ---- sockets ------------------------------------------------------------ */
+
+static bool udp_at(int fd, const void *addr)
+{
+    int t = 0;
+    socklen_t tl = sizeof t;
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &tl) == 0 && t == SOCK_DGRAM &&
+           getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 && sockaddr_same(&ss, addr);
+}
+
+static bool set_transparent(int fd, int fam)
+{
+    int one = 1;
+    return setsockopt(fd, fam == AF_INET ? SOL_IP : SOL_IPV6, fam == AF_INET ? IP_TRANSPARENT : IPV6_TRANSPARENT,
+                      &one, sizeof one) == 0;
+}
+
+static int open_sock(const listener_cfg *l, char *err, size_t errlen)
+{
+    char a[64];
+    sockaddr_format(&l->addr, a, sizeof a);
+    int fam = l->addr.ss_family, one = 1, zero = 0;
+    int fd = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        snprintf(err, errlen, "listen %s quic: socket: %s", a, strerror(errno));
+        return -1;
+    }
+    if (fam == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)&l->addr;
+        bool any = IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr) && l->dual_stack;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, any ? &zero : &one, sizeof one);
+    }
+    /* TPROXY delivers only to a transparent socket; the original destination of each datagram
+     * comes with it, and the replies of flows sent to titer's own address leave from there */
+    if (!set_transparent(fd, fam)) {
+        snprintf(err, errlen, "listen %s quic: needs CAP_NET_ADMIN or CAP_NET_RAW (IP_TRANSPARENT): %s", a, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    bool v6 = fam == AF_INET6;
+    if (setsockopt(fd, SOL_IP, IP_RECVORIGDSTADDR, &one, sizeof one) != 0 ||
+        (v6 && setsockopt(fd, SOL_IPV6, IPV6_RECVORIGDSTADDR, &one, sizeof one) != 0)) {
+        snprintf(err, errlen, "listen %s quic: IP_RECVORIGDSTADDR: %s", a, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0) {
+        snprintf(err, errlen, "listen %s quic: %s", a, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool quic_open(const config *c, char *err, size_t errlen)
+{
+    g_c = c;
+    for (uint32_t i = 0; i < c->n_listeners; i++) {
+        const listener_cfg *l = &c->listeners[i];
+        if (l->mode != LM_QUIC)
+            continue;
+        int u = upgrade_take(udp_at, &l->addr);
+        if (u >= 0) {
+            char a[64];
+            sockaddr_format(&l->addr, a, sizeof a);
+            log_info("listen %s quic: the UDP socket from the previous titer", a);
+        } else if ((u = open_sock(l, err, errlen)) < 0) {
+            return false;
+        }
+        g_ls[g_nls++] = (lsock){ .kind = K_LISTEN, .fd = u, .li = i };
+    }
+    return true;
+}
+
+void quic_lock(bool on)
+{
+    if (on)
+        pthread_mutex_lock(&g_mu);
+    else
+        pthread_mutex_unlock(&g_mu);
+}
+
+size_t quic_fds(int *out, size_t max)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < g_nls && n < max; i++)
+        if (g_ls[i].fd >= 0)
+            out[n++] = g_ls[i].fd;
+    return n;
+}
+
+/* false when the socket cannot be watched (epoll_ctl: out of memory, max_user_watches), with the
+ * reason in g_ep_why */
+static char g_ep_why[96];
+
+static bool ep_add(int fd, void *obj)
+{
+    struct epoll_event e = { .events = EPOLLIN, .data.ptr = obj };
+    if (epoll_ctl(g_ep, EPOLL_CTL_ADD, fd, &e) == 0)
+        return true;
+    snprintf(g_ep_why, sizeof g_ep_why, "cannot watch the flow's sockets: %s", strerror(errno));
+    return false;
+}
+
+/* out of epoll first: during a binary upgrade the new process holds copies for a moment */
+static void close_fd(int *fd)
+{
+    if (*fd < 0)
+        return;
+    epoll_ctl(g_ep, EPOLL_CTL_DEL, *fd, NULL);
+    close(*fd);
+    *fd = -1;
+}
+
+/* ---- the flow table ------------------------------------------------------- */
+
+static size_t bucket(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *orig)
+{
+    uint8_t a[16], b[16];
+    sockaddr_to16(peer, a);
+    sockaddr_to16(orig, b);
+    uint64_t h = 0xcbf29ce484222325u ^ g_seed;    /* FNV-1a, seeded per process */
+    uint16_t pp = port_of(peer), po = port_of(orig);
+    const uint8_t *parts[] = { a, b, (const uint8_t *)&pp, (const uint8_t *)&po, (const uint8_t *)&li };
+    const size_t lens[] = { 16, 16, 2, 2, 4 };
+    for (size_t p = 0; p < 5; p++)
+        for (size_t i = 0; i < lens[p]; i++)
+            h = (h ^ parts[p][i]) * 0x100000001b3u;
+    return (size_t)(h ^ h >> 32) % QUIC_BUCKETS;
+}
+
+static flow *find(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *orig)
+{
+    for (flow *f = g_hash[bucket(li, peer, orig)]; f; f = f->hnext)
+        if (f->li == li && sockaddr_same(&f->peer, peer) && sockaddr_same(&f->orig, orig))
+            return f;
+    return NULL;
+}
+
+static void held_free(flow *f)
+{
+    for (dgram *d; (d = f->held); free(d))
+        f->held = d->next;
+    f->held_tail = &f->held;
+    f->n_held = f->held_bytes = 0;
+}
+
+static void hello_end(flow *f)
+{
+    if (f->qs) {
+        free(f->qs);
+        f->qs = NULL;
+        g_npending--;
+    }
+    if (f->hello_held) {
+        climit_release(g_hellos, f->addr);
+        f->hello_held = false;
+    }
+    held_free(f);
+}
+
+/* The access-log line and, for a denied flow, the event, in the fields of fmt (proxy.c's record). */
+static size_t record(const flow *f, const char *result, const config *lc, const logfmt *fmt, bool json, bool nl,
+                     char *line, size_t cap)
+{
+    char cl[CLIENTADDR_LEN], ip[CLIENTADDR_LEN], ds[64], when[32];
+    time_t t = time(NULL);
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    clientaddr_text(&f->peer, true, cl, sizeof cl);
+    clientaddr_text(&f->peer, false, ip, sizeof ip);
+    sockaddr_format(f->dst.ss_family ? &f->dst : &f->orig, ds, sizeof ds);
+    unsigned port = f->peer.ss_family == AF_INET ? ntohs(((const struct sockaddr_in *)&f->peer)->sin_port)
+                  : f->peer.ss_family == AF_INET6 ? ntohs(((const struct sockaddr_in6 *)&f->peer)->sin6_port) : 0;
+    logrec r = {
+        .time = when, .listener = g_c->listeners[f->li].name, .client = cl, .client_ip = ip, .dst = ds,
+        .host = f->host, .proto = f->proto == P_QUIC ? "quic" : "udp", .result = result, .ech = -1,
+        .client_port = lc && lc->client_address == CA_FULL ? port : 0,
+        .rule = f->rule && f->rs ? rules_position(f->rs, f->rule) : 0, .conn = f->id, .up = f->up, .down = f->down,
+        .ms = mono_ms() - f->start_ms,
+    };
+    return logfmt_render(fmt, &r, json, nl, line, cap);
+}
+
+static void flow_end(flow *f, const char *result)
+{
+    char line[1024];
+    size_t n = 0;
+    const config *lc = live_acquire();
+    logfmt fa, fe;
+    if (lc)
+        fa = lc->access_fmt, fe = lc->events_fmt;
+    else
+        logfmt_access_default(&fa), logfmt_all(&fe);
+    if (access_log_enabled() && (n = record(f, result, lc, &fa, lc && lc->access_log_json, true, line, sizeof line)))
+        access_log_write(line, n);
+    bool denied = !strcmp(result, "denied");
+    for (int r = 0; r < QR_COUNT; r++)
+        if (!strcmp(result, quic_result_name[r]))
+            atomic_fetch_add_explicit(&g_m_total[f->li][r], 1, memory_order_relaxed);
+    if (FEAT_account && account_enabled()) {
+        char cl[CLIENTADDR_LEN] = "";
+        if (account_clients_enabled())
+            clientaddr_text(&f->peer, false, cl, sizeof cl);
+        account_add(f->host[0] ? f->host : NULL, cl, f->up - f->up_acct, f->down - f->down_acct, denied);
+    }
+    if (FEAT_events && denied && events_enabled() && (n = record(f, result, lc, &fe, true, false, line, EVENTS_LINE)))
+        events_push(line, n);
+    live_release(lc);
+}
+
+/* result NULL: already logged (a denied flow) */
+static void flow_free(flow *f, const char *result)
+{
+    if (result)
+        flow_end(f, result);
+    hello_end(f);
+    free(f->rqs);
+    free(f->hf);
+    if (f->res)
+        resolve_cancel(f->res);
+    close_fd(&f->cfd);
+    close_fd(&f->sfd);
+    if (f->be)
+        atomic_fetch_sub(&f->be->active, 1);
+    if (f->limit_held)
+        climit_release(g_climit, f->addr);
+    rules_release(f->rs);
+    flow **pp = &g_hash[bucket(f->li, &f->peer, &f->orig)];
+    while (*pp != f)
+        pp = &(*pp)->hnext;
+    *pp = f->hnext;
+    *(f->prev ? &f->prev->next : &g_flows) = f->next;
+    if (f->next)
+        f->next->prev = f->prev;
+    g_nflows--;
+    atomic_fetch_sub_explicit(&g_m_active[f->li], 1, memory_order_relaxed);
+    f->tc.kind = f->ts.kind = K_DEAD;   /* a later event of this epoll batch may still name it */
+    f->next = g_dead;
+    g_dead = f;
+}
+
+static void free_dead(void)
+{
+    for (flow *f; (f = g_dead); free(f))
+        g_dead = f->next;
+}
+
+/* ---- deciding ------------------------------------------------------------- */
+
+/* titer's own quic listener at a: a datagram sent there would come back */
+static bool loops_back(const struct sockaddr_storage *a)
+{
+    for (size_t i = 0; i < g_nls; i++) {
+        const listener_cfg *l = &g_c->listeners[g_ls[i].li];
+        if (port_of(&l->addr) == port_of(a) && addr_is_local(a))
+            return true;
+    }
+    return false;
+}
+
+/* Sent to the listener's own address (not by TPROXY): only the rule's upstream says where to. */
+static bool to_titer(const flow *f)
+{
+    return loops_back(&f->orig);
+}
+
+/* The name's lookup is started; the flow waits for it (resolved() goes on). */
+static const char *resolve_start(flow *f, const char *host, uint16_t port)
+{
+    res_job *j = calloc(1, sizeof *j);
+    if (!j)
+        return "out of memory";
+    j->owner = f;
+    j->done = &g_resq;
+    snprintf(j->host, sizeof j->host, "%s", host);
+    j->port = port;
+    if (!resolve_submit(j)) {
+        free(j);
+        log_info("cannot resolve %s now: the resolver is busy", host);
+        return "resolve-failed";
+    }
+    f->res = j;
+    f->res_ms = mono_ms();
+    f->state = F_RESOLVE;
+    return NULL;
+}
+
+/* Sent to titer's own address without an upstream: the name in the hello says where to, on the
+ * listener's port (as on an sni listener). Not from a public address of titer's unless asked
+ * for: anyone could send any name. */
+static const char *sni_resolve(flow *f)
+{
+    if (!f->host[0])
+        return "no-destination";
+    const config *lc = live_acquire();
+    bool open = lc && lc->open_proxy;
+    live_release(lc);
+    if (!open && !addr_is_private(&f->orig))
+        return "no upstream, and the name of a flow sent to a public address of titer's is resolved only with "
+               "'open_proxy yes'";
+    return resolve_start(f, f->host, port_of(&g_c->listeners[f->li].addr));
+}
+
+static const char *choose_dst(flow *f, const rule_t *r, const uint8_t client[16])
+{
+    if (!r || !r->n_upstreams) {
+        if (to_titer(f))
+            return sni_resolve(f);
+        /* sent by TPROXY to an address of titer's own machine: titer's datagrams to it would pass
+         * the same firewall rule on the loopback interface and come back as a new flow */
+        if (addr_is_local(&f->orig))
+            return "loop";
+        f->dst = f->orig;
+        return NULL;
+    }
+    backend *be[RULE_MAX_LIST] = { 0 };
+    for (uint8_t i = 0; FEAT_balance && i < r->n_upstreams; i++)
+        if (r->upstreams[i].is_ip)
+            be[i] = lb_backend(&r->upstreams[i].addr);
+    uint64_t seq = r->rt ? atomic_fetch_add(&r->rt->lb_seq, 1) : 0;
+    int i = FEAT_balance ? lb_choose(r, be, 0, client, seq, mono_ms()) : 0;
+    if (i < 0)
+        return "no-destination";
+    if (!r->upstreams[i].is_ip)
+        return resolve_start(f, r->upstreams[i].host, r->upstreams[i].port);
+    f->dst = r->upstreams[i].addr;
+    unmap(&f->dst);
+    if ((f->be = be[i]))
+        atomic_fetch_add(&f->be->active, 1);
+    return NULL;
+}
+
+/* keep_client_ip: the socket to the server bound to the client's address (the kernel picks the
+ * port). The server's replies to it pass the firewall's 'socket transparent' rule, as a TPROXY
+ * flow's do, and are delivered to this socket. */
+static const char *keep_client(flow *f, int fam)
+{
+    struct sockaddr_storage src = f->peer;
+    if (src.ss_family == AF_INET)
+        ((struct sockaddr_in *)&src)->sin_port = 0;
+    else
+        ((struct sockaddr_in6 *)&src)->sin6_port = 0;
+    if (!set_transparent(f->sfd, fam))
+        return "cannot use the client's address (needs CAP_NET_ADMIN)";
+    return egress_bind(f->sfd, &src, fam);
+}
+
+static const char *open_sockets(flow *f, const rule_t *r)
+{
+    int fam = f->dst.ss_family;
+    f->sfd = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (f->sfd < 0)
+        return "socket";
+    const char *why = egress_apply(f->sfd, r, fam);
+    if (!why && g_c->listeners[f->li].keep_client_ip && !(r && r->has_bind))  /* the rule's bind wins */
+        why = keep_client(f, fam);
+    if (why)
+        return why;
+    if (connect(f->sfd, (const struct sockaddr *)&f->dst, sa_len(&f->dst)) != 0)
+        return strerror(errno);
+    if (!to_titer(f)) {             /* replies from the original destination, as the client expects */
+        int one = 1, cf = f->orig.ss_family;
+        f->cfd = socket(cf, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (f->cfd < 0)
+            return "socket";
+        if (!set_transparent(f->cfd, cf) || setsockopt(f->cfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
+            bind(f->cfd, (const struct sockaddr *)&f->orig, sa_len(&f->orig)) != 0 ||
+            connect(f->cfd, (const struct sockaddr *)&f->peer, sa_len(&f->peer)) != 0)
+            return strerror(errno);
+        if (!ep_add(f->cfd, &f->tc))
+            return g_ep_why;
+    }
+    return ep_add(f->sfd, &f->ts) ? NULL : g_ep_why;
+}
+
+/* bytes a flow moved: its own count, and the totals of the metrics at once (not when the flow ends: a flow
+ * of hours would show no throughput until its end); the totals are the sums of the flows' records, those
+ * written and those to come. One quic thread writes them. */
+static void flow_moved(flow *f, bool up, uint64_t n)
+{
+    if (up)
+        f->up += n;
+    else
+        f->down += n;
+    atomic_fetch_add_explicit(up ? &g_m_up[f->proto != P_QUIC] : &g_m_down[f->proto != P_QUIC], n, memory_order_relaxed);
+    /* a flow that lasts adds its bytes to accounting once a second (the rest when it ends) */
+    if (FEAT_account && f->last_ms - f->acct_ms >= ACCOUNT_FLUSH_MS && account_enabled()) {
+        char cl[CLIENTADDR_LEN] = "";
+        if (account_clients_enabled())
+            clientaddr_text(&f->peer, false, cl, sizeof cl);
+        account_bytes(f->host[0] ? f->host : NULL, cl, f->up - f->up_acct, f->down - f->down_acct);
+        f->up_acct = f->up;
+        f->down_acct = f->down;
+        f->acct_ms = f->last_ms;
+    }
+}
+
+static void to_server(flow *f, const uint8_t *d, size_t n)
+{
+    if (send(f->sfd, d, n, 0) >= 0)
+        flow_moved(f, true, (uint64_t)n);
+}
+
+static void decided(flow *f, const char *why);
+
+/* The facts the rules decide f by, from its hello th (NULL: none was read): the name into host
+ * ("" without one), the fingerprint into ja4. */
+static void hello_facts(const flow *f, const tls_hello *th, conn_facts *fs, char *host, char *ja4)
+{
+    *fs = (conn_facts){ .listener = g_c->listeners[f->li].name[0] ? g_c->listeners[f->li].name : NULL,
+                        .minute_of_week = minute_of_week_now(), .family = f->peer.ss_family, .proto = f->proto };
+    uint8_t a[16];
+    sockaddr_to16(&f->peer, a);
+    memcpy(fs->client, fs->family == AF_INET ? a + 12 : a, fs->family == AF_INET ? 4 : 16);
+    /* 'dst': where the flow was sent; sent to titer itself, the address of its name (looked up when a
+     * 'dst' rule is reached; with the address of the decision made after that lookup, if any) */
+    if (!to_titer(f))
+        facts_set_dst(fs, &f->orig);
+    else if (f->ddst.ss_family)
+        facts_set_dst(fs, &f->ddst);
+    else
+        fs->dst_state = DST_NONE;               /* unknown once a name is read, below */
+    host[0] = '\0';
+    if (!th)
+        return;
+    if (th->sni_valid) {
+        memcpy(host, th->sni, strlen(th->sni) + 1);
+        fs->host = host;
+        if (to_titer(f) && !f->ddst.ss_family)
+            fs->dst_state = DST_UNKNOWN;
+    }
+    if (th->has_alpn) {
+        fs->alpn = th->alpn;
+        fs->alpn_len = th->alpn_len;
+    }
+    if (FEAT_ja4) {
+        ja4_compute(th, ja4);
+        fs->ja4 = ja4;
+    }
+    fs->ech = th->has_ech;
+    fs->tls_version = th->best_version;
+}
+
+/* The facts of a decision waiting for the address of the flow's name ('dst' rules), with copies
+ * of what pointed into the hello and the configuration. */
+typedef struct qheld {
+    conn_facts f;
+    uint8_t    alpn[TLS_HELLO_ALPN_RAW];
+    char       ja4[JA4_LEN + 1];
+    char       listener[RULE_NAME_MAX];
+} qheld;
+
+/* The rest of a decision with rule r. lookup: 1 f->dst is the name's address the rules decided with,
+ * -1 that lookup failed, 0 there was none. A flow to the name itself goes only to an address the
+ * rules decided with: after a failed lookup it is refused, never looked up again unchecked. */
+static void finish(flow *f, const rule_t *r, int lookup)
+{
+    uint8_t a[16];
+    sockaddr_to16(&f->peer, a);
+    f->rule = r;
+    const config *lc = live_acquire();
+    bool allow = r ? r->verdict == V_ALLOW : lc && lc->default_verdict == V_ALLOW;
+    live_release(lc);
+    const char *why = allow ? NULL : "denied";
+    if (f->proto == P_QUIC && !f->hello_ok)
+        why = "bad-hello";               /* the server may read the hello titer could not: no name-blind pass */
+    if (allow && r && (r->via_kind || r->proxy_protocol || r->ratelimit || r->bind_classifier))
+        why = "the rule's actions do not apply to UDP (via, proxy_protocol, ratelimit, bind classifier)";
+    if (!why && g_c->listeners[f->li].keep_client_ip && to_titer(f))
+        why = "keep_client_ip does not apply to a flow sent to titer's own address";
+    if (!why) {
+        if (lookup && !(r && r->n_upstreams))
+            why = lookup > 0 ? NULL : "resolve-failed";
+        else
+            why = choose_dst(f, r, a);
+    }
+    if (!why && f->state == F_RESOLVE)
+        return;                         /* decided when the name is resolved: resolved() */
+    decided(f, why);
+}
+
+/* Decide f by its hello (th, or NULL: none was read), then send on what was held. */
+static void decide(flow *f, int status, const tls_hello *th)
+{
+    conn_facts fs;
+    char ja4[JA4_LEN + 1];
+    uint8_t a[16];
+    sockaddr_to16(&f->peer, a);
+    /* authenticated QUIC is quic, also without a usable hello; anything else is plain udp */
+    f->proto = status == QUIC_OK || (f->qs && f->qs->version) ? P_QUIC : P_UDP;
+    hello_facts(f, th, &fs, f->host, ja4);
+    f->hello_ok = status == QUIC_OK;
+    f->rs = rules_acquire();
+    bool need_dst = false;
+    const rule_t *r = f->rs ? rules_match_dst(f->rs, &fs, &need_dst) : NULL;
+    (void)a;
+    if (need_dst) {                     /* the name's address first: resolved() decides */
+        qheld *h = malloc(sizeof *h);
+        const char *why = h ? sni_resolve(f) : "out of memory";
+        if (why) {
+            free(h);
+            f->rule = NULL;
+            decided(f, why);
+            return;
+        }
+        h->f = fs;
+        h->f.host = f->host;
+        if (fs.alpn) {
+            memcpy(h->alpn, fs.alpn, fs.alpn_len);
+            h->f.alpn = h->alpn;
+        }
+        if (fs.ja4) {
+            snprintf(h->ja4, sizeof h->ja4, "%s", fs.ja4);
+            h->f.ja4 = h->ja4;
+        }
+        if (fs.listener) {
+            snprintf(h->listener, sizeof h->listener, "%s", fs.listener);
+            h->f.listener = h->listener;
+        }
+        f->hf = h;
+        return;
+    }
+    finish(f, r, 0);
+}
+
+/* The destination is known (or why not): sockets, then what was held goes out. */
+static void decided(flow *f, const char *why)
+{
+    const rule_t *r = f->rule;
+    if (!why && config_own_socket(g_c, &f->dst, true))      /* a quic or dns listener of titer's */
+        why = "loop";
+    if (!why)
+        why = open_sockets(f, r);
+    char cl[CLIENTADDR_LEN], ds[64];
+    if (why || (r && r->log) || log_enabled(LOG_DEBUG)) {
+        clientaddr_text(&f->peer, true, cl, sizeof cl);
+        sockaddr_format(f->dst.ss_family ? &f->dst : &f->orig, ds, sizeof ds);
+    }
+    if (!why) {
+        if ((r && r->log) || log_enabled(LOG_DEBUG))
+            log_msg(r && r->log ? LOG_INFO : LOG_DEBUG, "quic %s -> %s %s: %s", cl, ds, f->host[0] ? f->host : "-",
+                    r ? "rule" : "default");
+        for (dgram *d = f->held; d; d = d->next)
+            to_server(f, d->d, d->len);
+        f->dcid_len = f->qs->dcid_len;  /* 0 for a flow decided as plain UDP */
+        memcpy(f->dcid, f->qs->dcid, f->dcid_len);
+        hello_end(f);
+        f->state = F_RELAY;
+        return;
+    }
+    if (strcmp(why, "denied"))
+        log_info("quic %s -> %s %s: refused: %s", cl, ds, f->host[0] ? f->host : "-", why);
+    else if ((r && r->log) || log_enabled(LOG_DEBUG))
+        log_msg(r && r->log ? LOG_INFO : LOG_DEBUG, "quic %s -> %s %s: denied", cl, ds, f->host[0] ? f->host : "-");
+    close_fd(&f->cfd);
+    close_fd(&f->sfd);
+    if (f->be) {
+        atomic_fetch_sub(&f->be->active, 1);
+        f->be = NULL;
+    }
+    flow_end(f, strcmp(why, "denied") ? (strcmp(why, "loop") && strcmp(why, "no-destination") &&
+                                         strcmp(why, "bad-hello") && strcmp(why, "resolve-failed") ? "refused" : why)
+                                      : "denied");
+    hello_end(f);
+    f->state = F_DROP;               /* the rest of the flow is dropped without deciding again */
+}
+
+/* The address of a lookup to use: the first of the client's family when the name has one
+ * (keep_client_ip binds the client's address to the socket), else the first. */
+static int pick_addr(const res_job *j, int family)
+{
+    for (int k = 0; k < j->n; k++)
+        if (j->addr[k].ss_family == family)
+            return k;
+    return 0;
+}
+
+/* The lookup of a flow in F_RESOLVE came back. */
+static void resolved(flow *f, res_job *j)
+{
+    f->res = NULL;
+    if (f->hf) {                        /* for the 'dst' rules: decide now, with the address */
+        qheld *h = f->hf;
+        f->hf = NULL;
+        bool ok = !j->err && j->n > 0;
+        if (ok) {
+            f->dst = j->addr[pick_addr(j, f->peer.ss_family)];
+            unmap(&f->dst);
+            f->ddst = f->dst;
+            facts_set_dst(&h->f, &f->dst);
+        } else {
+            log_info("cannot resolve %s: %s", j->host, j->err ? gai_strerror(j->err) : "no address");
+            memset(&f->dst, 0, sizeof f->dst);
+            h->f.dst_state = DST_NONE;
+        }
+        free(j);
+        const rule_t *r = f->rs ? rules_match(f->rs, &h->f) : NULL;
+        free(h);
+        f->state = F_HELLO;             /* deciding again */
+        finish(f, r, ok ? 1 : -1);
+        return;
+    }
+    if (j->err) {
+        log_info("cannot resolve %s: %s", j->host, gai_strerror(j->err));
+        free(j);
+        decided(f, "resolve-failed");
+        return;
+    }
+    f->dst = j->addr[pick_addr(j, f->peer.ss_family)];
+    unmap(&f->dst);
+    free(j);
+    decided(f, NULL);
+}
+
+/* ---- datagrams -------------------------------------------------------------- */
+
+static void hold(flow *f, const uint8_t *d, size_t n)
+{
+    dgram *g = malloc(sizeof *g + n);
+    if (!g)
+        return;
+    g->next = NULL;
+    g->len = n;
+    memcpy(g->d, d, n);
+    *f->held_tail = g;
+    f->held_tail = &g->next;
+    f->n_held++;
+    f->held_bytes += n;
+}
+
+static flow *flow_new(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *orig)
+{
+    const config *lc = live_acquire();
+    uint32_t max = lc ? lc->max_connections : 0, per = lc ? lc->max_connections_per_client : 0;
+    live_release(lc);
+    if (g_climit && (per != g_climit_max || max != g_climit_cap) && climit_set(g_climit, per, max)) {
+        g_climit_max = per;             /* a reload: from now on */
+        g_climit_cap = max;
+    }
+    if (g_npending >= QUIC_PENDING || (max && g_nflows >= max))
+        return NULL;
+    uint8_t a[16];
+    sockaddr_to16(peer, a);
+    bool held = false, hheld = false;
+    if (g_climit && (!climit_acquire(g_climit, a, &held) || !climit_acquire(g_hellos, a, &hheld))) {
+        if (held)
+            climit_release(g_climit, a);
+        return NULL;
+    }
+    flow *f = calloc(1, sizeof *f);
+    quic_hello_state *qs = malloc(sizeof *qs);
+    if (!f || !qs) {
+        free(f);
+        free(qs);
+        if (held)
+            climit_release(g_climit, a);
+        if (hheld)
+            climit_release(g_hellos, a);
+        return NULL;
+    }
+    memcpy(f->addr, a, 16);
+    f->limit_held = held;
+    f->hello_held = hheld;
+    quic_hello_init(qs);
+    f->qs = qs;
+    f->tc = (tag){ K_CLIENT, f };
+    f->ts = (tag){ K_SERVER, f };
+    f->cfd = f->sfd = -1;
+    f->li = li;
+    f->peer = *peer;
+    f->orig = *orig;
+    f->held_tail = &f->held;
+    f->start_ms = f->last_ms = mono_ms();
+    f->id = proxy_next_id();
+    atomic_fetch_add_explicit(&g_m_active[li], 1, memory_order_relaxed);
+    size_t b = bucket(li, peer, orig);
+    f->hnext = g_hash[b];
+    g_hash[b] = f;
+    f->next = g_flows;
+    if (g_flows)
+        g_flows->prev = f;
+    g_flows = f;
+    g_nflows++;
+    g_npending++;
+    return f;
+}
+
+/* A client Initial of another QUIC connection on a relayed flow's addresses: its DCID differs
+ * from the one decided on (any DCID, on a flow decided as plain UDP) and it is protected with
+ * the keys of its own DCID. The client's later Initials of the same connection carry the
+ * server's connection ID but keep the keys of the first DCID (RFC 9001 section 5.2), so they do
+ * not authenticate here. Such a datagram is dropped: it would open a connection to any name the
+ * rules never saw (a datagram of junk first would otherwise let any QUIC hello through a
+ * 'proto udp' rule). */
+static bool new_connection(const flow *f, const uint8_t *d, size_t n)
+{
+    if (n < 6 || !quic_peek_version(d, n))
+        return false;
+    if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0)
+        return false;
+    quic_hello_init(&g_probe);
+    tls_hello th;
+    int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
+    return rc != QUIC_NOT_QUIC && rc != QUIC_IGNORED && rc != QUIC_UNKNOWN_VER;
+}
+
+/* A server's Retry on a relayed QUIC flow: the client's next Initials come under the Retry's
+ * connection ID, protected with the keys of that one, and carry the hello again (RFC 9000 section
+ * 17.2.5.2). They are read before they go on (retry_hello). Only the first Retry counts, as for
+ * the client. */
+static void retry_seen(flow *f, const uint8_t *d, size_t n)
+{
+    uint8_t scid[QUIC_CID_MAX];
+    size_t sl;
+    if (f->retried || f->proto != P_QUIC || !f->dcid_len || !(sl = quic_retry_scid(d, n, scid)))
+        return;
+    f->retried = true;
+    if (!(f->rqs = malloc(sizeof *f->rqs)))
+        return;                         /* its Initials are then dropped as another connection */
+    quic_hello_init(f->rqs);
+    f->rdcid_len = (uint8_t)sl;
+    memcpy(f->rdcid, scid, sl);
+}
+
+/* The hello after a Retry decided as the flow was: the same name and the same rule. */
+static bool same_decision(const flow *f, const tls_hello *th)
+{
+    conn_facts fs;
+    char host[TITER_HOST_MAX + 1], ja4[JA4_LEN + 1];
+    hello_facts(f, th, &fs, host, ja4);
+    if (strcmp(host, f->host))
+        return false;
+    const rule_t *r = f->rs ? rules_match(f->rs, &fs) : NULL;
+    return r == f->rule;
+}
+
+/* A datagram under the connection ID of the server's Retry: held until the hello in it is read,
+ * then sent on when it is decided as the flow was; else dropped with what was held, and later
+ * Initials under that ID are another connection (new_connection). */
+static void retry_hello(flow *f, const uint8_t *d, size_t n)
+{
+    tls_hello th;
+    int rc = quic_hello_feed(f->rqs, d, n, g_scratch, &th);
+    if (f->n_held < QUIC_HOLD && f->held_bytes < QUIC_HOLD_BYTES)
+        hold(f, d, n);
+    else
+        rc = QUIC_TOO_BIG;
+    if (rc == QUIC_MORE || rc == QUIC_IGNORED)
+        return;
+    const char *why = rc != QUIC_OK ? quic_strerror(rc) : !same_decision(f, &th) ? "another name or rule" : NULL;
+    if (!why) {
+        for (dgram *g = f->held; g; g = g->next)
+            to_server(f, g->d, g->len);
+        f->dcid_len = f->rdcid_len;     /* the connection decided on from now */
+        memcpy(f->dcid, f->rdcid, f->dcid_len);
+    } else {
+        char cl[CLIENTADDR_LEN];
+        clientaddr_text(&f->peer, true, cl, sizeof cl);
+        log_info("quic %s %s: the hello after the server's Retry is dropped: %s", cl, f->host[0] ? f->host : "-", why);
+        flow_moved(f, true, f->held_bytes);
+    }
+    held_free(f);
+    free(f->rqs);
+    f->rqs = NULL;
+    f->rdcid_len = 0;
+}
+
+static bool same_dcid(const uint8_t *d, size_t n, const uint8_t *cid, uint8_t len)
+{
+    return n >= 6u + len && quic_peek_version(d, n) && d[5] == len && memcmp(d + 6, cid, len) == 0;
+}
+
+/* A datagram of the client's (from the listener, or on the flow's own socket). */
+static void from_client(flow *f, const uint8_t *d, size_t n)
+{
+    f->last_ms = mono_ms();
+    if (f->state == F_RELAY) {
+        if (f->rdcid_len && same_dcid(d, n, f->rdcid, f->rdcid_len)) {
+            retry_hello(f, d, n);
+            return;
+        }
+        if (new_connection(f, d, n)) {
+            flow_moved(f, true, (uint64_t)n);
+            return;
+        }
+        to_server(f, d, n);
+        return;
+    }
+    if (f->state == F_DROP) {           /* logged when it was decided: what comes after is in no record */
+        f->up += n;
+        return;
+    }
+    if (f->state == F_RESOLVE) {        /* held for the server, within the hold limits */
+        if (f->n_held < QUIC_HOLD && f->held_bytes < QUIC_HOLD_BYTES)
+            hold(f, d, n);
+        else
+            flow_moved(f, true, (uint64_t)n);
+        return;
+    }
+    tls_hello th;
+    int rc = quic_hello_feed(f->qs, d, n, g_scratch, &th);
+    hold(f, d, n);
+    if (rc == QUIC_OK)
+        decide(f, rc, &th);
+    else if (rc < 0)
+        decide(f, rc, NULL);
+    else if (f->n_held >= QUIC_HOLD || f->held_bytes >= QUIC_HOLD_BYTES)
+        decide(f, QUIC_TOO_BIG, NULL);      /* the hello may never come: decided without it */
+}
+
+static void listen_read(lsock *s)
+{
+    for (int k = 0; k < 64; k++) {
+        struct sockaddr_storage peer, orig = { 0 };
+        uint8_t ctl[256];
+        struct iovec iov = { g_buf, sizeof g_buf };
+        struct msghdr m = { .msg_name = &peer, .msg_namelen = sizeof peer, .msg_iov = &iov, .msg_iovlen = 1,
+                            .msg_control = ctl, .msg_controllen = sizeof ctl };
+        ssize_t n = recvmsg(s->fd, &m, 0);
+        if (n < 0)
+            return;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+            if ((c->cmsg_level == SOL_IP && c->cmsg_type == IP_ORIGDSTADDR) ||
+                (c->cmsg_level == SOL_IPV6 && c->cmsg_type == IPV6_ORIGDSTADDR))
+                memcpy(&orig, CMSG_DATA(c), c->cmsg_level == SOL_IP ? sizeof(struct sockaddr_in)
+                                                                     : sizeof(struct sockaddr_in6));
+        if (!orig.ss_family || n == 0)
+            continue;
+        unmap(&peer);
+        unmap(&orig);
+        flow *f = find(s->li, &peer, &orig);
+        if (!f && !(f = flow_new(s->li, &peer, &orig))) {
+            g_dropped++;                /* logged at most every 10 s: a flood must not flood the log */
+            uint64_t now = mono_ms();
+            if (!g_drop_logged_ms || now - g_drop_logged_ms >= 10000) {
+                log_warn("quic: %llu new flow(s) dropped: %zu flows, %zu waiting for a hello (limits: "
+                         "max_connections, max_connections_per_client, %d waiting, %d per client)",
+                         (unsigned long long)g_dropped, g_nflows, g_npending, QUIC_PENDING, QUIC_PENDING_CLIENT);
+                g_dropped = 0;
+                g_drop_logged_ms = now;
+            }
+            continue;
+        }
+        from_client(f, g_buf, (size_t)n);
+    }
+}
+
+/* A reply for a flow sent to titer's own address: from that address, out of the listener. */
+static void reply_via_listener(flow *f, uint8_t *d, size_t n)
+{
+    int fd = -1;
+    for (size_t i = 0; i < g_nls; i++)
+        if (g_ls[i].li == f->li)
+            fd = g_ls[i].fd;
+    if (fd < 0)
+        return;                         /* drained */
+    union {
+        uint8_t b[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+        struct cmsghdr align;
+    } ctl;
+    memset(&ctl, 0, sizeof ctl);
+    struct sockaddr_storage to = f->peer;
+    struct iovec iov = { d, n };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl.b };
+    struct cmsghdr *c = (struct cmsghdr *)ctl.b;
+    bool v6sock = g_c->listeners[f->li].addr.ss_family == AF_INET6;
+    if (v6sock && to.ss_family == AF_INET) {            /* back to the mapped form for that socket */
+        struct sockaddr_in a4;
+        memcpy(&a4, &to, sizeof a4);
+        struct sockaddr_in6 a6 = { .sin6_family = AF_INET6, .sin6_port = a4.sin_port };
+        a6.sin6_addr.s6_addr[10] = a6.sin6_addr.s6_addr[11] = 0xff;
+        memcpy(a6.sin6_addr.s6_addr + 12, &a4.sin_addr, 4);
+        memset(&to, 0, sizeof to);
+        memcpy(&to, &a6, sizeof a6);
+    }
+    if (f->orig.ss_family == AF_INET) {
+        c->cmsg_level = SOL_IP;
+        c->cmsg_type = IP_PKTINFO;
+        c->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+        ((struct in_pktinfo *)CMSG_DATA(c))->ipi_spec_dst = ((const struct sockaddr_in *)&f->orig)->sin_addr;
+        m.msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
+    } else {
+        c->cmsg_level = SOL_IPV6;
+        c->cmsg_type = IPV6_PKTINFO;
+        c->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
+        ((struct in6_pktinfo *)CMSG_DATA(c))->ipi6_addr = ((const struct sockaddr_in6 *)&f->orig)->sin6_addr;
+        m.msg_controllen = CMSG_SPACE(sizeof(struct in6_pktinfo));
+    }
+    m.msg_name = &to;
+    m.msg_namelen = sa_len(&to);
+    if (sendmsg(fd, &m, 0) >= 0)
+        flow_moved(f, false, (uint64_t)n);
+}
+
+static void server_read(flow *f)
+{
+    for (int k = 0; k < 64; k++) {             /* only relayed flows have sockets */
+        ssize_t n = recv(f->sfd, g_buf, sizeof g_buf, 0);
+        if (n < 0)
+            return;                     /* EAGAIN, or an ICMP error: the client's QUIC handles it */
+        f->last_ms = mono_ms();
+        retry_seen(f, g_buf, (size_t)n);
+        if (f->cfd >= 0) {
+            if (send(f->cfd, g_buf, (size_t)n, 0) >= 0)
+                flow_moved(f, false, (uint64_t)n);
+        } else {
+            reply_via_listener(f, g_buf, (size_t)n);
+        }
+    }
+}
+
+static void client_read(flow *f)
+{
+    for (int k = 0; k < 64; k++) {
+        ssize_t n = recv(f->cfd, g_buf, sizeof g_buf, 0);
+        if (n < 0)
+            return;
+        from_client(f, g_buf, (size_t)n);
+    }
+}
+
+/* ---- the thread ------------------------------------------------------------- */
+
+static int expire(void)
+{
+    const config *lc = live_acquire();
+    uint64_t hello = lc ? lc->hello_timeout_ms : 10000, idle = lc ? lc->idle_timeout_ms : 300000;
+    uint64_t lookup = lc ? lc->connect_timeout_ms : 10000;
+    live_release(lc);
+    uint64_t now = mono_ms(), next = UINT64_MAX, dl = atomic_load(&g_deadline);
+    bool cut = g_drained && dl && now >= dl;
+    for (flow *f = g_flows, *nx; f; f = nx) {
+        nx = f->next;
+        uint64_t at = f->state == F_HELLO ? f->start_ms + hello
+                    : f->state == F_RESOLVE ? f->res_ms + lookup : f->last_ms + idle;
+        if (cut)
+            flow_free(f, f->state == F_DROP ? NULL : "drained");
+        else if (at <= now && f->state == F_RESOLVE) {
+            log_info("cannot resolve %s within connect_timeout", f->res->host);
+            flow_free(f, "resolve-timeout");
+        } else if (at <= now && f->state == F_HELLO) {
+            f->proto = f->qs->version ? P_QUIC : P_UDP;     /* as decide would have said */
+            flow_free(f, "hello-timeout");
+        } else if (at <= now)
+            flow_free(f, f->state == F_RELAY ? "closed" : NULL);
+        else if (at < next)
+            next = at;
+    }
+    if (g_drained && dl && dl < next)
+        next = dl;
+    if (next == UINT64_MAX)
+        return -1;
+    return next <= now ? 0 : next - now > 1000 ? 1000 : (int)(next - now);
+}
+
+static void drain_listeners(void)
+{
+    pthread_mutex_lock(&g_mu);
+    for (size_t i = 0; i < g_nls; i++)
+        close_fd(&g_ls[i].fd);
+    pthread_mutex_unlock(&g_mu);
+    g_drained = true;
+}
+
+static void *quic_main(void *arg)
+{
+    (void)arg;
+    thread_signals();
+    struct epoll_event ev[64];
+    for (;;) {
+        if (atomic_load(&g_drain) && !g_drained)
+            drain_listeners();
+        serve_req();
+        int t = expire();
+        free_dead();
+        if (atomic_load(&g_stop) || (g_drained && !g_flows))
+            break;
+        int n = epoll_wait(g_ep, ev, 64, t);
+        for (int i = 0; i < n; i++) {
+            int *kind = ev[i].data.ptr;
+            switch (*kind) {
+            case K_WAKE: {
+                uint64_t v;
+                ssize_t k = read(g_wake, &v, sizeof v);
+                (void)k;
+                for (res_job *j = resolve_take(&g_resq), *nx; j; j = nx) {
+                    nx = j->next;
+                    if (j->owner)
+                        resolved(j->owner, j);
+                    else
+                        free(j);        /* its flow is gone */
+                }
+                break;
+            }
+            case K_LISTEN:
+                if (!g_drained)
+                    listen_read((lsock *)kind);
+                break;
+            case K_CLIENT:
+                client_read(((tag *)kind)->f);
+                break;
+            case K_SERVER:
+                server_read(((tag *)kind)->f);
+                break;
+            default:                    /* K_DEAD: freed by an earlier event of this batch */
+                break;
+            }
+        }
+    }
+    atomic_store(&g_exited, true);      /* a request stored from now on is taken back by its sender */
+    return NULL;
+}
+
+bool quic_start(char *err, size_t errlen)
+{
+    if (!g_nls)
+        return true;
+    if (getrandom(&g_seed, sizeof g_seed, 0) != sizeof g_seed)
+        g_seed = (uint64_t)mono_ms() ^ (uint64_t)getpid() << 32;
+    g_climit_max = g_c->max_connections_per_client;
+    g_climit_cap = g_c->max_connections;
+    if (!(g_climit = climit_new(g_climit_max, g_climit_cap)) || !(g_hellos = climit_new(QUIC_PENDING_CLIENT, QUIC_PENDING))) {
+        snprintf(err, errlen, "quic: out of memory");
+        return false;
+    }
+    g_ep = epoll_create1(EPOLL_CLOEXEC);
+    g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_ep < 0 || g_wake < 0) {
+        snprintf(err, errlen, "quic: epoll/eventfd: %s", strerror(errno));
+        return false;
+    }
+    static int wake_kind = K_WAKE;
+    bool watched = ep_add(g_wake, &wake_kind);
+    g_resq.wake = g_wake;
+    for (size_t i = 0; watched && i < g_nls; i++)
+        watched = ep_add(g_ls[i].fd, &g_ls[i]);
+    if (!watched) {
+        snprintf(err, errlen, "quic: epoll_ctl: %s", strerror(errno));
+        return false;
+    }
+    atomic_store(&g_alive, true);
+    if (pthread_create(&g_th, NULL, quic_main, NULL) != 0) {
+        atomic_store(&g_alive, false);
+        snprintf(err, errlen, "quic: cannot start its thread");
+        return false;
+    }
+    g_running = true;
+    return true;
+}
+
+static void wake(void)
+{
+    uint64_t one = 1;
+    if (g_wake >= 0) {
+        ssize_t k = write(g_wake, &one, sizeof one);
+        (void)k;
+    }
+}
+
+void quic_drain(uint64_t deadline_ms)
+{
+    atomic_store(&g_deadline, deadline_ms);
+    atomic_store(&g_drain, true);
+    wake();
+}
+
+void quic_halt(void)
+{
+    atomic_store(&g_stop, true);
+    wake();
+}
+
+void quic_stop(void)
+{
+    if (!atomic_load(&g_drain))
+        atomic_store(&g_stop, true);
+    wake();
+    if (g_running)
+        pthread_join(g_th, NULL);
+    g_running = false;
+    while (g_flows)
+        flow_free(g_flows, g_flows->state == F_DROP ? NULL : "stopped");
+    free_dead();
+    climit_free(g_climit);
+    climit_free(g_hellos);
+    g_climit = g_hellos = NULL;
+    for (res_job *j = resolve_take(&g_resq), *nx; j; j = nx) {   /* delivered after the thread ended */
+        nx = j->next;
+        free(j);
+    }
+    g_resq.wake = -1;
+    for (size_t i = 0; i < g_nls; i++)
+        if (g_ls[i].fd >= 0)
+            close(g_ls[i].fd);
+    g_nls = 0;
+    if (g_ep >= 0)
+        close(g_ep);
+    if (g_wake >= 0)
+        close(g_wake);
+    g_ep = g_wake = -1;
+}
+
+/* ---- titerctl and the metrics (the admin thread) ------------------------------------------------ */
+
+/* As proxy.c's conn_line, with the flow's proto at the end. */
+static void flow_line(const flow *f, sbuf *b)
+{
+    static const char *const st[] = { "hello", "flow", "dropped", "resolve" };   /* F_HELLO, F_RELAY, F_DROP, F_RESOLVE */
+    char cl[CLIENTADDR_LEN], ds[64];
+    clientaddr_text(&f->peer, true, cl, sizeof cl);
+    sockaddr_format(f->dst.ss_family ? &f->dst : &f->orig, ds, sizeof ds);
+    const char *lname = g_c->listeners[f->li].name;
+    bool quic = f->state == F_HELLO ? f->qs->version != 0 : f->proto == P_QUIC;   /* as decide would say */
+    sbuf_printf(b, "%llu %s %s %s %s %s up=%llu down=%llu age=%llus proto=%s\n", (unsigned long long)f->id,
+                lname[0] ? lname : "-", cl, ds, f->host[0] ? f->host : "-", st[f->state], (unsigned long long)f->up,
+                (unsigned long long)f->down, (unsigned long long)((mono_ms() - f->start_ms) / 1000), quic ? "quic" : "udp");
+}
+
+/* On the quic thread: the request waiting, if any. */
+static void serve_req(void)
+{
+    qctl_req *r = atomic_exchange(&g_req, NULL);
+    if (!r)
+        return;
+    bool found = false;
+    for (flow *f = g_flows; f; f = f->next) {
+        if (!r->id) {
+            flow_line(f, r->out);
+        } else if (f->id == r->id) {
+            if (f->state == F_HELLO)
+                f->proto = f->qs->version ? P_QUIC : P_UDP;     /* as decide would have said */
+            flow_free(f, f->state == F_DROP ? NULL : "killed");     /* a dropped flow was logged when decided */
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_lock(&g_req_lock);
+    r->found = found;
+    r->done = true;
+    pthread_cond_broadcast(&g_req_cond);
+    pthread_mutex_unlock(&g_req_lock);
+}
+
+/* Hand r to the quic thread and wait for its answer. False when there is no thread to answer
+ * (none was started, or its loop has ended: no flow exists then). */
+static bool request(qctl_req *r)
+{
+    pthread_mutex_lock(&g_req_one);
+    if (!atomic_load(&g_alive) || atomic_load(&g_exited)) {
+        pthread_mutex_unlock(&g_req_one);
+        return false;
+    }
+    atomic_store(&g_req, r);
+    wake();
+    pthread_mutex_lock(&g_req_lock);
+    while (!r->done) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000;
+        if (ts.tv_nsec >= 1000000000) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000;
+        }
+        pthread_cond_timedwait(&g_req_cond, &g_req_lock, &ts);
+        qctl_req *exp = r;              /* the loop ended without taking it: take it back (taken, it is answered) */
+        if (!r->done && atomic_load(&g_exited) && atomic_compare_exchange_strong(&g_req, &exp, NULL))
+            break;
+    }
+    bool done = r->done;
+    pthread_mutex_unlock(&g_req_lock);
+    pthread_mutex_unlock(&g_req_one);
+    return done;
+}
+
+bool quic_conns(sbuf *out)
+{
+    qctl_req r = { .out = out };
+    request(&r);
+    return !out->failed;
+}
+
+bool quic_kill(uint64_t id)
+{
+    qctl_req r = { .id = id };
+    return request(&r) && r.found;
+}
+
+size_t quic_stats(quic_listener_stats *out, size_t max)
+{
+    for (size_t i = 0; i < g_nls && i < max; i++) {     /* g_ls is fixed once the threads run */
+        const listener_cfg *l = &g_c->listeners[g_ls[i].li];
+        if (l->name[0])
+            snprintf(out[i].listener, sizeof out[i].listener, "%s", l->name);
+        else
+            sockaddr_format(&l->addr, out[i].listener, sizeof out[i].listener);
+        out[i].active = atomic_load_explicit(&g_m_active[g_ls[i].li], memory_order_relaxed);
+        for (int r = 0; r < QR_COUNT; r++)
+            out[i].total[r] = atomic_load_explicit(&g_m_total[g_ls[i].li][r], memory_order_relaxed);
+    }
+    return g_nls;
+}
+
+void quic_bytes(uint64_t up[2], uint64_t down[2])
+{
+    for (int p = 0; p < 2; p++) {
+        up[p] = atomic_load_explicit(&g_m_up[p], memory_order_relaxed);
+        down[p] = atomic_load_explicit(&g_m_down[p], memory_order_relaxed);
+    }
+}

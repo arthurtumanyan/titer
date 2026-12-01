@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# the system user and group Prometheus and Grafana of titer-monitoring run as (no home, no login shell)
+addgroup -S titer-monitoring 2> /dev/null
+adduser -S -D -H -h /var/lib/titer-monitoring -s /sbin/nologin -G titer-monitoring -g "titer monitoring" titer-monitoring 2> /dev/null
+exit 0

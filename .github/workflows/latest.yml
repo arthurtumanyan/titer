@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The rolling build of main: after every push to main the packages of that commit (packages.yml, with the snapshot
+# version of the commit: below the release of the tree's version, so that the release replaces them, and under
+# other file names) are published as the one pre-release "latest build" under the tag latest. The tag is moved to
+# the new commit and the files of the existing release are replaced in place: the new files are uploaded, those of
+# the commit before are deleted and the notes name the new commit. The release itself stays (no gap without it,
+# and no notice to the watchers of the repository's releases per push); it is made once, on the first run. The
+# files are not signed; the releases of a version tag are (release.yml).
+name: latest
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# a newer push ends the run of an older one: only the newest commit of main is published
+concurrency:
+  group: latest
+  cancel-in-progress: true
+
+jobs:
+  packages:
+    uses: ./.github/workflows/packages.yml
+    with:
+      snapshot: true
+
+  publish:
+    if: github.server_url == 'https://github.com'
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - name: Files and SHA256SUMS
+        run: sh .github/scripts/assets.sh artifacts release
+      - name: Pre-release "latest build"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          version=$(sh .github/scripts/version.sh)
+          # main has moved on meanwhile: the run of the newer commit publishes
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+              echo "main is at $head: nothing is published for $GITHUB_SHA"
+              exit 0
+          fi
+          {
+              echo "Snapshot packages of titer built from commit $GITHUB_SHA of main"
+              echo "on $(date -u +%Y-%m-%d). Their version sorts below $version, so the release of $version"
+              echo "replaces them as an upgrade."
+              echo
+              echo "The files of this pre-release are replaced by every push to main. They are not signed;"
+              echo "SHA256SUMS lists their checksums. The releases with a version number are the signed ones."
+          } > notes.md
+          # the tag to this commit, then the files of the release replaced (or the release made, the first time)
+          if gh api "repos/$GH_REPO/git/ref/tags/latest" > /dev/null 2>&1; then
+              gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+          else
+              gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$GITHUB_SHA" > /dev/null
+          fi
+          if ! gh release view latest > /dev/null 2>&1; then
+              gh release create latest --verify-tag --prerelease --latest=false --title "latest build" \
+                  --notes-file notes.md release/*
+              exit 0
+          fi
+          # SHA256SUMS last, so that the list is replaced once the files it names are there
+          find release -maxdepth 1 -type f ! -name SHA256SUMS -exec gh release upload latest --clobber {} +
+          gh release upload latest --clobber release/SHA256SUMS
+          gh release view latest --json assets --jq '.assets[].name' > assets.txt
+          while IFS= read -r name; do
+              [ -e "release/$name" ] || gh release delete-asset latest "$name" --yes
+          done < assets.txt
+          gh release edit latest --prerelease --latest=false --title "latest build" --notes-file notes.md

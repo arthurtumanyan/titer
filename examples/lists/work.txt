@@ -1,0 +1,3 @@
+# plain format: one host pattern per line, as in the rule condition host.
+.corp.example
+intranet.example.org

@@ -1,0 +1,17 @@
+# Rules for forward.conf (titer.conf(5), section RULES). First match wins; default deny.
+# One rule may carry several actions.
+
+# Some sites only through a second proxy: a SOCKS5 proxy or an HTTP CONNECT proxy.
+host .partner.example                              -> via socks5://10.0.0.5:1080
+host .vendor.example                               -> via http://proxy.vendor.example:3128
+# The whole office shares 100 Mbit/s for updates.
+host .update.example                               -> ratelimit 100mbit per rule
+
+# Remote users: requests of the HTTP proxy lose the headers that name the client
+# (X-Forwarded-For, Via, ...), and each client gets at most 2 MB/s.
+listener remote proto http                         -> header anonymous ratelimit 2MB per client
+listener remote,remote_socks                       -> ratelimit 2MB per client
+
+# The local network may use both proxies; plain HTTP requests are anonymized too.
+listener http proto http                           -> header anonymous
+client 192.168.1.0/24                              -> allow

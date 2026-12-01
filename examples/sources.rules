@@ -1,0 +1,4 @@
+# The rules of sources.conf: the value of the Redis string titer:rules (database 2) that its rules line names.
+hostlist allowed                                   -> allow
+hostlist blocked                                   -> deny reset
+* -> allow

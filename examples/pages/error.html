@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- An example of error_page (titer.conf(5)): the page of a request whose connection failed before anything was
+     relayed (502, 504, 508). Each placeholder (a name in double curly braces) is replaced by a fact, HTML-escaped:
+     status (the status line, "502 Bad Gateway"), reason (the access-log result: resolve-failed, connect-failed,
+     connect-timeout, ...), detail (one sentence on the cause), and the placeholders of deny_page. No outside
+     resources. -->
+<html lang="en" class="titer-example-error"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The site cannot be reached</title>
+<style>
+:root{color-scheme:light dark;--fg:#1f2328;--mut:#59636e;--bg:#f2f3f5;--card:#fff;--line:#d8dee4;--acc:#9a6700}
+@media(prefers-color-scheme:dark){:root{--fg:#e6edf3;--mut:#9ba3ad;--bg:#0f1115;--card:#1a1d24;--line:#353b45;--acc:#d29922}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;
+padding:1.5rem 1rem;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--fg);background:var(--bg)}
+header{display:flex;align-items:center;gap:.6rem;font-size:1.5rem;font-weight:700;letter-spacing:-.02em}
+main{width:100%;max-width:34rem;background:var(--card);border:1px solid var(--line);border-top:4px solid var(--acc);
+border-radius:12px;padding:1.5rem;box-shadow:0 2px 8px #0000000d}
+h1{margin:0 0 .5rem;font-size:1.5rem;line-height:1.25}p{margin:0 0 1.25rem}
+code{font:.95em ui-monospace,Menlo,Consolas,monospace;word-break:break-all;background:var(--bg);padding:.1em .3em;
+border-radius:4px}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:.35rem 1rem;margin:0;padding-top:1rem;
+border-top:1px solid var(--line);font-size:.9rem}
+dt{color:var(--mut)}dd{margin:0;word-break:break-all}
+@media(max-width:24rem){main{padding:1.25rem 1rem}dl{grid-template-columns:1fr;gap:0}dd{margin-bottom:.5rem}}
+</style></head>
+<body>
+<header><svg viewBox="0 0 32 32" width="40" height="40" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#15171d"/>
+<g transform="translate(3 3) scale(.8125)"><path fill="#ff8a5b" d="M15 15C11 6 6 3 3.5 4.5 1.5 6 2.5 12 6 14.5c2.6 1.8 6 1.4 9 .5ZM17 15c4-9 9-12 11.5-10.5 2 1.5 1 7.5-2.5 10-2.6 1.8-6 1.4-9 .5Z"/>
+<path fill="#3fd2be" d="M15 17.5c-3.5.2-7 1.3-8.3 4-1.2 2.6.6 5.4 3 5 2.6-.4 4.4-4.6 5.3-9ZM17 17.5c3.5.2 7 1.3 8.3 4 1.2 2.6-.6 5.4-3 5-2.6-.4-4.4-4.6-5.3-9Z"/></g></svg>titer</header>
+<main>
+<h1>The site cannot be reached</h1>
+<p>The proxy could not connect to <code>{{host}}</code>. {{detail}}</p>
+<dl><dt>Status</dt><dd><b>{{status}}</b></dd><dt>Reason</dt><dd><code>{{reason}}</code></dd>
+<dt>Client</dt><dd>{{client}}</dd><dt>Time</dt><dd>{{time}}</dd><dt>Request</dt><dd>{{id}}</dd></dl>
+</main></body></html>

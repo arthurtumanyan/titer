@@ -1,0 +1,4 @@
+# Logins for proxy and socks listeners: user:password per line. The passwords are
+# placeholders, known to every reader of this file.
+alice:change-me-1
+bob:change-me-2

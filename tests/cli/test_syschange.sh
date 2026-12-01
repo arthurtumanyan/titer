@@ -1,0 +1,341 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The system changes of titer system apply and their journal (titer(8) "SYSTEM CHANGES"), run as root of an
+# unprivileged user, network and mount namespace (unshare -rmn): the namespace's nftables, policy rules, routes and
+# forwarding sysctls are this test's own. Checked: apply makes exactly the changes the configuration asks for (the
+# table inet titer, fwmark rules and local routes for TPROXY, forwarding) and records each with its earlier value;
+# applying again keeps the earlier values; undo leaves the namespace byte for byte as before (nft list ruleset, ip
+# rule, ip route show table all, the sysctls), a foreign table untouched throughout; a crash's leftovers are taken
+# back by the next apply; entries of another boot are dropped without an undo; a journal that is not root's, a link,
+# or one naming a change or an owner outside the vocabulary is refused and nothing runs; an unknown subcommand is
+# a usage error; titer -t refuses inconsistent firewall directives; titerctl changes
+# and titerctl undo. Exit 77 without unshare, nft or ip, or a titer without the feature firewall.
+#   tests/cli/test_syschange.sh [TITER]
+# proves: F-SYSCHANGE
+set -u
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+BIN=$(realpath "${1:-$ROOT/titer}")
+for t in unshare nft ip; do command -v $t > /dev/null 2>&1 || { echo "SKIP: $t is needed"; exit 77; }; done
+"$BIN" -V | grep -q '^features:.* firewall' || { echo "SKIP: titer without the feature firewall"; exit 77; }
+unshare -rmn true 2> /dev/null || { echo "SKIP: no user namespaces"; exit 77; }
+umask 022
+T=$(mktemp -d "${TITER_TEST_TMP:-/tmp}/titer-sys.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+chmod 755 "$T"
+cp "$BIN" "$T/titer"
+ln -s titer "$T/titerctl"
+
+cat > "$T/in.sh" << 'EOF'
+set -u
+T=$1
+pass=0 fail=0
+ok()  { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
+check() { name=$1; shift; if "$@" > "$T/out" 2>&1; then ok; else bad "$name"; sed 's/^/    /' "$T/out" | head -20; fi; }
+export TITER_JOURNAL=$T/state/changes.json PATH="$T:$PATH"
+J=$TITER_JOURNAL
+mkdir -m 755 "$T/state"
+ip link set lo up
+echo 0 > /proc/sys/net/ipv4/ip_forward
+echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+# a firewall of the machine's own: a table titer never touches
+nft -f - << 'NFT'
+table inet mine {
+  chain input { type filter hook input priority 0; policy accept; tcp dport 22 counter accept; }
+  chain forward { type filter hook forward priority 0; policy accept; ct state invalid drop; }
+}
+NFT
+snap() {
+  nft list ruleset; ip -4 rule; ip -6 rule; ip -4 route show table all; ip -6 route show table all
+  cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+}
+snap > "$T/before"
+nft list table inet mine > "$T/mine.before"
+same() { snap > "$T/now"; cmp -s "$T/before" "$T/now" || { diff "$T/before" "$T/now"; return 1; }; }
+mine() { nft list table inet mine | cmp -s - "$T/mine.before"; }
+
+cat > "$T/tproxy.conf" << 'C'
+listen 0.0.0.0:9443 tproxy keep_client_ip name=lan
+listen [::]:9443 tproxy keep_client_ip name=lan6
+listen 0.0.0.0:4433 quic keep_client_ip name=quic
+listen [::]:4433 quic keep_client_ip name=quic6
+listen 127.0.0.1:8444 transparent name=local
+firewall yes
+firewall_interfaces eth1 wlan*
+forwarding yes
+user root
+default allow
+C
+check "titer -t accepts the firewall directives" titer -t -c "$T/tproxy.conf"
+check "titer system show needs no root and changes nothing" sh -c "titer system show -c $T/tproxy.conf > $T/show && test ! -e $J"
+check "show: the TPROXY rule of each interface and family" sh -c "grep -c 'tproxy ip6\{0,1\} to :9443 meta mark set 0x7469 accept' $T/show | grep -qx 4"
+check "show: QUIC on UDP 443" grep -q 'iifname "wlan\*" fib daddr type != local meta nfproto ipv6 udp dport { 443 } tproxy ip6 to :4433' "$T/show"
+check "show: this machine's own connections, titer's user (uid 0 here) left out" \
+    grep -q 'meta skuid != 0 oifname != "lo" meta nfproto ipv4 tcp dport { 80, 443 } dnat ip to 127.0.0.1:8444' "$T/show"
+check "show: policy routing of both families" sh -c "grep -c 'rule add fwmark 0x7469 lookup 29801' $T/show | grep -qx 2"
+
+check "apply" titer system apply -c "$T/tproxy.conf"
+check "the table inet titer is loaded" nft list table inet titer
+check "its TPROXY rules" sh -c "nft list chain inet titer tproxy_prerouting | grep -c 'tproxy ip' | grep -qx 8"
+check "IPv4 and IPv6 fwmark rules" sh -c "ip -4 rule | grep -q 'fwmark 0x7469 lookup 29801' && ip -6 rule | grep -q 'fwmark 0x7469 lookup 29801'"
+check "local default routes of table 29801" sh -c "ip -4 route show table 29801 | grep -q '^local default dev lo' && ip -6 route show table 29801 | grep -q '^local default dev lo'"
+check "forwarding on" sh -c "test \$(cat /proc/sys/net/ipv4/ip_forward) = 1 && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1"
+check "the foreign table untouched" mine
+check "the journal: root's, mode 0644" sh -c "test \"\$(stat -c '%u %a' $J)\" = '0 644'"
+check "the journal: 7 changes, the earlier values of the sysctls" sh -c \
+    "titer system status | grep -c '(titer ' | grep -qx 7 && grep -q '\"key\": \"net.ipv4.ip_forward\", \"before\": \"0\", \"value\": \"1\"' $J"
+check "applied again: the same journal (earlier values kept)" sh -c "cp $J $T/j1 && titer system apply -c $T/tproxy.conf && sed 's/\"time\": [0-9]*//' $J > $T/a && sed 's/\"time\": [0-9]*//' $T/j1 > $T/b && cmp -s $T/a $T/b"
+check "titerctl changes lists them" sh -c "titerctl changes | grep -q 'nftables table inet titer (titer $T/tproxy.conf, this boot)'"
+check "titerctl changes --json" sh -c "titerctl changes --json | grep -q '\"kind\": \"ip-rule\", \"owner\": \"titer\"'"
+check "undo --stop -c of another configuration leaves them" sh -c "titer system undo --stop -c $T/other.conf && nft list table inet titer"
+check "undo --stop (the service's stop)" titer system undo --stop -c "$T/tproxy.conf"
+check "... takes the table, rules and routes back" sh -c "! nft list table inet titer 2> /dev/null && ! ip -4 rule | grep -q fwmark && ! ip -6 route show table 29801 | grep -q ."
+check "... keeps forwarding (the clients keep their route) and its record" sh -c "test \$(cat /proc/sys/net/ipv4/ip_forward) = 1 && titer system status | grep -c sysctl | grep -qx 2"
+check "the next start: the earlier values still those from before titer" sh -c "titer system apply -c $T/tproxy.conf && grep -q '\"key\": \"net.ipv4.ip_forward\", \"before\": \"0\"' $J"
+check "undo (titerctl undo, the removal)" titer system undo
+check "... leaves the namespace as before" same
+check "... and no journal" test ! -e "$J"
+check "undo again: nothing to do" titer system undo
+
+# a crash: titer's changes stay with their journal; the next apply of a configuration without them takes them back
+check "apply (then a crash: no stop)" titer system apply -c "$T/tproxy.conf"
+sed -e 's/^firewall yes$/firewall no/' -e 's/^forwarding yes$/forwarding no/' "$T/tproxy.conf" > "$T/tproxy.conf.new"
+mv "$T/tproxy.conf.new" "$T/tproxy.conf"
+check "the next start (firewall no) takes the leftovers back" titer system apply -c "$T/tproxy.conf"
+check "... as before" same
+
+# forwarding that was on already: nothing recorded, nothing taken back
+echo 1 > /proc/sys/net/ipv4/ip_forward
+printf 'listen 127.0.0.1:3910 proxy\nforwarding ipv4\n' > "$T/fwd.conf"
+check "forwarding ipv4 that was on already: no change recorded" sh -c "titer system apply -c $T/fwd.conf && test ! -e $J"
+echo 0 > /proc/sys/net/ipv4/ip_forward
+check "forwarding ipv4: recorded" sh -c "titer system apply -c $T/fwd.conf && grep -q '\"before\": \"0\"' $J"
+echo 0 > /proc/sys/net/ipv4/ip_forward
+check "set back by someone else: left as it is, the entry dropped" sh -c "titer system undo && test ! -e $J && test \$(cat /proc/sys/net/ipv4/ip_forward) = 0"
+
+# transparent (NAT): a LAN listener on both families, specific addresses, every interface
+cat > "$T/nat.conf" << 'C'
+listen *:8443 transparent name=lan
+listen [::1]:8444 transparent name=local6
+firewall yes
+firewall_interfaces any
+firewall_ports 80 443 8080
+user root
+C
+check "transparent: apply" titer system apply -c "$T/nat.conf"
+check "transparent: redirect of both families on every interface" sh -c "nft list chain inet titer nat_prerouting | grep -c 'fib daddr type != local meta nfproto ipv[46] tcp dport { 80, 443, 8080 } redirect to :8443' | grep -qx 2"
+check "transparent: the machine's own IPv6 to [::1]:8444" sh -c "nft list chain inet titer nat_output | grep -q 'meta nfproto ipv6 tcp dport { 80, 443, 8080 } dnat ip6 to \\[::1\\]:8444'"
+check "transparent: no policy routing" sh -c "! ip -4 rule | grep -q fwmark"
+# a table inet titer of another origin: titer owns the name and replaces it
+check "undo" titer system undo
+nft -f - << 'NFT'
+table inet titer {
+  chain prerouting { type nat hook prerouting priority dstnat; tcp dport { 80, 443 } redirect to :8443; }
+}
+NFT
+check "a table inet titer of a script is replaced" sh -c "titer system apply -c $T/nat.conf && nft list chain inet titer nat_prerouting > /dev/null && ! nft list chain inet titer prerouting 2> /dev/null"
+check "... and removed with titer's" titer system undo
+check "... as before" same
+
+# a policy rule or a table in use by another program: refused, not taken over, nothing half made
+sed -e 's/^firewall no$/firewall yes/' "$T/tproxy.conf" > "$T/tp2.conf"
+ip -4 rule add fwmark 0x7469 lookup 29801
+check "an ip rule of another program: apply refused" sh -c "! titer system apply -c $T/tp2.conf 2> $T/err && grep -q 'exists already, made by another program' $T/err"
+check "... that rule kept, nothing of titer's left" sh -c "ip -4 rule del fwmark 0x7469 lookup 29801 && test ! -e $J"
+check "... as before" same
+ip -4 route add 10.9.0.0/16 dev lo table 29801
+check "routes of another program in table 29801: apply refused" sh -c "! titer system apply -c $T/tp2.conf 2> $T/err && grep -q 'has routes titer did not make' $T/err"
+ip -4 route del 10.9.0.0/16 dev lo table 29801
+check "... as before" same
+
+# entries of another boot: their state is gone with that boot, they are dropped without an undo
+check "apply" titer system apply -c "$T/tp2.conf"
+sed 's#"boot": "[0-9a-f-]*/#"boot": "00000000-0000-0000-0000-000000000000/#' "$J" > "$J.x" && mv "$J.x" "$J" && chmod 644 "$J"
+check "entries of another boot: undo drops them" sh -c "titer system undo > $T/u && ! grep -q undone $T/u && test ! -e $J && nft list table inet titer > /dev/null"
+nft delete table inet titer; ip -4 rule del fwmark 0x7469 lookup 29801; ip -6 rule del fwmark 0x7469 lookup 29801
+ip -4 route del local 0.0.0.0/0 dev lo table 29801; ip -6 route del local ::/0 dev lo table 29801
+echo 0 > /proc/sys/net/ipv4/ip_forward; echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+check "(cleaned by hand)" same
+
+# a journal titer did not write: nothing is run
+nft add table inet titer
+printf '{"version": 1, "changes": [\n  {"kind": "sysctl", "owner": "titer", "key": "kernel.modprobe", "before": "0", "value": "1", "boot": "x", "config": "/x"}\n]}\n' > "$J"
+check "a key outside the vocabulary: refused" sh -c "! titer system undo 2> $T/err && grep -q 'not a key titer changes' $T/err"
+printf '{"version": 1, "changes": [\n  {"kind": "nft-table", "owner": "titer", "name": "mine", "boot": "x", "config": "/x"}\n]}\n' > "$J"
+check "another table: refused" sh -c "! titer system undo 2> $T/err && grep -q 'titer writes only inet titer' $T/err"
+check "... the table untouched" mine
+printf '{"version": 1, "changes": [\n  {"kind": "nft-table", "owner": "titer", "name": "titer", "boot": "", "config": "/x"}\n]}\n' > "$J"
+chmod 664 "$J"
+check "a journal others may write: refused" sh -c "! titer system undo 2> $T/err && grep -q 'not writable by others' $T/err && nft list table inet titer"
+rm -f "$J"; ln -s "$T/before" "$J"
+check "a link: refused" sh -c "! titer system undo 2> $T/err && nft list table inet titer"
+check "status of a link: refused too" sh -c "! titer system status"
+rm -f "$J"; nft delete table inet titer
+check "a configuration others may write: apply refused" sh -c "chmod 664 $T/tp2.conf && ! titer system apply -c $T/tp2.conf 2> $T/err && grep -q 'writable by others; it sets firewall or forwarding directives' $T/err && chmod 644 $T/tp2.conf"
+
+# a configuration root may not trust (the service's user's; one
+# others may write; one in a directory that is not root's) is acted on as root only when it sets no firewall or
+# forwarding directive: then apply does nothing and leaves the journal as it is, so the service starts; with one,
+# apply is refused and names the file, its owner and the fix
+grep -v '^firewall\|^forwarding' "$T/tp2.conf" > "$T/plain.txt"
+mkdir -m 755 "$T/cf"
+cp "$T/tp2.conf" "$T/cf/own.conf"
+check "apply of a configuration of root's" titer system apply -c "$T/cf/own.conf"
+cp "$J" "$T/j.before"
+cat "$T/plain.txt" > "$T/cf/own.conf"
+chmod 664 "$T/cf/own.conf"
+check "writable by others, no firewall directive: apply does nothing (exit 0)" titer system apply -c "$T/cf/own.conf"
+check "... the journal as it was (the earlier changes not taken back)" sh -c "cmp $J $T/j.before && nft list table inet titer > /dev/null && ip -4 rule | grep -q 'fwmark 0x7469'"
+check "... titer system show of it: no system change" sh -c "titer system show -c $T/cf/own.conf | grep -q 'asks for no system change'"
+cp "$T/tp2.conf" "$T/fw.txt"
+cat "$T/fw.txt" > "$T/cf/own.conf"
+check "writable by others, firewall directives: refused, naming the file, its owner, mode and the fix" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q '$T/cf/own.conf (owner root, mode 0664) is not root.s or is writable by others; it sets firewall or forwarding directives' $T/err && grep -q 'nothing applied. The fix: chown root: and chmod go-w' $T/err"
+check "... the journal as it was" cmp "$J" "$T/j.before"
+chmod 644 "$T/cf/own.conf"
+chmod 777 "$T/cf"
+# in a directory root may not trust, a file of root's (or of another user than the directory's owner) is refused
+# unread, firewall directives or not: it may be a hard link someone else made there
+check "a directory others may write, a file of root's with firewall directives: refused unread" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q 'the directory $T/cf of $T/cf/own.conf (owner root, mode 0777) is not root.s or is writable by others; the file belongs to root, its directory $T/cf to root: not read' $T/err && ! grep -q 'it sets firewall' $T/err && cmp $J $T/j.before"
+cat "$T/plain.txt" > "$T/cf/own.conf"
+check "a directory others may write, a file of root's without them: refused unread too" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q ': not read (in a directory root may not trust only a file of the directory.s owner is read)' $T/err && cmp $J $T/j.before"
+chmod 755 "$T/cf"
+# the service's user's file: a second uid of the namespace (unshare --map-auto), else not checked here
+if chown 1000 "$T/cf/own.conf" 2> /dev/null; then
+    check "the service user's, no firewall directive: apply does nothing (exit 0)" sh -c "titer system apply -c $T/cf/own.conf && cmp $J $T/j.before"
+    cat "$T/fw.txt" > "$T/cf/own.conf"
+    check "the service user's, firewall directives: refused, naming its owner" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q '$T/cf/own.conf (owner [^r][^,]*, mode 0644) is not root.s' $T/err && cmp $J $T/j.before"
+    chown 0 "$T/cf/own.conf"
+    # the directory of the service's user: its own file is read for the one answer; a file of
+    # root's there is refused unread; its own file with a second name is refused by the link count
+    mkdir -m 755 "$T/ud"; cp "$T/plain.txt" "$T/ud/titer.conf"; chown 1000 "$T/ud" "$T/ud/titer.conf"
+    check "the service user's file in its directory, no firewall directive: apply does nothing" sh -c "titer system apply -c $T/ud/titer.conf && cmp $J $T/j.before"
+    chown 0 "$T/ud/titer.conf"
+    check "a file of root's in the service user's directory: refused unread" sh -c "! titer system apply -c $T/ud/titer.conf 2> $T/err && grep -q 'the file belongs to root, its directory $T/ud to [^r]' $T/err && cmp $J $T/j.before"
+    chown 1000 "$T/ud/titer.conf"; ln "$T/ud/titer.conf" "$T/ud/second"
+    check "the service user's file with two names: refused unread by the link count" sh -c "! titer system apply -c $T/ud/titer.conf 2> $T/err && grep -q 'it has 2 links (a hard link to a file elsewhere): not read' $T/err"
+    rm -rf "$T/ud"
+else
+    echo "note: no second uid in this namespace (no subordinate uids): the owner check of a service user's file is not run"
+fi
+# the file is opened as root without following a link of its own name and read from that descriptor; nothing but
+# a regular file is opened. A link in a directory root may not trust is refused unread: neither the
+# file it names applied nor its text in the message; a FIFO is refused at once, without waiting for a writer; a hard
+# link (more than one name) in such a directory is not read either. A link in a directory of root's is followed.
+mkdir -m 700 "$T/secret"
+printf 'SECRET-%s-word\n' 4711 > "$T/secret/notes"
+cp "$T/fw.txt" "$T/secret/fw.conf"
+chmod 600 "$T/secret/notes" "$T/secret/fw.conf"
+mv "$T/cf/own.conf" "$T/own.keep"
+chmod 777 "$T/cf"
+ln -s "$T/secret/fw.conf" "$T/cf/own.conf"
+check "a link to root's firewall file in a directory others may write: refused, not followed, nothing applied" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q '$T/cf/own.conf is a symbolic link in the directory $T/cf (owner root, mode 0777), which is not root.s or is writable by others: not followed' $T/err && cmp $J $T/j.before"
+rm "$T/cf/own.conf"; ln -s "$T/secret/notes" "$T/cf/own.conf"
+check "a link to a file of root's that is no configuration: refused, its text not in the message" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q 'not followed' $T/err && ! grep -q SECRET $T/err && cmp $J $T/j.before"
+rm "$T/cf/own.conf"; ln "$T/secret/fw.conf" "$T/cf/own.conf"
+check "a hard link to root's firewall file in a directory others may write: refused unread" sh -c "! titer system apply -c $T/cf/own.conf 2> $T/err && grep -q 'the file belongs to root, its directory $T/cf to root: not read' $T/err && ! grep -q 'it sets firewall' $T/err && cmp $J $T/j.before"
+# the hard link is refused whatever its link count when the descriptor is examined: the entry flips between a plain
+# file and a hard link to root's firewall file while apply runs; no run reads it (the count read 1 once the
+# extra name was renamed away between the open and fstat). Bounded: 4000 runs, the first read ends it
+printf 'listen 127.0.0.1:9041 sni\n' > "$T/plain1"
+rm -f "$T/stop" "$T/cf/own.conf"
+( while [ ! -e "$T/stop" ]; do
+    cp "$T/plain1" "$T/cf/a"; mv "$T/cf/a" "$T/cf/own.conf"
+    ln "$T/secret/fw.conf" "$T/cf/c"; mv "$T/cf/c" "$T/cf/own.conf"
+  done ) &
+flip=$!
+n=0 leak=0
+while [ $n -lt 4000 ] && [ $leak = 0 ]; do
+    titer system apply -c "$T/cf/own.conf" > /dev/null 2> "$T/err"
+    grep -q 'it sets firewall' "$T/err" && leak=$((n + 1))
+    n=$((n + 1))
+done
+touch "$T/stop"; wait $flip
+check "a hard link renamed away during the open: never read ($n runs; read in run $leak)" sh -c "test $leak = 0 && cmp $J $T/j.before"
+rm -f "$T/cf/own.conf" "$T/cf/a" "$T/cf/c" "$T/stop"
+ln "$T/secret/fw.conf" "$T/cf/own.conf"
+rm "$T/cf/own.conf"; mkfifo "$T/cf/own.conf"
+check "a FIFO in place of the file: refused at once, unopened" sh -c "! timeout 10 titer system apply -c $T/cf/own.conf 2> $T/err; test \$? != 124 && grep -q '$T/cf/own.conf is not a regular file: not opened' $T/err && cmp $J $T/j.before"
+chmod 755 "$T/cf"
+check "a FIFO in a directory of root's: refused at once too" sh -c "! timeout 10 titer system apply -c $T/cf/own.conf 2> $T/err; test \$? != 124 && grep -q 'is not a regular file: not opened' $T/err"
+rm "$T/cf/own.conf"; mv "$T/own.keep" "$T/cf/own.conf"
+ln -s own.conf "$T/cf/link.conf"
+check "a link in a directory of root's: followed, the changes recorded under the file it names" sh -c "titer system apply -c $T/cf/link.conf > $T/out2 && grep -q 'of $T/cf/own.conf\$' $T/out2 && grep -q '$T/cf/own.conf' $J && ! grep -q link.conf $J"
+rm "$T/cf/link.conf"
+cat "$T/fw.txt" > "$T/cf/own.conf"
+check "a directory link in a directory of root's to one of root's: followed, recorded under the file it reaches" sh -c "ln -s cf $T/lk && titer system apply -c $T/lk/own.conf > $T/out2 && grep -q 'of $T/cf/own.conf\$' $T/out2 && ! grep -q '/lk/' $J && rm $T/lk"
+check "root's again: undo of its changes" sh -c "titer system undo -c $T/cf/own.conf > /dev/null && test ! -e $J"
+check "... as before" same
+# every directory on the way counts, not only the file's own: the configuration's directory is root's,
+# its parent others may write. A firewall there is not applied; the parent's owner swaps the directory for a link to
+# a directory of root's (a rename and a symbolic link need write on the parent only): the link is not followed,
+# neither the configuration of root's it reaches applied nor the text of a file of that name quoted
+mkdir -m 755 "$T/rootetc"
+printf 'listen 127.0.0.1:9040 transparent\nfirewall yes\nfirewall_ports 80 443\n' > "$T/rootetc/titer.conf"
+mkdir -m 777 "$T/svc"; mkdir -m 755 "$T/svc/conf"
+printf 'listen 127.0.0.1:9041 sni\n' > "$T/svc/conf/titer.conf"
+check "a file and directory of root's below one others may write, no firewall directive: nothing to do" sh -c "titer system apply -c $T/svc/conf/titer.conf && test ! -e $J"
+cp "$T/rootetc/titer.conf" "$T/svc/conf/titer.conf"
+check "... with firewall directives: refused, naming the parent" sh -c "! titer system apply -c $T/svc/conf/titer.conf 2> $T/err && grep -q 'the directory $T/svc of $T/svc/conf/titer.conf (owner root, mode 0777) is not root.s or is writable by others; it sets firewall' $T/err && test ! -e $J"
+printf 'listen 127.0.0.1:9041 sni\n' > "$T/svc/conf/titer.conf"
+mv "$T/svc/conf" "$T/svc/conf.real"; ln -s "$T/rootetc" "$T/svc/conf"
+check "the directory swapped for a link to root's: not followed, nothing applied" sh -c "! titer system apply -c $T/svc/conf/titer.conf > $T/out2 2> $T/err && grep -q '$T/svc/conf is a symbolic link in the directory $T/svc (owner root, mode 0777), which is not root.s or is writable by others: not followed' $T/err && ! grep -q applied $T/out2 && test ! -e $J"
+check "... the ruleset, rules, routes and sysctls as they were" same
+printf 'SECRET-4711-word and more\n' > "$T/rootetc/titer.conf"; chmod 600 "$T/rootetc/titer.conf"
+check "... to a root-only file of that name: its text not quoted" sh -c "! titer system apply -c $T/svc/conf/titer.conf 2> $T/err && grep -q 'not followed' $T/err && ! grep -q SECRET $T/err && test ! -e $J"
+check "... nor through a relative path from the parent" sh -c "cd $T/svc && ! titer system apply -c conf/titer.conf 2> $T/err && grep -q 'not followed' $T/err && ! grep -q SECRET $T/err"
+rm "$T/svc/conf"; mv "$T/svc/conf.real" "$T/svc/conf"; chmod 755 "$T/svc"
+[ ! -e "$J" ] || titer system undo > /dev/null    # after a failure above: the next checks start clean
+
+# root's apply builds the plan from the text alone: the files titer.conf names (pages, users, keys) are titer's
+# to read as the user the unit runs it as (User=titer, mostly without a 'user' line), so apply neither opens nor
+# checks them (a page file of the service's user stopped the start)
+mkdir -m 755 "$T/u675"
+{ printf 'listen *:8443 transparent name=lan\nfirewall yes\nfirewall_interfaces any\ndeny_page deny.html\n'
+} > "$T/u675/titer.conf"
+check "files named by titer.conf missing: apply builds the firewall all the same" sh -c "titer system apply -c $T/u675/titer.conf > $T/out2 && grep -q 'applied .* of $T/u675/titer.conf' $T/out2 && nft list chain inet titer nat_prerouting | grep -q 'redirect to :8443' && titer system undo -c $T/u675/titer.conf > /dev/null && test ! -e $J"
+printf '<p>denied</p>\n' > "$T/u675/deny.html"
+if chown 1000 "$T/u675/deny.html" 2> /dev/null; then
+    check "files of the service's user, no 'user' line: apply builds the firewall" sh -c "titer system apply -c $T/u675/titer.conf > $T/out2 2> $T/err && grep -q 'applied .* of $T/u675/titer.conf' $T/out2 && nft list chain inet titer nat_prerouting | grep -q 'redirect to :8443' && ! grep -q . $T/err"
+    check "... and takes it back" sh -c "titer system undo -c $T/u675/titer.conf > /dev/null && test ! -e $J"
+fi
+
+# an unknown subcommand; a journal entry of an owner outside the vocabulary
+check "an unknown subcommand is a usage error (exit 2)" sh -c "titer system frobnicate 2> $T/err; test \$? = 2 && grep -q '^usage: titer system' $T/err && test ! -e $J"
+printf '{"version": 1, "changes": [\n  {"kind": "nft-table", "owner": "other", "name": "titer", "boot": "x", "config": "/x"}\n]}\n' > "$J"
+check "a journal entry of another owner: refused" sh -c "! titer system undo 2> $T/err && grep -q 'unknown owner' $T/err"
+rm -f "$J"
+
+check "everything as before" same
+check "the foreign table untouched at the end" mine
+echo "test_syschange: $pass passed, $fail failed"
+[ "$fail" = 0 ]
+EOF
+
+pass=0 fail=0
+ok()  { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
+# titer -t refuses inconsistent firewall directives (no namespace needed)
+tconf() { printf "$1" > "$T/t.conf"; "$BIN" -t -c "$T/t.conf" > "$T/t.out" 2>&1; }
+if ! tconf 'listen 127.0.0.1:3910 proxy\nfirewall yes\n' && grep -q 'no transparent, tproxy or quic listener' "$T/t.out"; then ok; else bad "firewall yes without a listener"; fi
+if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\n' && grep -q 'firewall_interfaces names the interfaces' "$T/t.out"; then ok; else bad "a LAN listener without firewall_interfaces"; fi
+if ! tconf 'listen 127.0.0.1:9443 tproxy\nfirewall yes\n' && grep -q 'on a loopback address: TPROXY hands it nothing' "$T/t.out"; then ok; else bad "tproxy on loopback"; fi
+if ! tconf 'listen 0.0.0.0:8443 transparent\nlisten 0.0.0.0:8445 transparent\nfirewall yes\nfirewall_interfaces eth1\n' && grep -q 'two transparent listeners for IPv4' "$T/t.out"; then ok; else bad "two transparent listeners"; fi
+if ! tconf 'listen 0.0.0.0:8443 transparent\nlisten 0.0.0.0:9443 tproxy\nfirewall yes\nfirewall_interfaces eth1\n' && grep -q 'a transparent and a tproxy listener for IPv4' "$T/t.out"; then ok; else bad "transparent and tproxy"; fi
+if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces eth1 any\n' && grep -q 'any stands alone' "$T/t.out"; then ok; else bad "any with names"; fi
+if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces "eth1"\n' && grep -q 'expected an interface name' "$T/t.out"; then ok; else bad "a quoted interface name"; fi
+if ! tconf 'firewall_table 254\n' && grep -q 'other than 253, 254 and 255' "$T/t.out"; then ok; else bad "the main table"; fi
+if ! tconf 'forwarding maybe\n' && grep -q 'expected no, ipv4, ipv6 or yes' "$T/t.out"; then ok; else bad "forwarding value"; fi
+# as a user: nothing is changed
+if ! TITER_JOURNAL=$T/j.json "$BIN" system apply -c "$T/t.conf" 2> "$T/t.out" && grep -q 'needs root' "$T/t.out"; then ok; else bad "apply as a user"; fi
+echo "test_syschange (titer -t, user): $pass passed, $fail failed"
+# a second uid (a service user's file) where subordinate uids exist, else root alone
+if unshare -rmn --map-auto true 2> /dev/null; then MAP=--map-auto; else MAP=; fi
+# root trusts a configuration only when every directory on its way is root's; in the namespace / and
+# the directories above $T belong to an unmapped uid, so in.sh runs chrooted into a tmpfs of the namespace's root
+# with the system's programs and $T bound in (tests/sysroot.sh)
+mkdir -m 755 "$T.root"
+trap 'rm -rf "$T" "$T.root"' EXIT
+unshare -rmn $MAP --propagation private sh -c 'sh "$1/tests/sysroot.sh" "$2.root" "$2" && exec chroot "$2.root" /bin/sh "$2/in.sh" "$2"' \
+    sh "$ROOT" "$T" || fail=$((fail + 1))
+[ "$fail" = 0 ]

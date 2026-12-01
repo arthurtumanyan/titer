@@ -1,0 +1,57 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The flags are those of dpkg-buildflags (dh exports CFLAGS, CPPFLAGS and LDFLAGS; the Makefile takes them from the
+# environment): -g and the hardening set. DEB_BUILD_OPTIONS=noopt gives -O0 there; _FORTIFY_SOURCE needs
+# optimization, so the Makefile's own hardening flags are passed without it then. nostrip is dh_strip's.
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+ifneq (,$(filter noopt,$(DEB_BUILD_OPTIONS)))
+export HARDEN = -fstack-protector-strong -fstack-clash-protection -fPIE
+endif
+# dh_strip moves the debug information of /usr/sbin/titer into the automatic package titer-dbgsym (found by the
+# build ID under /usr/lib/debug/.build-id); nothing here strips or turns that package off.
+
+%:
+	dh $@
+
+# the debhelper of Debian 12 (13.11.4) takes units from /lib/systemd/system only, later ones from
+# /usr/lib/systemd/system too (the same directory on a merged /usr)
+UNITDIR := $(shell grep -q 'usr/lib/systemd/system' /usr/bin/dh_installsystemd && echo /usr/lib/systemd/system || echo /lib/systemd/system)
+
+INSTALL_ARGS = PREFIX=/usr SYSCONFDIR=/etc DOCDIR=/usr/share/doc/titer UNITDIR=$(UNITDIR) SYSUSERSDIR=/usr/lib/sysusers.d
+
+override_dh_auto_install:
+	$(MAKE) install-package DESTDIR=$(CURDIR)/debian/titer $(INSTALL_ARGS)
+	# the guides and the handbook go to titer-doc (Architecture: all), in the same directory
+	mkdir -p debian/titer-doc/usr/share/doc/titer
+	mv debian/titer/usr/share/doc/titer/docs debian/titer-doc/usr/share/doc/titer/
+	# the licence is the last part of /usr/share/doc/PACKAGE/copyright (debian/copyright, tools/licences.py); the
+	# third-party notices stay beside the program, and go with the guides
+	rm debian/titer/usr/share/doc/titer/LICENSE
+	install -D -m 644 THIRD-PARTY-NOTICES debian/titer-doc/usr/share/doc/titer-doc/THIRD-PARTY-NOTICES
+	# titer-monitoring (Architecture all): Prometheus and Grafana for titer, started by titer-monitoring enable
+	$(MAKE) install-monitoring install-monitoring-systemd DESTDIR=$(CURDIR)/debian/titer-monitoring $(INSTALL_ARGS)
+
+# the examples stay uncompressed (dh_compress leaves only a package's own /usr/share/doc/PACKAGE/examples alone)
+override_dh_compress:
+	dh_compress -Xusr/share/doc/titer/examples/ -XTHIRD-PARTY-NOTICES
+
+# the unit is enabled and started on installation; an upgrade replaces the running binary with
+# SIGUSR2 in postinst instead of a restart (docs/ADMIN.md "Binary upgrade")
+override_dh_installsystemd:
+	dh_installsystemd -ptiter --no-stop-on-upgrade --no-restart-after-upgrade titer.service
+	dh_installsystemd -ptiter --no-enable --no-start titer.socket
+	# titer-monitoring: neither enabled nor started by the installation (titer-monitoring enable does both), and an
+	# upgrade restarts the running ones (try-restart in debian/titer-monitoring.postinst); --no-stop-on-upgrade: without it
+	# the generated preinst stops them before the unpack, and an upgrade left them stopped
+	dh_installsystemd -ptiter-monitoring --no-enable --no-start --no-stop-on-upgrade titer-monitoring.target titer-prometheus.service \
+	    titer-grafana.service
+
+# CHANGELOG.md is installed by make install-doc; changelog.gz is debian/changelog
+override_dh_installchangelogs:
+	dh_installchangelogs -XCHANGELOG.md
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	TITER_TEST_NO_TIMING=1 $(MAKE) test
+endif

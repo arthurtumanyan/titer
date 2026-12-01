@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# A titer of the OpenRC service is left alone: when the service goes, titer-openrc's pre-deinstall has stopped it
+# already (apk removes titer-openrc first: it needs titer-bin, the virtual package of the titer binary); otherwise
+# titer-bin stays provided by a package under another name (a local or distribution build), whose post-install
+# script hands the service over to the new binary.
+# System changes still recorded (titer system apply without the OpenRC service, whose titer-openrc takes them back
+# itself): taken back once the apk transaction is over, unless a titer is at /usr/sbin/titer again then (the binary
+# of a package that provides titer-bin keeps them); a copy of this binary does it (bounded: 600 s for apk to end).
+if [ -s /var/lib/titer/changes.json ] && cp /usr/sbin/titer /run/titer.undo 2> /dev/null; then
+	setsid sh -c '
+		i=0
+		while kill -0 "$1" 2> /dev/null && [ $i -lt 6000 ]; do i=$((i + 1)); sleep 0.1; done
+		[ -e /usr/sbin/titer ] || /run/titer.undo system undo
+		rm -f /run/titer.undo
+	' titer-undo "$PPID" < /dev/null > /dev/null 2>&1 &
+fi
+p=$(cat /run/titer/titer.pid 2> /dev/null)
+[ -n "$p" ] && [ "$(cat /proc/"$p"/comm 2> /dev/null)" = titer ] || exit 0
+if [ -e /run/openrc/softlevel ] && rc-service --exists titer && rc-service titer status > /dev/null 2>&1; then
+	exit 0
+fi
+# A titer from the pid file that OpenRC does not run ends once the apk transaction is over (SIGTERM, then up to 60 s
+# for its connections), unless a program is at /usr/sbin/titer again then: when another package provides the binary
+# it keeps running, as on an upgrade. The apk process is this script's parent; the wait is bounded (600 s).
+setsid sh -c '
+	i=0
+	while kill -0 "$2" 2> /dev/null && [ $i -lt 6000 ]; do i=$((i + 1)); sleep 0.1; done
+	[ ! -e /usr/sbin/titer ] || exit 0
+	[ "$(cat /proc/"$1"/comm 2> /dev/null)" = titer ] || exit 0
+	kill -TERM "$1"
+	i=0
+	while kill -0 "$1" 2> /dev/null && [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.1; done
+' titer-pre-deinstall "$p" "$PPID" < /dev/null > /dev/null 2>&1 &
+exit 0

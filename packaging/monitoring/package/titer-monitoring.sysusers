@@ -1,0 +1,2 @@
+# systemd-sysusers(8): the user Prometheus and Grafana of titer-monitoring run as
+u titer-monitoring - "titer monitoring" /var/lib/titer-monitoring /usr/sbin/nologin

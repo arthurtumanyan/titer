@@ -1,0 +1,57 @@
+Source: titer
+Section: net
+Priority: optional
+Maintainer: Arthur Tumanyan <arthurtumanyan@gmail.com>
+Build-Depends: debhelper-compat (= 13), python3, python3-yaml, systemd, procps, openssl <!nocheck>
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://titer.network
+Vcs-Git: https://github.com/arthurtumanyan/titer.git
+Vcs-Browser: https://github.com/arthurtumanyan/titer
+
+Package: titer
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, adduser, procps
+Suggests: logrotate, titer-doc
+Description: hostname-aware traffic router and proxy that never decrypts
+ titer routes TCP and UDP connections by the name the client asks for: the
+ SNI and ALPN of a TLS ClientHello, the Host of plain HTTP, the server name
+ of a QUIC Initial, the JA4 fingerprint, the client network and the time of
+ day. It relays without decrypting: as a transparent or TPROXY gateway, an
+ SNI or reverse proxy, an HTTP and SOCKS (5, 4 and 4a) proxy, a DNS
+ responder and a QUIC router.
+ .
+ Rules choose allow, deny, an upstream with load balancing, another proxy,
+ an interface or a routing mark. Host lists, rate limits, PROXY protocol,
+ metrics, an access log, binary upgrade without dropped connections, seccomp
+ and Landlock sandboxing are included. The binary links only the C library.
+ .
+ titer is free software under the GNU Affero General Public License,
+ version 3 only (/usr/share/doc/titer/copyright).
+
+Package: titer-doc
+Architecture: all
+Multi-Arch: foreign
+Section: doc
+Depends: ${misc:Depends}
+Description: guides and handbook of titer, the hostname-aware traffic router
+ titer routes TCP and UDP connections by the name the client asks for.
+ .
+ This package holds the guides and the handbook of titer, as Markdown in
+ /usr/share/doc/titer/docs. The package titer keeps the manual pages, the
+ README, the changelog and the example configurations.
+
+Package: titer-monitoring
+Architecture: all
+Depends: ${misc:Depends}, titer, adduser
+Recommends: prometheus, grafana
+Description: Prometheus and Grafana for titer, started on request
+ titer routes TCP and UDP connections by the name the client asks for.
+ .
+ This package ties titer's admin endpoint to Prometheus and Grafana on the
+ same machine: a scrape configuration with titer's login, the alert rules,
+ the Grafana data source and the titer dashboard, and the services
+ titer-prometheus and titer-grafana (loopback only, as the user
+ titer-monitoring). Nothing runs until "titer-monitoring enable". Prometheus
+ is a Debian and Ubuntu package; Grafana comes from Grafana's own APT
+ repository.

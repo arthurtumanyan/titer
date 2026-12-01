@@ -1,0 +1,5 @@
+# Rules for chain-edge.conf (titer.conf(5), section RULES). First match wins; default allow.
+
+# The company's names and the partner's: through the head office's titer (HTTP CONNECT, with this titer's Via).
+host .corp.example,.partner.example                -> via http://10.0.0.3:3910
+* -> allow

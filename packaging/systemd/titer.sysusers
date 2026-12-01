@@ -1,0 +1,2 @@
+# systemd-sysusers(8): the user titer.service runs as
+u titer - "titer proxy" /var/lib/titer /usr/sbin/nologin

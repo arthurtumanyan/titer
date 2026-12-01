@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+set -e
+
+if [ "$1" = configure ]; then
+    # the user titer.service runs as (the same as /usr/lib/sysusers.d/titer.conf)
+    if ! getent passwd titer > /dev/null; then
+        if command -v systemd-sysusers > /dev/null 2>&1; then
+            systemd-sysusers titer.conf
+        else
+            adduser --system --group --home /var/lib/titer --no-create-home \
+                --shell /usr/sbin/nologin --gecos "titer proxy" titer > /dev/null
+        fi
+    fi
+fi
+
+#DEBHELPER#
+
+# an upgrade replaces the running binary without dropping connections
+if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ] \
+        && systemctl is-active -q titer.service 2> /dev/null; then
+    systemctl kill --kill-whom=main -s SIGUSR2 titer.service || true
+fi
+# and of every running instance of titer@.service
+if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    for u in $(systemctl list-units --state=active --plain --no-legend 'titer@*.service' 2> /dev/null | cut -d' ' -f1); do
+        systemctl kill --kill-whom=main -s SIGUSR2 "$u" || true
+    done
+fi
+exit 0

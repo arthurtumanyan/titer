@@ -1,0 +1,11 @@
+# rpmlint -r packaging/titer.rpmlintrc
+# words of the summary and description the English dictionary lacks (licence: British spelling, as in the docs) (the dictionaries differ: rpmlint of
+# EPEL 10 knows neither decrypts, decrypting nor responder; rpmlint 1.x writes the words without quotes)
+addFilter("spelling-error .*(seccomp|Landlock|decrypts|decrypting|responder|licence)")
+# /var/lib/titer and /var/log/titer belong to the service user, mode 0750, as titer.service
+# (StateDirectory=, LogsDirectory=) creates them; the package owns them so that removal is clean
+addFilter("non-standard-(uid|gid) /var/(lib|log)/titer titer")
+addFilter("non-standard-dir-perm /var/(lib|log)/titer 750")
+# /etc/logrotate.d/titer also rotates the logs of the instances of titer@.service, /var/log/titer/NAME/,
+# which the template creates per instance (LogsDirectory=titer/%i); the package owns /var/log/titer itself
+addFilter("logrotate-log-dir-not-packaged /var/log/titer/\*")

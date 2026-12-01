@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Alert rules for titer (docs/MONITORING.md "Alerts"). The thresholds are examples, to be tuned per site.
+groups:
+  - name: titer
+    rules:
+      - alert: TiterDown
+        expr: up{job="titer"} == 0
+        for: 1m
+        annotations:
+          summary: "titer {{ $labels.instance }} does not answer on its admin endpoint"
+      - alert: TiterRefusingByLimit
+        expr: rate(titer_connections_refused_total{reason="limit"}[5m]) > 1
+        for: 5m
+        annotations:
+          summary: "titer {{ $labels.instance }} refuses connections at max_connections or the per-client limit"
+      - alert: TiterLoops
+        expr: rate(titer_connections_refused_total{reason="loop"}[5m]) > 0
+        for: 5m
+        annotations:
+          summary: "connections addressed to titer itself: a redirect or proxy setting points back at it"
+      - alert: TiterBackendDown
+        expr: titer_backend_up == 0
+        for: 1m
+        annotations:
+          summary: "upstream {{ $labels.backend }} is down"
+      - alert: TiterEventsDropped
+        expr: increase(titer_events_total{result="dropped"}[10m]) > 0
+        annotations:
+          summary: "deny events dropped: the events destination is too slow or unreachable"
+      - alert: TiterAccountPushFailing
+        expr: increase(titer_account_pushes_total{result="failed"}[15m]) > 0
+        annotations:
+          summary: "pushes to account_redis fail"
+      - alert: TiterAdminRefusing
+        expr: rate(titer_admin_refused_total[5m]) > 0.2
+        for: 10m
+        annotations:
+          summary: "requests to the admin endpoint refused ({{ $labels.reason }}): wrong login or too frequent scrapes"

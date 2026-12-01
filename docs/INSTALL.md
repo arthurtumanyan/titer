@@ -1,0 +1,414 @@
+# Installing titer
+
+titer is packaged for Fedora, RHEL and CentOS Stream (RPM), for Debian and Ubuntu (deb), for Alpine (apk, with an OpenRC script) and for OpenWrt (ipk or apk, with a procd script), and comes as a container image and as static binaries. All of them contain the same build: every feature of the `full` set (`titer -V` lists them), linked only against the C library (glibc, musl on Alpine and OpenWrt; static in the image). OpenWrt also has two smaller variants. titer is free software (GNU Affero General Public License, version 3 only); a build from the source tree (`make && make install`, docs/DEVELOPER.md) makes the same program.
+
+| Package | Features (`titer -V`) | Systems |
+|---|---|---|
+| `titer` | full: `ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers upgrade dns quic firewall` | published (section "Getting the packages"): deb (Debian 13, Ubuntu 24.04 and later), RPM (Fedora), apk (Alpine), each for x86-64 and arm64; built from the tree (section "Building the packages"): deb (Debian 12, 13, Ubuntu 24.04, 26.04), RPM (Fedora, EL 9, EL 10), apk (Alpine 3.24), OpenWrt (also the smaller `titer-forward`, `titer-mini`), the container image, the static binaries |
+| `titer-monitoring` | none (Prometheus and Grafana for the local titer, section "titer-monitoring") | deb (Architecture all), RPM (noarch), apk (noarch) |
+| `titer-doc` | none (the guides; on Alpine also the manual pages) | deb (Architecture all), apk (with `titer`) |
+
+The table and the paragraphs below are about the Linux distributions; OpenWrt installs fewer files (section "OpenWrt").
+
+## Getting the packages
+
+The packages of a release are files of its page under the releases of the project's repository, https://github.com/arthurtumanyan/titer/releases (the release of the tag `vVERSION`; `gh release download vVERSION --repo arthurtumanyan/titer` fetches every file of it, `--pattern` some). The workflows of the repository build them from the tagged commit, each in a clean container of the distribution on a machine of the architecture, where the package's tests run (docs/DEVELOPER.md "Continuous integration and releases"):
+
+| Kind | Built on | Architectures | Files |
+|---|---|---|---|
+| deb | Debian 13 (`debian:13`) | amd64, arm64 | `titer_VERSION_ARCH.deb`, `titer-dbgsym_VERSION_ARCH.deb`, `titer-doc_VERSION_all.deb`, `titer-monitoring_VERSION_all.deb` |
+| rpm | Fedora (`fedora:latest`) | x86_64, aarch64 | `titer-VERSION-1.fcN.ARCH.rpm`, `titer-debuginfo-VERSION-1.fcN.ARCH.rpm`, `titer-debugsource-VERSION-1.fcN.ARCH.rpm`, `titer-monitoring-VERSION-1.fcN.noarch.rpm` |
+| apk | Alpine (`alpine:latest`) | x86_64, aarch64 | `titer-VERSION-r0.ARCH.apk`, `titer-doc-VERSION-r0.ARCH.apk`, `titer-openrc-VERSION-r0.ARCH.apk`, `titer-monitoring-VERSION-r0.noarch.apk` |
+| source | | | `titer-VERSION.tar.gz`, `titer-VERSION-1.fcN.src.rpm` |
+
+The deb needs libc6 2.38 or later: it installs on Debian 13 and on Ubuntu 24.04 and later, not on Debian 12. The RPM is that of the Fedora release current at the build (`fcN`). The apk files carry the architecture in their names (an apk file has none) and are signed with a key that exists for one build only, so they are installed with `apk add --allow-untrusted`. The other systems of the table above, the container image, the static binaries and the OpenWrt packages are built from the tree (section "Building the packages"). Repositories for apt (a Launchpad PPA) and dnf (a Fedora COPR project) are not published yet; the release notes name them once they are.
+
+Each release also holds `SHA256SUMS` (the SHA-256 of every other file), `SHA256SUMS.asc` (its detached OpenPGP signature, made with the signing subkey of the release key `162CB4139CC7C77F0130CA89A29435275BEECF2B`) and `titer-VERSION.spdx.json` (the SPDX document of the release). The downloaded files are checked in the directory that holds them:
+
+1. `gpg --keyserver keyserver.ubuntu.com --recv-keys 162CB4139CC7C77F0130CA89A29435275BEECF2B` imports the public release key (keys.openpgp.org holds it too).
+2. `gpg --verify SHA256SUMS.asc SHA256SUMS` proves the list: "Good signature", with that fingerprint as the primary key's.
+3. `sha256sum -c --ignore-missing SHA256SUMS` proves every downloaded file against the list.
+4. `gh attestation verify FILE --repo arthurtumanyan/titer` proves that FILE was built by the workflow of the repository from the tagged commit.
+
+The pre-release "latest build" (tag `latest`) holds the packages of the newest commit of the branch `main`, replaced by every push. Their version sorts below the release they precede, so that the release of that version replaces them as an upgrade: the deb `VERSION~gitDATE.SHA` (its file name has `-` in place of `~`), the RPM `VERSION-0.DATEgitSHA`, the apk `VERSION_preDATE`, with DATE the day of the commit and SHA its abbreviated id. They are not signed; `SHA256SUMS` lists their checksums.
+
+## What the package installs
+
+| Path | What |
+|---|---|
+| `/usr/sbin/titer`, `/usr/sbin/titerctl` | the program; `titerctl` is a link to it |
+| `/etc/titer/titer.conf` | configuration: an HTTP proxy on `127.0.0.1:3910`, a SOCKS proxy (SOCKS5, SOCKS 4 and 4a) on `127.0.0.1:1080`, the control socket `/run/titer/titer.sock`, the access log in the journal; the metrics endpoint is off (below) |
+| `/etc/titer/rules.conf` | rules: everything allowed |
+| `/etc/logrotate.d/titer` | rotation of `/var/log/titer/*.log` and the instances' `/var/log/titer/*/*.log` (daily, 14 kept, compressed; as user `titer`, then titer and its running instances are reloaded), used when `access_log` names a file there |
+| `/usr/lib/systemd/system/titer.service` | the service (docs/ADMIN.md "Running under systemd"); not on Alpine |
+| `/usr/lib/systemd/system/titer@.service` | further instances: `titer@NAME` runs `/etc/titer/NAME.conf` (docs/DEPLOYMENT.md "Several instances"); not on Alpine |
+| `/usr/lib/systemd/system/titer.socket` | optional socket activation for the two listeners above, not enabled; not on Alpine |
+| `/usr/lib/sysusers.d/titer.conf` | the system user and group `titer` the service runs as (Alpine: created by the package's pre-install script) |
+| `/usr/share/man/man5/titer.conf.5`, `man8/titer.8`, `man8/titerctl.8` | manual pages |
+| `/usr/share/doc/titer/copyright`, `THIRD-PARTY-NOTICES`; `/usr/share/licenses/titer/` | the licence and the third-party notices (section "Licence"; deb: `copyright` and `THIRD-PARTY-NOTICES` in `/usr/share/doc/titer`, RPM and apk: `LICENSE` and `THIRD-PARTY-NOTICES` in `/usr/share/licenses/PACKAGE`) |
+| `/etc/titer/examples/` | the example configurations of examples/ (section "The example configurations"), none of them active: those whose features the package has |
+| `/etc/init.d/titer`, `/etc/conf.d/titer` | Alpine only (package `titer-openrc`, with `titer`): the OpenRC script and its settings |
+| `/usr/share/doc/titer/` | README, CHANGELOG, the guides (`docs/`) and the example configurations (`examples/`); Debian and Ubuntu: the guides in package `titer-doc`; Alpine: package `titer-doc`, with the man pages; the RPM ships all of it in `titer` |
+
+The service creates `/run/titer` (pid file, control socket), `/var/lib/titer` (lists) and `/var/log/titer` (access log files) for the user `titer`, mode 0750 (the RPM owns the last two as well). The pid file `/run/titer/titer.pid` (`pid_file` in titer.conf) is what the OpenRC script follows; under systemd it is only informational. `/etc/titer` stays read-only for it. A change of `access_log` takes a restart (`systemctl restart titer`), not a reload.
+
+The HTTP metrics endpoint (`/metrics`, `/stats`) is off in the shipped titer.conf: on loopback too every local user could read it, and with it the hosts the proxy's users visit and their addresses. `titerctl` uses the control socket (mode 0600) in its place. For a Prometheus scraper the two commented lines of titer.conf are turned on together, with a login file of `user:password` lines (mode 0600, owned by `titer`) whose user and password the scraper sends (docs/MONITORING.md "A production scrape configuration"):
+
+```titer-conf-part
+admin 127.0.0.1:9180
+admin_users /etc/titer/admin.users
+```
+
+As installed, titer serves this machine only and refuses nothing. Listeners on other addresses, transparent and reverse proxying, lists and rules are added in `/etc/titer/titer.conf` and `/etc/titer/rules.conf` (titer.conf(5), the handbook docs/HANDBOOK.md, chapters 3 to 10). Every change is checked and applied with:
+
+```
+titer -t -c /etc/titer/titer.conf
+systemctl reload titer            # OpenRC: rc-service titer reload
+```
+
+A proxy listener on a LAN address needs `proxy_users` (handbook chapter 4), otherwise anyone on that network may use it. Transparent, tproxy and `mark`/`dev` setups need capabilities that the unit does not grant by default; docs/ADMIN.md "Running under systemd" shows the drop-in.
+
+## The example configurations
+
+`/etc/titer/titer.conf` is the default configuration, the one the service runs; its first lines name it so and point to `/etc/titer/examples`. That directory holds the example configurations of the source tree's examples/ with their rules, host lists, pages and logins (examples/README.md describes each), as far as the build has the features each one needs; none of them is active. Every file of it is a configuration file of the package, like titer.conf and rules.conf: dpkg conffiles, `%config(noreplace)` in the RPM, the protected `/etc` of apk, the conffiles of the OpenWrt packages. A changed example therefore stays on an upgrade and a reinstallation, and on a removal where changed configuration files stay (apk, opkg; `.rpmsave` for the RPM; until `apt purge` on Debian).
+
+| Package | `/etc/titer/examples` |
+|---|---|
+| `titer` (deb, RPM, apk), OpenWrt `titer`, the container image, the static binaries' `titer-VERSION-etc.tar.gz` | chain-edge, chain-hq, dns, elite, forward, gateway, quic, reverse, sources and titer (`.conf` with its rules file), `lists/`, `pages/`, `users.example` |
+| OpenWrt `titer-forward` | chain-hq (the one example without SOCKS, DNS or metrics) |
+| OpenWrt `titer-mini` | none (every example needs a feature `minimal` lacks) |
+
+Relative paths in an example are relative to its own file, so each one is checked where it lies:
+
+```
+titer -t -c /etc/titer/examples/forward.conf
+```
+
+An example becomes the configuration of a second service instance when it is copied to `/etc/titer/NAME.conf` together with the files it names (`titer@NAME`, docs/DEPLOYMENT.md "Several instances"), or the one of `titer.service` when it and its files replace titer.conf and rules.conf. `users.example` holds placeholder logins that every reader of the package knows: an example with `proxy_users users.example` gets a logins file of its own first. `make list-examples FEATURES=...` prints the set of a build, `make install-examples` installs it.
+
+## Fedora, RHEL, CentOS Stream
+
+```
+dnf install ./titer-1.0.0-1.fc45.x86_64.rpm
+systemctl enable --now titer
+```
+
+As Fedora's presets require, the package does not enable or start the service; the second command does. The package requires `logrotate` and `/usr/bin/kill` (util-linux, for `systemctl reload` where titer.conf has no `admin_socket`; otherwise the unit's reload runs `titerctl reload`, which waits for the result). On Fedora 42 and later rpm creates the user from the sysusers file; older releases create it in `%pre`.
+
+## Debian, Ubuntu
+
+```
+apt install ./titer_1.0.0_amd64.deb ./titer-doc_1.0.0_all.deb
+```
+
+The packages are built for amd64 and arm64 (`titer_1.0.0_arm64.deb`, for a 64-bit ARM system); `titer-doc` is the same for both.
+
+The service is enabled and started on installation, as Debian packages do. The package depends on `adduser` and `procps` (`/bin/kill`, for `systemctl reload` without `admin_socket`); `logrotate` and `titer-doc` are suggested. `titer` holds the manual pages, the README, the changelog and the example configurations; `titer-doc` (Architecture: all, optional) holds the guides and the handbook chapters (`/usr/share/doc/titer/docs/`). The documentation is compressed (`.gz`) as Debian does it. `titer-doc` depends on nothing, so it stays when `titer` is removed (`apt purge titer-doc` removes it). The same source builds and is tested on Debian 12 and 13 and Ubuntu 24.04 and 26.04 (section "Package tests"); on Debian 12, whose debhelper looks for units in `/lib/systemd/system` only, the units are installed there (the same directory on its merged `/usr`).
+
+## Alpine
+
+```
+apk add --allow-untrusted ./titer-1.0.0-r0.apk ./titer-openrc-1.0.0-r0.apk ./titer-doc-1.0.0-r0.apk
+rc-update add titer default
+rc-service titer start
+```
+
+(`--allow-untrusted` because a locally built package is signed with a key of the build, not of Alpine; with that key in `/etc/apk/keys` it is not needed.) As Alpine packages do, the package neither adds the service to a runlevel nor starts it. The pre-install script creates the system user and group `titer` (no home, shell `/sbin/nologin`).
+
+The files of a release name the architecture (section "Getting the packages"): `apk add --allow-untrusted ./titer-1.0.0-r0.x86_64.apk ./titer-openrc-1.0.0-r0.x86_64.apk ./titer-doc-1.0.0-r0.x86_64.apk`.
+
+The OpenRC script (`/etc/init.d/titer`) checks the configuration before every start and reload, creates the directories above, and starts titer with `start-stop-daemon` as the user `titer` with the ambient capability `cap_net_bind_service` only and no_new_privs; titer stays in the foreground and writes its own pid file, which a binary upgrade rewrites with the new process, so the script follows the upgrade. titer's own messages (stderr) go to syslog through `logger` (tag `titer`), the access log of the shipped configuration to syslog as well (`/var/log/messages` with busybox syslogd, which the script starts first when it is in a runlevel). Commands:
+
+| Command | What |
+|---|---|
+| `rc-service titer start`, `stop`, `restart`, `status` | as for every OpenRC service; a stop sends SIGTERM (titer closes its listeners and connections and ends) and SIGKILL after 60 s; `titerctl drain` instead ends titer once its connections have finished |
+| `rc-service titer reload` | `titer -t`, then `titerctl reload`: configuration and rules again, the process stays; it returns once titer has applied them and fails when titer refused them (SIGHUP, which does not wait, where titer.conf has no `admin_socket`) |
+| `rc-service titer upgrade` | SIGUSR2: the new binary takes over the listening sockets, no connection is dropped; waits up to 30 s for the new process |
+| `rc-service titer checkconfig` | `titer -t -c /etc/titer/titer.conf` |
+
+`titer-openrc` needs `titer-bin`, which `titer` provides, so apk removes it (its pre-deinstall script stops the service) before the program: `apk del titer` removes `titer-openrc` and `titer-doc` with it where apk added them for `titer` (`openrc` and `docs` installed), and keeps both packages where `titer-openrc` was added by name (apk names the dependency then). A titer that the pid file `/run/titer/titer.pid` names and that OpenRC does not run (started by hand) ends once the apk transaction that removed the package is over (SIGTERM, up to 60 s for its connections).
+
+`/etc/conf.d/titer` sets the configuration file, the user, the capabilities (tproxy listeners, `keep_client_ip` and `mark` rules also need `^cap_net_admin`, `dev` rules `^cap_net_raw`) and the stop timeout. The configuration has to keep `pid_file /run/titer/titer.pid`; the script refuses to start without it. OpenRC does not restart a titer that ends unexpectedly (the systemd unit does).
+
+## OpenWrt
+
+Three packages of the same source, built for size; one of them is installed at a time (they conflict):
+
+| Package | Features | Size (ipk, mipsel / aarch64) | Installed (mipsel / aarch64) |
+|---|---|---|---|
+| `titer` | full (`titer -V`) | 193 KiB / 217 KiB | 450 KiB / 580 KiB |
+| `titer-forward` | the HTTP proxy preset: `lists via httpproxy headers`; no SOCKS proxy, no metrics endpoint, no `titerctl` | 120 KiB / 135 KiB | 340 KiB / 340 KiB |
+| `titer-mini` | `minimal`: transparent, tproxy, reverse and sni listeners and rules; no HTTP or SOCKS proxy, no metrics endpoint, no `titerctl` | 104 KiB / 118 KiB | 280 KiB / 340 KiB |
+
+(The sizes are those of the 24.10 builds of `make openwrt`; "Installed" is the `Installed-Size` of the package, the licence and the third-party notices in /usr/share/doc/titer included.)
+
+OpenWrt 24.10 installs `.ipk` files with opkg, 25.12 and later `.apk` files with apk:
+
+```
+opkg install ./titer_1.0.0-r1_mipsel_24kc.ipk                # OpenWrt 24.10
+apk add --allow-untrusted ./titer-1.0.0-r1.apk               # OpenWrt 25.12
+```
+
+(`--allow-untrusted` because a locally built package is not signed with a key the router knows.) A variant is switched for another by removing the installed one first, in one command line (`opkg remove titer && opkg install ./titer-mini_1.0.0-r1_mipsel_24kc.ipk`, or with apk; the changed configuration files stay). `opkg install` or `apk add` of a variant beside another is refused: each variant names every other one in its conflicts, and opkg checks only those of the package it installs, a refusal that leaves nothing behind.
+
+**opkg's stuck state (24.10).** A package that opkg refuses later than its conflicts check, for a file an installed package owns, stays in `/usr/lib/opkg/status` as wanted but not installed (`Status: install ... not-installed`), and its conflicts count from then on: the packages of titer published before every variant named every other one (1.0.0-r1) get there when a variant whose conflicts do not name the installed one (`titer-mini` beside `titer`, for example) is installed beside it, and then every other variant, and `titer` itself, are refused for a conflict with a package that is not installed (`opkg remove` answers "No packages removed"). The entries of titer packages in that state are taken out of the status file (every installed package stays listed), after which the installation works:
+
+```
+awk 'BEGIN { RS = ""; ORS = "\n\n" } !(/^Package: titer/ && /(^|\n)Status: [^\n]* not-installed(\n|$)/)' /usr/lib/opkg/status > /tmp/opkg-status \
+    && cat /tmp/opkg-status > /usr/lib/opkg/status
+opkg install ./titer_1.0.0-r1_mipsel_24kc.ipk
+```
+
+(Checked on OpenWrt 24.10.8 in qemu by `make openwrt-test`, step `stuck`; apk on 25.12 keeps nothing of a refused installation.) The package depends on libc, libpthread and, on 32-bit targets, libatomic (used on mips only), all part of every OpenWrt image. It creates the user and group `titer` and enables and starts the service, as OpenWrt packages do.
+
+| Path | What |
+|---|---|
+| `/etc/titer/rules.conf` | rules: everything allowed |
+| `/etc/config/titer` | UCI settings of the service (below) |
+| `/etc/init.d/titer` | the procd script |
+| `/usr/sbin/titer`, `/usr/sbin/titerctl` | the program; `titerctl` (a link to it) only in `titer` |
+| `/etc/titer/titer.conf` | configuration of the variant: `titer` has an HTTP proxy on `127.0.0.1:3910`, a SOCKS proxy (SOCKS5, SOCKS 4 and 4a) on `127.0.0.1:1080` and the control socket `/var/run/titer/titer.sock` (the metrics endpoint off, as above); `titer-forward` the HTTP proxy only; all three a transparent listener on port 8443 (IPv4 and IPv6), `user titer` and the access log in the system log |
+
+The procd script checks the configuration (`titer -t`) before every start and reload, creates `/var/run/titer` and `/var/log/titer` (mode 0750, user `titer`; on OpenWrt `/var` is in memory) and starts titer as root; titer opens its sockets and runs on as the user of the `user` line, with only the capabilities its listeners need (none for the shipped configuration; tproxy listeners and `keep_client_ip` keep `cap_net_admin`). titer's messages and the access log go to the system log (`logread -e titer`). procd restarts a titer that ends unexpectedly after 5 s, and gives up after 5 restarts of a titer that had run for less than an hour. On OpenWrt `/var` is `/tmp`, where every user may create names; the script makes each directory with `mkdir` (not `-p`) and refuses to start, with the reason in the system log, when a name on the way belongs to a user other than root, when the directory it is made in is writable by group or others, or when the directory itself is a link or belongs to another user: a link planted there is never followed or handed to `titer`.
+
+| Command | What |
+|---|---|
+| `/etc/init.d/titer start`, `stop`, `restart`, `enable`, `disable` | as for every OpenWrt service; a stop sends SIGTERM and SIGKILL after `term_timeout` seconds |
+| `/etc/init.d/titer reload` | `titer -t`, the redirect set up again from `/etc/config/titer`, then `titerctl reload` (SIGHUP for the variants without titerctl and a configuration without `admin_socket`): configuration and rules again, the process stays; a configuration with errors is refused (logged) and the running titer is left as it is |
+| `uci commit titer && reload_config` | the same reload after a change of `/etc/config/titer` |
+
+`/etc/config/titer`:
+
+| Option | Default | What |
+|---|---|---|
+| `enabled` | `1` | `0`: the script does not start titer (a reload stops it) |
+| `conf` | `/etc/titer/titer.conf` | the configuration file |
+| `redirect` | `0` | `1`: nftables (its own table `inet titer`, next to firewall4's) redirects TCP connections to ports 80 and 443 that arrive on `redirect_iface` to `redirect_port`; removed again on stop and with `0` on reload |
+| `redirect_iface` | `br-lan` | the interface of the clients |
+| `redirect_port` | `8443` | the port of the transparent listener in titer.conf |
+| `term_timeout` | `30` | seconds titer gets to end on stop |
+
+With the redirect on, every LAN client's HTTP and HTTPS connection goes through titer's rules without settings on the clients (handbook chapter 6 shows the same with a plain nftables script):
+
+```
+uci set titer.main.redirect=1 && uci commit titer && /etc/init.d/titer reload
+```
+
+While titer is stopped by the script the redirect is gone and connections go directly; while it is being respawned they are refused. firewall4's default LAN zone accepts the connections to port 8443; the WAN zone rejects them.
+
+What OpenWrt does differently from the other packages:
+
+- No binary upgrade without a gap: an upgrade of the package stops the old titer and starts the new one (procd supervises the process it started, so the SIGUSR2 hand-over of the other packages is not used); open connections are closed.
+- OpenWrt's kernels have seccomp, which titer uses, but no Landlock; titer logs `landlock: this kernel has no Landlock` and runs without file system rules.
+- Changed configuration files stay on an upgrade or a removal (opkg and apk conffiles); opkg puts the package's version beside a changed one as `NAME-opkg` (for example `/etc/titer/examples/elite.conf-opkg`). After a switch to another variant, `/etc/titer/titer.conf` has to fit the new one: `titer -t` names a directive of a missing feature.
+- No man pages, logrotate file or documentation on the router; `/etc/titer/examples` holds the example configurations of the variant's features (section "The example configurations").
+
+titer used about 1.5 MB of memory (resident) with the shipped configuration on an aarch64 board.
+
+## Container image
+
+`make container` builds the image `titer:VERSION` from packaging/container/Dockerfile: titer linked statically against musl on Alpine, in an image that holds nothing else (under 1 MB: no shell, no package manager). It runs as uid 65532 and needs no capability. Its configuration (packaging/container/titer.conf) is an HTTP proxy on port 3910 and a SOCKS5 proxy on port 1080 for logged-in clients (a SOCKS 4 or 4a request gets reply 91 and `auth-required`: SOCKS 4 has no password), no admin endpoint (on the container's loopback the proxy's clients could reach it through the proxy unless a `dst` rule denies it; for a scraper, `admin 0.0.0.0:9180` with `admin_users`), the control socket `/run/titer/titer.sock` for `titerctl` and the health check, titer's messages on stderr and the access log (JSON) on stdout, so `docker logs` shows both. The logins are a file of `user:password` lines mounted at `/etc/titer/proxy_users`; without it titer does not start (a proxy on all addresses without logins would be open to everyone who reaches the port). The rules are `/etc/titer/rules.conf` (packaging/container/rules.conf): no destination on loopback or link-local addresses (`dst 127.0.0.0/8,::1/128,169.254.0.0/16,fe80::/10 -> deny`, so also no cloud metadata service), everything else allowed; a mounted file replaces it, and so does a mounted `/etc/titer/titer.conf` the whole configuration. `/etc/titer/examples` holds the example configurations of the `full` features (section "The example configurations"); `docker run --rm titer:1.0.0 -t -c /etc/titer/examples/elite.conf` checks one.
+
+```
+docker run -d --name titer --cap-drop ALL --security-opt no-new-privileges --read-only \
+    --tmpfs /run/titer:uid=65532,gid=65532,mode=0750 \
+    -v ./proxy_users:/etc/titer/proxy_users:ro \
+    -p 3910:3910 -p 1080:1080 titer:1.0.0
+curl -x http://alice:s3cret@127.0.0.1:3910 https://example.com/ -o /dev/null -w '%{http_code}\n'
+docker exec titer titerctl stats
+docker kill -s HUP titer            # reload configuration and rules
+```
+
+The logins file has to be readable by uid 65532 (titer warns at every start and reload when it is readable by others; `chown 65532 proxy_users; chmod 600 proxy_users` on the host avoids that). The image's health check is `titerctl stats`. `docker stop` (SIGTERM) closes the listeners and connections and ends titer with exit status 0 (`docker exec titer titerctl drain` instead ends it once its connections have finished). A binary upgrade (SIGUSR2) does not apply: titer is the container's only process, and a new version is a new container.
+
+Transparent and tproxy listeners take the traffic that the host's nftables rules redirect, so they need the host's network (`--network host`). A tproxy listener, `keep_client_ip`, `mark` and `dev` rules need CAP_NET_ADMIN or CAP_NET_RAW, which `--cap-add` gives only to root in a container, not to uid 65532. Such a container runs as root with those capabilities and the ones for the user switch, and with `user titer` in its titer.conf: titer opens its sockets, becomes uid 65532 and keeps only the capabilities its configuration needs (titer.conf(5) `user`):
+
+```
+docker run -d --name titer --network host --user 0 --cap-drop ALL \
+    --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add CHOWN \
+    --read-only --tmpfs /run/titer -v ./titer.conf:/etc/titer/titer.conf:ro ... titer:1.0.0
+docker exec --user 65532 titer titerctl stats
+```
+
+With `--network host`, and in a Kubernetes pod whose containers share one network namespace, the container's loopback is that of the host or the pod: a logged-in proxy client reaches every service listening there through the proxy unless the rules deny it: the image's rules deny loopback and link-local destinations; a mounted rules file needs the same `dst` rule (titer.conf(5) `dst`, handbook chapter 4).
+
+A reverse or sni listener behind a load balancer takes the clients' addresses from the PROXY protocol (docs/ADMIN.md).
+
+The packages and the image are built from the source tree (section "Building the packages").
+
+## Licence
+
+titer is free software, Copyright (c) 2026 Arthur Tumanyan, licensed under the GNU Affero General Public License, version 3 only (the file LICENSE); the name and the mark of titer are trademarks (TRADEMARKS.md). THIRD-PARTY-NOTICES lists the third-party components of the binaries and the handbook and reproduces their licence texts: the JA4 specification and the SipHash reference implementation, musl libc in the static binaries and the image. `titer --licences` prints LICENSE and THIRD-PARTY-NOTICES from texts built into the binary, so a binary on its own (a static binary, one copied out of a package) carries them. Where each format puts the two files:
+
+| Format | LICENSE | THIRD-PARTY-NOTICES |
+|---|---|---|
+| deb (`titer`, `titer-doc`, `titer-monitoring`) | the last paragraph of `/usr/share/doc/PACKAGE/copyright` (machine-readable, `License: AGPL-3.0-only`) | `/usr/share/doc/titer/` (`titer`), `/usr/share/doc/titer-doc/` (`titer-doc`) |
+| RPM | `/usr/share/licenses/PACKAGE/` (`%license`) | `/usr/share/licenses/PACKAGE/` (`titer`) |
+| apk | `/usr/share/licenses/PACKAGE/` | `/usr/share/licenses/PACKAGE/` (`titer`, `titer-doc`) |
+| OpenWrt (every variant) | `/usr/share/doc/titer/` | `/usr/share/doc/titer/` |
+| container image | `/usr/share/doc/titer/` | `/usr/share/doc/titer/` |
+| static binaries | beside them (`LICENSE`, in SHA256SUMS) | beside them (`THIRD-PARTY-NOTICES`, in SHA256SUMS) |
+
+The package metadata names the licence by the SPDX identifier `AGPL-3.0-only`: the RPM `License`, the apk `license` and the OpenWrt `PKG_LICENSE` of `titer` and `titer-monitoring`; the image's label `org.opencontainers.image.licenses` is `AGPL-3.0-only AND MIT` (musl).
+
+The installed binary of every format carries no symbol table and no debug information: the deb and the RPM (the debug information is moved into packages of its own, section "Debug packages"), the apk, the OpenWrt packages (sstrip), the images and the static binaries. packaging/check-stripped.sh checks each with `readelf -S` in the package tests.
+
+## Debug packages
+
+The deb and the RPM are built with the flags of the distribution (`dpkg-buildflags`; `%{optflags}` and `%{build_ldflags}`): debug information, the hardening set and a build ID. The packaging tools of the distribution (`dh_strip`, rpm's debug information step) then move the debug information out of the binary into packages of their own; neither the packaging files nor `make install` strip anything. `titer` runs the same with or without them.
+
+| Format | Package | Holds |
+|---|---|---|
+| deb | `titer-dbgsym` (`titer-dbgsym_1.0.0_amd64.deb` on Debian, `titer-dbgsym_1.0.0_amd64.ddeb` on Ubuntu) | the debug information of `/usr/sbin/titer`, as `/usr/lib/debug/.build-id/XX/REST.debug` (named after the binary's build ID) |
+| RPM | `titer-debuginfo` | the same, under `/usr/lib/debug` |
+| RPM | `titer-debugsource` | the sources the debug information names, under `/usr/src/debug` |
+
+`titer-doc` and `titer-monitoring` hold no binary and have no debug package. A debug package fits exactly the build of `titer` it was made with (the same version, revision and architecture). Beside an installed `titer`:
+
+```
+apt install ./titer-dbgsym_1.0.0_amd64.deb
+apt install ./titer-dbgsym_1.0.0_amd64.ddeb
+dnf install ./titer-debuginfo-1.0.0-1.fc45.x86_64.rpm ./titer-debugsource-1.0.0-1.fc45.x86_64.rpm
+```
+
+(the first line on Debian, the second on Ubuntu, the third on Fedora and the RHEL family). gdb then finds the debug information by the build ID, for the program and for a core file of it alike:
+
+```
+gdb -batch -ex 'info line main' /usr/sbin/titer
+```
+
+answers with the line of `src/main.c`, and `list main` prints the source where `titer-debugsource` is installed (on Debian and Ubuntu gdb reads the sources from an unpacked source tree, `directory PATH`).
+
+A deb built with `DEB_BUILD_OPTIONS=nostrip` keeps the debug information in `/usr/sbin/titer` and makes no `titer-dbgsym`; `noopt` builds without optimization (`-O0`).
+
+## Static binaries
+
+`make cross` builds titer linked statically against musl, one file with every feature of `full` and nothing needed on the target, for x86_64, aarch64, armv7 (any ARMv7-A processor, soft float), mipsel and mips (MIPS32r2, big-endian): `build/release/titer-VERSION-linux-ARCH`, with LICENSE and THIRD-PARTY-NOTICES beside them and the checksums of all in `build/release/SHA256SUMS`. Such a binary is installed by hand, for example:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+install -m 755 titer-1.0.0-linux-aarch64 /usr/local/sbin/titer
+ln -s titer /usr/local/sbin/titerctl
+```
+
+The configuration of the packages comes beside the binaries as `titer-VERSION-etc.tar.gz` (`make config-tarball`; in SHA256SUMS too): `etc/titer` with the default titer.conf and rules.conf and the examples of the binaries' features (section "The example configurations"), and `etc/logrotate.d/titer`, owned by root. On a machine without them it is unpacked at the root (`tar -C / -xzf titer-1.0.0-etc.tar.gz`); over an existing `/etc/titer` it would replace changed files, so there it is unpacked elsewhere and compared. The service file and user are then set up as described for the packages above (packaging/systemd, packaging/openrc); `make install-systemd install-config` installs them from a source tree.
+
+```
+systemctl status titer
+titerctl stats
+curl -x http://127.0.0.1:3910 https://example.com/ -o /dev/null -w '%{http_code}\n'
+journalctl -t titer -n 5
+```
+
+## titer-monitoring
+
+`titer-monitoring` ties the local titer to Prometheus and Grafana: a scrape configuration for titer's admin endpoint with a login of its own, the alert rules of handbook chapter 17, Grafana's data source and the titer dashboard as Grafana's home page, and two services that run them as the system user `titer-monitoring`, both on loopback. The installation starts nothing; `titer-monitoring enable` (titer-monitoring(8)) writes the logins and starts both, at every boot from then on, `titer-monitoring disable` stops them. The distribution's own Prometheus and Grafana services are neither used nor changed.
+
+| Path | What |
+|---|---|
+| `/usr/sbin/titer-monitoring` | `enable`, `disable`, `status`, `setup-repo` (and `exec`, which the services run) |
+| `/etc/titer-monitoring/titer-monitoring.conf` | the addresses: Prometheus `127.0.0.1:9095`, Grafana `127.0.0.1:3000`, titer's admin endpoint `127.0.0.1:9180`; Prometheus's retention (15 days); Grafana's APT repository and the fingerprint of its key for `setup-repo` |
+| `/etc/titer-monitoring/prometheus.yml`, `alerts.yml` | the job `titer` (every 15 s, the login `prometheus`), the alert rules |
+| `/etc/titer-monitoring/grafana.ini`, `grafana/provisioning/` | Grafana without sign-up, anonymous access, update checks or plugin downloads; the data source and the dashboard provider |
+| `/usr/lib/systemd/system/titer-prometheus.service`, `titer-grafana.service`, `titer-monitoring.target` | the services and the target `enable` turns on (systemd); Alpine: `/etc/init.d/titer-prometheus`, `/etc/init.d/titer-grafana` |
+| `/usr/lib/sysusers.d/titer-monitoring.conf` | the user `titer-monitoring` (Alpine: the pre-install script) |
+| `/var/lib/titer-monitoring/` | made by the services: Prometheus's samples, Grafana's database |
+| `/usr/share/titer-monitoring/dashboards/titer.json` | the dashboard (handbook chapter 17, "Logs and Grafana"); at each start of `titer-grafana` it is copied into `/var/lib/titer-monitoring/grafana/dashboards`, which Grafana shows in its folder `titer-monitoring`. |
+
+Prometheus listens on 9095, not on its usual 9090: Debian and Ubuntu start the service of their package `prometheus` on 9090 (on every address) when it is installed. That service is not needed by `titer-monitoring`; `systemctl disable --now prometheus` stops it. Prometheus and Grafana come from the distribution where it has them:
+
+| System | Prometheus | Grafana |
+|---|---|---|
+| Fedora | the package `prometheus`, a weak dependency (installed with `titer-monitoring` by default) | the package `grafana`, a weak dependency |
+| Rocky Linux 9, AlmaLinux 10 (the RHEL rebuilds) | the package `prometheus` of EPEL (`dnf install epel-release` before `titer-monitoring`), a weak dependency | the package `grafana` of AppStream, a weak dependency |
+| Debian 12, 13, Ubuntu 24.04, 26.04 | the package `prometheus`, a recommended dependency (installed by default) | none in the distribution: Grafana's APT repository (below), from which `grafana` is a recommended dependency as well |
+| Alpine | the package `prometheus` (community), a dependency | the package `grafana` (community), a dependency |
+
+On Debian and Ubuntu, `titer-monitoring setup-repo` (as root, after the installation of `titer-monitoring`) adds Grafana's APT repository and installs whichever of `prometheus` and `grafana` is missing:
+
+```
+apt install ./titer-monitoring_1.0.0_all.deb
+titer-monitoring setup-repo
+```
+
+`setup-repo` downloads `https://apt.grafana.com/gpg.key` and writes it into `/etc/apt/keyrings/grafana.gpg` only when the file holds exactly one key and its fingerprint is `GRAFANA_APT_KEY_FPR` of `/etc/titer-monitoring/titer-monitoring.conf` (`B53AE77BADB630A683046005963FA27710458545`, Grafana Labs' key since 2023); a key with another fingerprint is refused and nothing is written. The repository goes into `/etc/apt/sources.list.d/grafana.list`, restricted to that key with `signed-by`. A source of apt that names `apt.grafana.com` already is used as it is, and with both programs installed nothing is done. curl, gpg and ca-certificates are installed first where they are missing. The same steps by hand:
+
+```
+apt-get install curl gpg ca-certificates
+mkdir -p /etc/apt/keyrings
+curl -fsSL https://apt.grafana.com/gpg.key | gpg --dearmor > /etc/apt/keyrings/grafana.gpg
+gpg --show-keys /etc/apt/keyrings/grafana.gpg    # B53AE77BADB630A683046005963FA27710458545
+echo 'deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main' > /etc/apt/sources.list.d/grafana.list
+apt-get update
+apt-get install grafana
+```
+
+When Grafana Labs replace their key, its fingerprint, compared with Grafana Labs' own announcement, is set as `GRAFANA_APT_KEY_FPR` in titer-monitoring.conf.
+
+No package script downloads anything; only `setup-repo`, run by the administrator, does. Without Grafana `titer-monitoring enable` refuses (`no grafana program`, naming `setup-repo`), and a machine without either uses the containers of packaging/monitoring instead (handbook chapter 17, "Files"). Then, with titer's admin endpoint turned on (the two commented lines of titer.conf, section "What the package installs"), as root:
+
+```
+sed -i 's|^#   admin 127.0.0.1:9180$|admin 127.0.0.1:9180|; s|^#   admin_users |admin_users |' /etc/titer/titer.conf
+titer-monitoring enable
+systemctl restart titer          # Alpine: rc-service titer restart
+titer-monitoring status
+```
+```
+titer-prometheus  active   enabled  http://127.0.0.1:9095
+titer-grafana     active   enabled  http://127.0.0.1:3000
+titer target      up       127.0.0.1:9180
+```
+
+`enable` adds the login `prometheus` with a random password to `/etc/titer/admin.users` (made for the user `titer`, mode 0600, when it does not exist; an existing login of that name is taken as it is), copies the password into `/etc/titer-monitoring/titer.password` and makes Grafana's `admin` password once in `/etc/titer-monitoring/grafana-admin.password` (both mode 0640, group `titer-monitoring`); without an `admin` line in titer.conf it names the two lines titer needs. A new admin endpoint takes the restart of titer; a login added to an existing endpoint takes a reload, which `enable` does. From another machine Grafana is reached through SSH (`ssh -L 3000:127.0.0.1:3000 HOST`, then http://127.0.0.1:3000/).
+
+An upgrade keeps changed files of `/etc/titer-monitoring` (dpkg conffiles, `%config(noreplace)`, apk's `/etc`) and the passwords; the dashboard in `/usr/share/titer-monitoring` is the package's and is replaced. Services that run are restarted by the upgrade (try-restart: the deb's postinst, the RPM's `%postun`, the apk's post-upgrade script), so they run with the new files; stopped ones stay stopped. The removal takes the login `prometheus` out of titer's `admin.users` when `enable` added it (`enable` notes that in `/etc/titer-monitoring/login-added`) and its password is still the one of `titer.password`; a login the administrator wrote or changed stays. Then it stops both services; `apt purge titer-monitoring` also removes the two passwords and `/var/lib/titer-monitoring` (the RPM and apk leave them).
+
+`titer-monitoring` is not built for OpenWrt: a router's titer is scraped by a Prometheus on another machine across a management network (handbook chapter 17, "Files"). Beside the container image the same files run in the Docker Compose stack of packaging/monitoring.
+
+## Upgrades
+
+An upgrade of the package keeps the service running: the package tells the running titer to start the new binary (SIGUSR2, docs/ADMIN.md "Binary upgrade and configuration changes without dropped connections"; on Alpine the post-upgrade script runs `rc-service titer upgrade`). The new process takes over the listening sockets and the old one ends when its connections have; no connection is refused or cut, and neither systemd nor OpenRC restarts the service. Running instances of `titer@.service` are handed the new binary the same way, and removal stops them. A changed `/etc/titer/titer.conf` or `rules.conf` is kept (RPM writes the new default next to it as `.rpmnew`, dpkg asks or keeps the old one, apk writes `.apk-new`). OpenWrt is the exception: there an upgrade restarts titer (section "OpenWrt").
+
+## Removal
+
+| | Fedora | Debian, Ubuntu | Alpine |
+|---|---|---|---|
+| purge | (none) | `apt purge titer`: also the package's files in `/etc/titer`, `/var/lib/titer` and `/var/log/titer`; files made in `/etc/titer` by hand (such as `NAME.conf` of an instance) are kept | (none) |
+| remove | `dnf remove titer`: service stopped, program and units removed; changed configuration files are kept as `.rpmsave` | `apt remove titer`: service stopped, program and units removed, `/etc/titer` kept; `apt remove titer-doc` for the documentation | `apk del titer titer-openrc titer-doc`: service stopped, program and script removed; changed configuration files kept, unchanged ones removed |
+
+OpenWrt: `opkg remove titer` (24.10) or `apk del titer` (25.12) stops titer and removes the program and the script; changed configuration files are kept, unchanged ones removed.
+
+Every removal also takes back the system changes titer recorded in /var/lib/titer/changes.json (`titer system undo`, titer(8) "SYSTEM CHANGES"): the nftables table `inet titer` and the policy routing of `firewall yes`, forwarding to its value before. The journal itself goes with the purge (Debian, Ubuntu) or with the removal (Fedora; Alpine and OpenWrt: once it is empty). `titerctl changes` lists them beforehand.
+
+The system user `titer` stays after removal, so that files it owned are never given to a later user with the same uid.
+
+## Building the packages
+
+From a source tree:
+
+| Command | Result |
+|---|---|
+| `make container` | the image `titer:VERSION` (needs Docker; `docker build --build-arg CHECK=1` also runs the unit tests in the build) |
+| `make cross` | the static binaries, LICENSE, THIRD-PARTY-NOTICES and `SHA256SUMS` in `build/release/` (needs Docker and qemu-user with binfmt; each is tested under qemu, docs/DEVELOPER.md "Cross builds") |
+| `make dist` | `build/titer-VERSION.tar.gz`, the input of the RPM, apk and OpenWrt builds (published with every release): the files git tracks (in a checkout whose top level is the source tree; an untracked file is never packed), else the source directories (also a tree inside another checkout) |
+| `make docker-test` | each package built in a clean container and tested there under systemd or OpenRC (below) |
+| `make container-test` | the image built and tested (below) |
+| `make openwrt-test` | the x86-64 packages built and tested in OpenWrt booted in qemu (below) |
+| `make rpm` | `build/rpm/RPMS/ARCH/titer-VERSION-1.ARCH.rpm`, `titer-debuginfo-…` and `titer-debugsource-…` beside it (section "Debug packages") and `build/rpm/RPMS/noarch/titer-monitoring-VERSION-1.noarch.rpm`, no source RPM (`rpmbuild -bb`; needs `rpm-build`, `systemd-rpm-macros`) |
+| `make deb` | `build/pkg/titer_VERSION_ARCH.deb`, `build/pkg/titer-dbgsym_VERSION_ARCH.deb` (`.ddeb` on Ubuntu; section "Debug packages"), `build/pkg/titer-doc_VERSION_all.deb` and `build/pkg/titer-monitoring_VERSION_all.deb` (needs `debhelper`) |
+| `make apk` | `build/pkg/titer-VERSION-r0.apk`, `titer-openrc-…`, `titer-doc-…`, `titer-monitoring-…` (on Alpine, needs `alpine-sdk` and a key from `abuild-keygen -a`; `NOCHECK=1` leaves out `make test`) |
+| `make openwrt` | `build/openwrt/SDK/` for each `OPENWRT_SDKS` tag of the `openwrt/sdk` images (default x86-64 for 24.10 and 25.12, ramips-mt7621, ath79-generic, mediatek-filogic and armsr-armv7 for 24.10): the three packages, the unstripped binaries and the target's musl loader (needs Docker; packaging/openwrt-build.sh, which sets `PKG_HASH` to the hash of `make dist`) |
+
+The package builds run `make test`. `make install-package DESTDIR=...` installs what the RPM and the deb contain, with the paths given as `PREFIX`, `SBINDIR`, `SYSCONFDIR`, `DOCDIR`, `UNITDIR` and `SYSUSERSDIR`; the APKBUILD (packaging/alpine) takes `install install-config install-doc install-openrc`. `make install-monitoring` with `install-monitoring-systemd` or `install-monitoring-openrc` installs the files of `titer-monitoring` with the same variables (an existing configuration file is kept).
+
+### Package tests
+
+`make docker-test` (packaging/docker-test.sh; `IMAGES="fedora:latest debian:13"` picks images, `CHECK=0` skips `make test` in the build, `LINT=0` the package checks below) builds the package of each image (default `fedora:latest`, `ubuntu:24.04`, `ubuntu:26.04`, `debian:12`, `debian:13`, `alpine:latest`; the RHEL rebuilds `almalinux:10` and `rockylinux/rockylinux:9` are taken by the same dnf branch) in a clean container, then installs it in a second container of that image whose init is systemd (Alpine: busybox init with OpenRC) and runs packaging/test-installed.sh there (packaging/test-installed-openrc.sh on Alpine): the user and files, the licence and the third-party notices where section "Licence" puts them, byte for byte the source's, and `titer --licences` (on Debian and Ubuntu first `titer` alone, without the guides and the handbook, then `titer-doc`; after the purge of both nothing is left in `/usr/share/doc/titer`), the shipped configuration, `/etc/titer/examples` (exactly the set of `make list-examples`, each file a configuration file of the package, modes 0644 and 0755, an example passing `titer -t`, a changed one kept by the upgrade), the service start as user `titer`, `titerctl stats`, requests through the HTTP proxy and through the SOCKS listener with SOCKS5, SOCKS 4 and SOCKS 4a, the access log in the journal, a reload, the shipped logrotate file (rotation, a new access log after the reload, nothing written to the rotated file), an upgrade (reinstallation) handed over by SIGUSR2 without a restart, removal with the changed configuration kept, and purge. `PLATFORM=linux/arm64` with an `arm64v8/` image (`PLATFORM=linux/arm64 make docker-test IMAGES=arm64v8/debian:13`) runs the same build (`make test`, lintian) and test for arm64 under qemu-user (docs/DEVELOPER.md "Packages for arm64"); there the package checks pass (installation, user, files, `titer -V` and `-t`) and the service does not start (titer's seccomp filter cannot be installed under qemu-user), so its checks fail. On Alpine the test also checks the package signature, the capabilities and no_new_privs of the running titer, titer's messages in syslog, `rc-service titer upgrade` and stop, and an upgrade from release r0 to r1 of the same build (made by the build for this test), handed over by the post-upgrade script. A titer started by hand ends after `apk del titer` without `titer-openrc`. For aarch64, `PLATFORM=linux/arm64 make docker-test IMAGES=arm64v8/alpine:latest` builds the apks in `arm64v8/alpine` under qemu-user (`make test` included) and runs the same test there; the service does start under OpenRC (the OpenRC script sets no system call filter of its own, unlike titer.service), and every check passes: for an emulated process `/proc/PID/exe` names the interpreter, `/usr/bin/qemu-aarch64`, so the checks take the process for `/usr/sbin/titer` when that file, not a deleted earlier one, is mapped into it (/proc/PID/maps, same inode). The same packages and test in an `alpine:latest` container on an aarch64 board (Alpine 3.24.4, `--memory=600m`) pass every check, those three included, with titer's seccomp filter in place (`Seccomp: 2` in `/proc/PID/status`), and so does packaging/test-installed-monitoring.sh with Alpine's Prometheus and Grafana there. The containers run with `--privileged`, with systemd-binfmt.service masked (it would unregister the host's binfmt entries, whose directory a privileged container shares; the test fails an image whose container removed one); the test removes what Docker's images add against documentation and service starts (dpkg `path-exclude`, `policy-rc.d`, `tsflags=nodocs`), and adds diffutils to the images of the dnf branch (the RHEL rebuilds' images have no `cmp`, which the checks compare files with).
+
+A third container of each image then runs packaging/test-installed-monitoring.sh (`MONITORING=0` leaves it out): `titer` and `titer-monitoring` installed with Prometheus and Grafana as the section "titer-monitoring" describes (Debian and Ubuntu: Grafana's APT repository added first; Rocky Linux 9 and AlmaLinux 10: EPEL), the files of the package and its configuration files, the dashboard and alert rules of the source tree, promtool accepting the scrape configuration, nothing running or enabled after the installation, `status` 3 and `enable` refused for another user than root; then the admin endpoint turned on, `enable` (the login added once, the password files and modes, the target or runlevel enabled, both services as `titer-monitoring`), Prometheus ready, the target `titer` up with titer's samples and the alert rules loaded, `status` 0; Grafana's health, 401 without a login, the titer dashboard found and fetched by its uid, and a query through its data source answered by Prometheus; neither listening on the container's own address; a wrong password makes the target down and `status` 1, a second `enable` takes the same login and brings it up again; an upgrade (deb and RPM: the package installed again; apk: r0 to r1) keeps the edits of `titer-monitoring.conf` and `prometheus.yml` and the passwords and restarts both running services (new process ids, Prometheus with the edited `scrape_interval`, the target up and Grafana answering again); `disable` stops both and leaves them out of the boot (`status` 3), an upgrade then leaves them stopped; the removal of a running one leaves no process of the user, takes out the login `enable` added (admin.users still titer's, mode 0600, the marker gone), titer keeps running; installed again with a login the administrator wrote, `enable` takes it and the removal keeps it; and on Debian and Ubuntu the purge removes the passwords and the data; Debian's own prometheus.service is checked to run beside it on 9090 and is stopped as described.
+
+The package build (packaging/container-build.sh) also checks the packages: `lintian --fail-on error,warning --display-info` (no error or warning; debian/titer.lintian-overrides explains the two overrides; on Debian 13 and the Ubuntu releases no info tag either, while the lintian 2.116 of Debian 12 prints two that later releases dropped: `package-supports-alternative-init-but-no-init.d-script` and `spelling-error-in-binary wtH with`, a byte sequence in the binary) and `rpmlint -r packaging/titer.rpmlintrc` (no error; the filters there say why; on RHEL and its rebuilds rpmlint comes from EPEL, and the rpmlint 1.x of EPEL 9 reads the same file with `-f`). Logs and packages are left in `build/containers/IMAGE/`.
+
+`make container-test` (packaging/test-container.sh) builds the image and runs it as shown above (no capabilities, read-only, a tmpfs for the control socket), with a logins file and a rules file mounted: the image size and user, no shell in it, the refused start without logins, uid 65532 and no capabilities in the running process, seccomp and Landlock in place, 407 without a login and answers with one through both proxies, nothing for a proxy client on the container's loopback (no admin endpoint, a connection to titer itself refused as a loop; with the image's own rules, loopback, `localhost` and 169.254.169.254 denied by `dst`), a denied host of the mounted rules, the access log in `docker logs` (stdout) and titer's messages on stderr, `docker exec … titerctl stats`, the health check, a reload by SIGHUP with the access log still written, and `docker stop` within 5 s with exit status 0. The proxied requests go to the metrics of a second titer container on a Docker network of the test, so the test needs no network beyond the host.
+
+`make openwrt-test` (packaging/openwrt-test.sh, packaging/openwrt-qemu.py, packaging/test-installed-openwrt.sh; `OPENWRT_RELEASES="24.10.8"` picks releases) builds the x86-64 packages, downloads the release's x86-64 image once (checked against the release's sha256sums), boots it in qemu (with KVM when `/dev/kvm` is writable, in about 15 s; without it in about half a minute) and runs the checks on the serial console: installation with opkg or apk, the user and file modes, the service enabled and running as `titer`, seccomp and the Landlock warning in the log, uhttpd through the HTTP proxy and through the socks listener with SOCKS5, SOCKS 4 and 4a (BusyBox `nc`), the access log in logread, `titerctl stats`, no metrics endpoint as installed, a link at `/var/run/titer` refused and one at `/var/lib/titer` not followed, a reload by SIGHUP in the same process with a changed rule taking effect, a broken configuration refused on reload and start while the running titer keeps serving, a respawn after SIGKILL, stop and start, the UCI redirect (a connection of the host arrives on br-lan as a LAN client's and is logged by the transparent listener; the table goes with `redirect 0` and on stop), `enabled`, a reinstallation keeping a changed rules.conf, the forward and mini variants, removal and the conflict between the variants; and step `stuck`: each variant refused beside `titer` with nothing left in the package database, on 24.10 opkg's stuck state made with a `titer-mini` without conflicts (its control file edited), `titer` refused there, the recovery above, then the switch both ways. `OPENWRT_STEPS="install stuck"` runs only the steps named. The console of the guest is left in `build/openwrt/x86-64-RELEASE/qemu-console.log`.

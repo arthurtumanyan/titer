@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="330" viewBox="0 0 800 330" font-family="DejaVu Sans, Arial, sans-serif">
+<title>A rule picks the way out per name: mark 0x2 makes policy routing send the connection over the second uplink, dev wan2 binds it to that interface, bind sets the source address that a source rule routes, bind classifier asks a service for that address; an upstream list sends the connection to one of several servers chosen by lb and skips those the health checks found down</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+<rect width="800" height="330" fill="#fff"/>
+<rect x="10" y="120" width="130" height="60" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="75" y="148" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">clients</text>
+<text x="75" y="162" font-size="9.5" text-anchor="middle" fill="#333">LAN, proxy :3910</text>
+<rect x="190" y="40" width="240" height="220" rx="5" fill="#dbe9f6" stroke="#333"/>
+<text x="310" y="148" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111"></text>
+<text x="310" y="162" font-size="10" text-anchor="middle" fill="#333"></text>
+<text x="310" y="62" font-size="11" font-weight="bold" text-anchor="middle">titer: the rule&#x27;s actions</text>
+<rect x="205" y="75" width="210" height="30" rx="5" fill="#fff" stroke="#333"/>
+<text x="310" y="94" font-size="10" font-weight="bold" text-anchor="middle" fill="#111">mark 0x2</text>
+<rect x="205" y="112" width="210" height="30" rx="5" fill="#fff" stroke="#333"/>
+<text x="310" y="131" font-size="10" font-weight="bold" text-anchor="middle" fill="#111">dev wan2</text>
+<rect x="205" y="149" width="210" height="30" rx="5" fill="#fff" stroke="#333"/>
+<text x="310" y="168" font-size="10" font-weight="bold" text-anchor="middle" fill="#111">bind 100.64.0.2 | classifier</text>
+<rect x="205" y="186" width="210" height="30" rx="5" fill="#fff" stroke="#333"/>
+<text x="310" y="205" font-size="10" font-weight="bold" text-anchor="middle" fill="#111">upstream A,B,C lb rr</text>
+<rect x="205" y="223" width="210" height="30" rx="5" fill="#fff" stroke="#333"/>
+<text x="310" y="242" font-size="10" font-weight="bold" text-anchor="middle" fill="#111">ratelimit 10mbit per client</text>
+<line x1="140" y1="150" x2="188" y2="150" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<rect x="480" y="40" width="150" height="50" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="555" y="63" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">uplink 1 (eth1)</text>
+<text x="555" y="77" font-size="9" text-anchor="middle" fill="#333">default route, 198.51.100.7</text>
+<rect x="480" y="110" width="150" height="50" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="555" y="133" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">uplink 2 (wan2)</text>
+<text x="555" y="147" font-size="9" text-anchor="middle" fill="#333">table 2, 100.64.0.2</text>
+<rect x="480" y="190" width="150" height="70" rx="5" fill="#f2f2f2" stroke="#333"/>
+<text x="555" y="223" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">web servers</text>
+<text x="555" y="237" font-size="9" text-anchor="middle" fill="#333">10.0.0.11, .12: up; .8: down</text>
+<rect x="660" y="40" width="130" height="120" rx="5" fill="#fff" stroke="#333"/>
+<text x="725" y="104" font-size="12.5" font-weight="bold" text-anchor="middle" fill="#111">internet</text>
+<text x="725" y="178" font-size="9" text-anchor="middle">the server sees</text>
+<text x="725" y="191" font-size="9" text-anchor="middle">the uplink&#x27;s address</text>
+<path d="M415,90 L450,90 L450,130 L478,130" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<path d="M415,127 L478,140" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<path d="M415,164 L460,164 L460,150 L478,150" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<line x1="630" y1="65" x2="658" y2="65" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<line x1="630" y1="135" x2="658" y2="135" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<path d="M415,201 L478,215" fill="none" stroke="#333" stroke-width="1.4" marker-end="url(#a)"/>
+<text x="548" y="285" font-size="9.5" text-anchor="middle">health checks every health_interval; down after health_fall failures</text>
+<text x="300" y="300" font-size="9.5" text-anchor="middle">connections without such an action follow the main routing table (uplink 1)</text>
+</svg>

@@ -1,0 +1,361 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# titer-monitoring(8): Prometheus and Grafana for the local titer, started only on request.
+#   titer-monitoring [-c TITER_CONF] enable    the logins written, both services enabled and started
+#   titer-monitoring disable                   both services stopped and disabled (files and data kept)
+#   titer-monitoring status                    the services, titer's scrape target, the addresses
+#   titer-monitoring setup-repo                Debian and Ubuntu: Grafana's APT repository added (its key checked
+#                                              against GRAFANA_APT_KEY_FPR), missing prometheus and grafana installed
+#   titer-monitoring exec prometheus|grafana   the server itself (run by the units and the OpenRC scripts)
+#   titer-monitoring remove-login              the login enable added to admin_users removed (package removal)
+# Exit status: 0 done (status: both running and titer scraped), 1 error (status: running, titer not scraped),
+# 2 usage, 3 (status) not running.
+set -u
+ETC=/etc/titer-monitoring
+TITER_CONF=/etc/titer/titer.conf
+USER_NAME=titer-monitoring
+LOGIN=prometheus
+
+PROMETHEUS_LISTEN=127.0.0.1:9095
+PROMETHEUS_RETENTION=15d
+GRAFANA_LISTEN=127.0.0.1:3000
+TITER_TARGET=127.0.0.1:9180
+# the dashboards of the package, and the directory Grafana loads the one of the installed titer from
+SHARE=/usr/share/titer-monitoring/dashboards
+DASHBOARD_DIR=/var/lib/titer-monitoring/grafana/dashboards
+GRAFANA_APT_URL=https://apt.grafana.com
+GRAFANA_APT_KEY_FPR=B53AE77BADB630A683046005963FA27710458545
+# shellcheck source=/dev/null
+[ ! -r "$ETC/titer-monitoring.conf" ] || . "$ETC/titer-monitoring.conf"
+
+prog=titer-monitoring
+say() { printf '%s: %s\n' "$prog" "$*"; }
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 1; }
+usage() {
+    echo "usage: $prog [-c TITER_CONF] enable|disable|status|setup-repo" >&2
+    exit 2
+}
+
+# a printable value of the conf file: host:port, no spaces or shell characters (the ] first in the bracket
+# expression: busybox ash ends the expression at a \] and lets spaces through)
+check_listen() {
+    case $2 in
+        *[!]A-Za-z0-9.:[-]* | '' | *:) die "$ETC/titer-monitoring.conf: $1=$2 is not ADDRESS:PORT" ;;
+    esac
+}
+
+# the init system that runs the services
+if [ -d /run/systemd/system ]; then init=systemd
+elif command -v rc-service > /dev/null 2>&1; then init=openrc
+else init=none
+fi
+
+# the first argument of the first line of titer.conf that starts with directive $1 (titer.conf(5): one
+# directive per line, # starts a comment line)
+directive() {
+    awk -v d="$1" '$1 == d { print $2; exit }' "$TITER_CONF" 2> /dev/null
+}
+
+# 48 hexadecimal digits from the kernel's random source
+random_hex() {
+    od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# writes standard input into $1, mode 0640, owned by root and the group of the monitoring user, by a rename
+# in the same directory (no moment where the file is readable by others or half written)
+put_secret() {
+    t=$(mktemp "$1.XXXXXX") || die "cannot write $1"
+    if ! { cat > "$t" && chgrp "$USER_NAME" "$t" && chmod 0640 "$t" && mv -f "$t" "$1"; }; then
+        rm -f "$t"; die "cannot write $1"
+    fi
+}
+
+# the password of the login $LOGIN in titer's admin_users file into $pw, added to the file when missing;
+# added=1 when it was added (titer reads the file again at a reload)
+titer_login() {
+    users=$1
+    added=0
+    if [ -L "$users" ]; then die "$users is a symbolic link; the login is not added"; fi
+    if [ ! -e "$users" ]; then
+        # the format and owner titer.conf(5) asks for: titer's own user, mode 0600
+        owner=titer; getent passwd titer > /dev/null 2>&1 || owner=root
+        (umask 077; : > "$users") || die "cannot create $users"
+        chown "$owner:" "$users" || die "cannot give $users to the user $owner"
+    fi
+    [ -f "$users" ] || die "$users is not a regular file"
+    pw=$(sed -n "s/^$LOGIN://p" "$users" | head -n 1)
+    if [ -z "$pw" ]; then
+        pw=$(random_hex)
+        [ ${#pw} = 48 ] || die "no random bytes from /dev/urandom"
+        # a missing newline at the end of the file would join the new line to the last login
+        if [ -s "$users" ] && [ "$(tail -c 1 "$users" | od -An -tx1 | tr -d ' ')" != 0a ]; then echo >> "$users"; fi
+        printf '%s:%s\n' "$LOGIN" "$pw" >> "$users" || die "cannot add the login to $users"
+        added=1
+        # the marker: this file had the login added by enable (remove-login takes it out again, no other)
+        printf '%s\n' "$users" > "$ETC/login-added" || die "cannot write $ETC/login-added"
+    fi
+}
+
+reload_titer() {
+    case $init in
+        systemd) systemctl -q is-active titer.service 2> /dev/null && systemctl reload titer.service ;;
+        openrc) rc-service -q titer status > /dev/null 2>&1 && rc-service -q titer reload ;;
+    esac
+}
+
+services="titer-prometheus titer-grafana"
+
+cmd_enable() {
+    [ "$(id -u)" = 0 ] || die "enable needs root"
+    getent group "$USER_NAME" > /dev/null 2>&1 || die "no group $USER_NAME (the package creates it)"
+    command -v prometheus > /dev/null 2>&1 || die "no prometheus program: the distribution's package prometheus; Debian and Ubuntu: titer-monitoring setup-repo (docs/INSTALL.md \"titer-monitoring\")"
+    grafana_bin > /dev/null || die "no grafana program: the distribution's package grafana; Debian and Ubuntu: titer-monitoring setup-repo (docs/INSTALL.md \"titer-monitoring\")"
+    # Grafana's admin password, made once
+    if [ ! -s "$ETC/grafana-admin.password" ]; then
+        random_hex | put_secret "$ETC/grafana-admin.password"
+        say "Grafana's admin password is in $ETC/grafana-admin.password"
+    fi
+    # the login Prometheus scrapes titer's admin endpoint with
+    admin=$(directive admin); users=$(directive admin_users)
+    if [ ! -r "$TITER_CONF" ]; then
+        say "warning: no $TITER_CONF; Prometheus scrapes $TITER_TARGET without a login"
+        : | put_secret "$ETC/titer.password"
+    elif [ -z "$admin" ]; then
+        say "warning: $TITER_CONF has no admin endpoint; Prometheus scrapes $TITER_TARGET, which titer serves with the lines"
+        say "  admin $TITER_TARGET"
+        say "  admin_users ${TITER_CONF%/*}/admin.users"
+        say "in $TITER_CONF, a restart of titer and another 'titer-monitoring enable'"
+        : | put_secret "$ETC/titer.password"
+    else
+        [ "$admin" = "$TITER_TARGET" ] || say "warning: titer's admin endpoint is $admin, Prometheus scrapes $TITER_TARGET ($ETC/prometheus.yml, TITER_TARGET in $ETC/titer-monitoring.conf)"
+        case $users in
+            '' | none)
+                say "warning: $TITER_CONF has no admin_users: the endpoint is open to every local user; Prometheus scrapes it without a login"
+                : | put_secret "$ETC/titer.password" ;;
+            *)
+                case $users in /*) ;; *) users=${TITER_CONF%/*}/$users ;; esac
+                titer_login "$users"
+                printf '%s' "$pw" | put_secret "$ETC/titer.password"
+                if [ "$added" = 1 ]; then
+                    say "the login $LOGIN was added to $users"
+                    reload_titer || say "warning: titer was not reloaded; it reads $users at its next reload or start"
+                fi ;;
+        esac
+    fi
+    case $init in
+        systemd)
+            systemctl enable -q titer-monitoring.target && systemctl start titer-monitoring.target || die "the services did not start (systemctl status titer-prometheus titer-grafana)" ;;
+        openrc)
+            for s in $services; do rc-update -q add "$s" default && rc-service -q "$s" start || die "$s did not start (rc-service $s status)"; done ;;
+        *) die "neither systemd nor OpenRC runs the services" ;;
+    esac
+    say "Prometheus http://$PROMETHEUS_LISTEN, Grafana http://$GRAFANA_LISTEN (login admin, password in $ETC/grafana-admin.password)"
+}
+
+# the line LOGIN:PASSWORD that enable added, removed from the admin_users file the marker names, when the
+# password is still the one of titer.password (a login the administrator changed or wrote stays); then the
+# marker goes and a running titer is reloaded
+cmd_remove_login() {
+    [ "$(id -u)" = 0 ] || die "remove-login needs root"
+    [ -s "$ETC/login-added" ] || return 0
+    users=$(head -n 1 "$ETC/login-added")
+    pw=$(cat "$ETC/titer.password" 2> /dev/null)
+    if [ -n "$pw" ] && [ -f "$users" ] && [ ! -L "$users" ] && grep -qxF "$LOGIN:$pw" "$users"; then
+        t=$(mktemp) || die "no temporary file"
+        grep -vxF "$LOGIN:$pw" "$users" > "$t"
+        # written over the file itself: its owner and mode stay
+        cat "$t" > "$users" || { rm -f "$t"; die "cannot rewrite $users"; }
+        rm -f "$t"
+        say "the login $LOGIN added by enable was removed from $users"
+        reload_titer || true
+    fi
+    rm -f "$ETC/login-added"
+}
+
+cmd_disable() {
+    [ "$(id -u)" = 0 ] || die "disable needs root"
+    case $init in
+        systemd) systemctl disable -q --now titer-monitoring.target && systemctl stop titer-prometheus.service titer-grafana.service ;;
+        openrc) for s in $services; do rc-service -q "$s" stop 2> /dev/null; rc-update -q del "$s" default 2> /dev/null; done; true ;;
+        *) die "neither systemd nor OpenRC runs the services" ;;
+    esac
+}
+
+active() {
+    case $init in
+        systemd) systemctl -q is-active "$1.service" 2> /dev/null ;;
+        openrc) rc-service -q "$1" status > /dev/null 2>&1 ;;
+        *) false ;;
+    esac
+}
+enabled() {
+    case $init in
+        systemd) systemctl -q is-enabled titer-monitoring.target 2> /dev/null ;;
+        openrc) rc-update show default 2> /dev/null | grep -q "^ *$1 " ;;
+        *) false ;;
+    esac
+}
+
+# the value of up{job="titer"} as Prometheus has it: 1, 0, or nothing (no answer, no sample yet); asked with
+# curl, wget or promtool, whichever is there
+scrape_up() {
+    q='http://'$PROMETHEUS_LISTEN'/api/v1/query?query=up%7Bjob%3D%22titer%22%7D'
+    if command -v curl > /dev/null 2>&1; then a=$(curl -fsS -m 5 "$q" 2> /dev/null)
+    elif command -v wget > /dev/null 2>&1; then a=$(wget -q -T 5 -O - "$q" 2> /dev/null)
+    elif command -v promtool > /dev/null 2>&1; then
+        promtool query instant "http://$PROMETHEUS_LISTEN" 'up{job="titer"}' 2> /dev/null | sed -n 's/.* => \([01]\) @.*/\1/p' | head -n 1
+        return 0
+    else return 0
+    fi
+    printf '%s' "$a" | sed -n 's/.*"value":\[[0-9.e+]*,"\([01]\)"\].*/\1/p' | head -n 1
+}
+
+cmd_status() {
+    running=0
+    for s in $services; do
+        if active "$s"; then st=active; running=$((running + 1)); else st=inactive; fi
+        if enabled "$s"; then en=enabled; else en=disabled; fi
+        case $s in titer-prometheus) at=$PROMETHEUS_LISTEN ;; *) at=$GRAFANA_LISTEN ;; esac
+        printf '%-17s %-8s %-8s http://%s\n' "$s" "$st" "$en" "$at"
+    done
+    [ "$running" -gt 0 ] || return 3
+    up=$(scrape_up)
+    case $up in
+        1) printf '%-17s %-8s %s\n' "titer target" up "$TITER_TARGET" ;;
+        0) printf '%-17s %-8s %s\n' "titer target" down "$TITER_TARGET (the reason: http://$PROMETHEUS_LISTEN/targets)" ;;
+        *) printf '%-17s %-8s %s\n' "titer target" unknown "$TITER_TARGET (no sample yet, or Prometheus does not answer)" ;;
+    esac
+    [ "$running" = 2 ] && [ "$up" = 1 ] || return 1
+}
+
+# Grafana's program: grafana (its subcommand server), or grafana-server where a package has only that
+grafana_bin() {
+    for g in grafana /usr/share/grafana/bin/grafana /usr/sbin/grafana grafana-server /usr/sbin/grafana-server; do
+        command -v "$g" 2> /dev/null && return 0
+    done
+    return 1
+}
+
+KEYRING=/etc/apt/keyrings/grafana.gpg
+APT_LIST=/etc/apt/sources.list.d/grafana.list
+
+apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -q -y "$@"; }
+
+# Grafana's signing key from $GRAFANA_APT_URL/gpg.key into $KEYRING (binary, mode 0644, by a rename), only when
+# the file holds exactly one primary key and its fingerprint is GRAFANA_APT_KEY_FPR; a scratch GNUPGHOME, root's
+# own keyring is not touched
+grafana_key() {
+    w=$(mktemp -d) || die "no temporary directory"
+    if command -v curl > /dev/null 2>&1; then
+        curl -fsSL --proto '=https' --tlsv1.2 -m 60 -o "$w/key" "$GRAFANA_APT_URL/gpg.key"
+    else
+        wget -q -T 60 -O "$w/key" "$GRAFANA_APT_URL/gpg.key"
+    fi || { rm -rf "$w"; die "cannot download $GRAFANA_APT_URL/gpg.key"; }
+    mkdir -m 700 "$w/gnupg"
+    fprs=$(GNUPGHOME=$w/gnupg gpg --batch --show-keys --with-colons "$w/key" 2> /dev/null \
+        | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')
+    if [ "$fprs" != "$GRAFANA_APT_KEY_FPR" ]; then
+        rm -rf "$w"
+        die "$GRAFANA_APT_URL/gpg.key is not the key $GRAFANA_APT_KEY_FPR (got: $(echo $fprs)); nothing written (GRAFANA_APT_KEY_FPR in $ETC/titer-monitoring.conf)"
+    fi
+    install -d -m 755 "${KEYRING%/*}" || { rm -rf "$w"; die "cannot make ${KEYRING%/*}"; }
+    if ! { GNUPGHOME=$w/gnupg gpg --batch --dearmor < "$w/key" > "$KEYRING.tmp" && chmod 0644 "$KEYRING.tmp" && mv -f "$KEYRING.tmp" "$KEYRING"; }; then
+        rm -f "$KEYRING.tmp"; rm -rf "$w"; die "cannot write $KEYRING"
+    fi
+    rm -rf "$w"
+    say "Grafana's key $GRAFANA_APT_KEY_FPR is in $KEYRING"
+}
+
+# Debian and Ubuntu: Grafana's APT repository (unless a source of apt names it already) and the missing ones of
+# the packages prometheus and grafana; nothing is done when both programs are there
+cmd_setup_repo() {
+    [ "$(id -u)" = 0 ] || die "setup-repo needs root"
+    need=
+    command -v prometheus > /dev/null 2>&1 || need=prometheus
+    grafana_bin > /dev/null || need="$need grafana"
+    if [ -z "$need" ]; then say "prometheus and grafana are installed; nothing to do"; return 0; fi
+    command -v apt-get > /dev/null 2>&1 || die "setup-repo is for Debian and Ubuntu; elsewhere the distribution's packages:$need (docs/INSTALL.md \"titer-monitoring\")"
+    case $GRAFANA_APT_URL in
+        https://*[!A-Za-z0-9./:_-]* | https://) die "$ETC/titer-monitoring.conf: GRAFANA_APT_URL=$GRAFANA_APT_URL is not an https URL" ;;
+        https://*) ;;
+        *) die "$ETC/titer-monitoring.conf: GRAFANA_APT_URL=$GRAFANA_APT_URL is not an https URL" ;;
+    esac
+    case $GRAFANA_APT_KEY_FPR in
+        *[!0-9A-F]*) die "$ETC/titer-monitoring.conf: GRAFANA_APT_KEY_FPR is not 40 upper-case hexadecimal digits" ;;
+    esac
+    [ ${#GRAFANA_APT_KEY_FPR} = 40 ] || die "$ETC/titer-monitoring.conf: GRAFANA_APT_KEY_FPR is not 40 upper-case hexadecimal digits"
+    case $need in
+        *grafana*)
+            if grep -rqsF -- "${GRAFANA_APT_URL#https://}" /etc/apt/sources.list /etc/apt/sources.list.d/; then
+                say "a source of apt names ${GRAFANA_APT_URL#https://} already; it is used as it is"
+            else
+                # the tools for the key: a downloader, gpg, the CA certificates
+                tools=
+                command -v curl > /dev/null 2>&1 || command -v wget > /dev/null 2>&1 || tools=curl
+                command -v gpg > /dev/null 2>&1 || tools="$tools gpg"
+                [ -d /etc/ssl/certs ] && [ -n "$(ls /etc/ssl/certs 2> /dev/null)" ] || tools="$tools ca-certificates"
+                if [ -n "$tools" ]; then
+                    # shellcheck disable=SC2086
+                    { apt_get update > /dev/null && apt_get install $tools > /dev/null; } || die "cannot install$tools"
+                fi
+                grafana_key
+                printf 'deb [signed-by=%s] %s stable main\n' "$KEYRING" "$GRAFANA_APT_URL" > "$APT_LIST.tmp" \
+                    && chmod 0644 "$APT_LIST.tmp" && mv -f "$APT_LIST.tmp" "$APT_LIST" || { rm -f "$APT_LIST.tmp"; die "cannot write $APT_LIST"; }
+                say "Grafana's APT repository is in $APT_LIST"
+            fi ;;
+    esac
+    apt_get update > /dev/null || die "apt-get update failed"
+    # shellcheck disable=SC2086
+    apt_get install $need || die "cannot install$need"
+    say "installed:$need; next: titer-monitoring enable"
+}
+
+# the dashboard of the titer installed into DASHBOARD_DIR, at every start of Grafana (a switch of titer's package
+# takes a restart of titer-grafana)
+select_dashboard() {
+    src=$SHARE/titer.json
+    mkdir -p "$DASHBOARD_DIR" && cp "$src" "$DASHBOARD_DIR/titer.json.tmp" && mv -f "$DASHBOARD_DIR/titer.json.tmp" "$DASHBOARD_DIR/titer.json" \
+        || die "cannot write $DASHBOARD_DIR/titer.json"
+}
+
+cmd_exec() {
+    check_listen PROMETHEUS_LISTEN "$PROMETHEUS_LISTEN"
+    check_listen GRAFANA_LISTEN "$GRAFANA_LISTEN"
+    case ${1:-} in
+        prometheus)
+            case $PROMETHEUS_RETENTION in *[!0-9a-z]* | '') die "PROMETHEUS_RETENTION=$PROMETHEUS_RETENTION is not a duration" ;; esac
+            exec prometheus --config.file="$ETC/prometheus.yml" --storage.tsdb.path=/var/lib/titer-monitoring/prometheus \
+                --storage.tsdb.retention.time="$PROMETHEUS_RETENTION" --web.listen-address="$PROMETHEUS_LISTEN" ;;
+        grafana)
+            g=$(grafana_bin) || die "no grafana program"
+            select_dashboard
+            # the address, and the data source's URL in the provisioning files ($TITER_PROMETHEUS_URL)
+            GF_SERVER_HTTP_ADDR=${GRAFANA_LISTEN%:*}; GF_SERVER_HTTP_PORT=${GRAFANA_LISTEN##*:}
+            GF_SERVER_HTTP_ADDR=${GF_SERVER_HTTP_ADDR#[}; GF_SERVER_HTTP_ADDR=${GF_SERVER_HTTP_ADDR%]}
+            TITER_PROMETHEUS_URL=http://$PROMETHEUS_LISTEN
+            export GF_SERVER_HTTP_ADDR GF_SERVER_HTTP_PORT TITER_PROMETHEUS_URL
+            case $g in
+                *grafana-server) exec "$g" --homepath /usr/share/grafana --config "$ETC/grafana.ini" ;;
+                *) exec "$g" server --homepath /usr/share/grafana --config "$ETC/grafana.ini" ;;
+            esac ;;
+        *) usage ;;
+    esac
+}
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        -c) [ $# -ge 2 ] || usage; TITER_CONF=$2; shift 2 ;;
+        -h | --help) usage ;;
+        *) break ;;
+    esac
+done
+case ${1:-} in
+    enable) cmd_enable ;;
+    disable) cmd_disable ;;
+    status) cmd_status ;;
+    exec) shift; cmd_exec "$@" ;;
+    remove-login) cmd_remove_login ;;
+    setup-repo) cmd_setup_repo ;;
+    *) usage ;;
+esac

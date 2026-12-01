@@ -1,0 +1,10 @@
+# postinst sends SIGUSR2 to the running titer on an upgrade (systemctl kill --kill-whom=main), so that
+# the new binary takes over without dropped connections; deb-systemd-invoke has no way to send a signal.
+titer: maintainer-script-calls-systemctl [postinst:*]
+# prerm stops the instances of the template titer@.service on removal: dh_installsystemd stops titer.service
+# only, and deb-systemd-invoke takes no unit pattern (titer@*.service).
+titer: maintainer-script-calls-systemctl [prerm:*]
+# The project's changelog is installed as CHANGELOG.md on purpose (debian/changelog is changelog.gz). The lintian of
+# Debian 12 takes a version with a Debian revision (VERSION-N) as non-native and
+# then expects the upstream changelog under the name changelog.gz; later lintian versions do not.
+titer: wrong-name-for-upstream-changelog [usr/share/doc/titer/CHANGELOG.md.gz]

@@ -1,0 +1,20 @@
+# logrotate(8) for titer's access log, used when titer.conf names a file:
+#   access_log /var/log/titer/access.log json
+# and for the instances of titer@.service (/etc/titer/NAME.conf):
+#   access_log /var/log/titer/NAME/access.log json
+# A reload makes titer open the file at its path again (docs/MONITORING.md "Files, rotation and syslog").
+/var/log/titer/*.log /var/log/titer/*/*.log /var/log/titer/*.jsonl /var/log/titer/*/*.jsonl {
+    # the directory belongs to the user titer: logrotate works in it as that user
+    su titer titer
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    sharedscripts
+    postrotate
+        # systemd (titer and its running instances) or OpenRC
+        if [ -d /run/systemd/system ]; then systemctl try-reload-or-restart titer.service 'titer@*.service'; else rc-service --ifstarted titer reload; fi > /dev/null 2>&1 || true
+    endscript
+}

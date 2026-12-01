@@ -1,0 +1,310 @@
+# 16. Upgrades and reloads without drops
+
+<!-- handbook: part IV, kind task -->
+
+This chapter covers binary upgrades, reloads, drain.
+
+## What it does and when to use it
+
+Three operations change a running titer, none of which refuses a new connection or cuts an open one:
+
+| Operation | What changes | Commands | When |
+|---|---|---|---|
+| reload | titer.conf (the settings a reload applies) and every rule source; the process stays | `systemctl reload titer`, `titerctl reload`, SIGHUP | a changed rule or setting (chapter 13 in detail) |
+| binary upgrade | everything: a new process from the binary at titer's path, with every setting of titer.conf, the sockets handed over | `titerctl upgrade`, SIGUSR2, `systemctl kill --kill-whom=main -s SIGUSR2 titer` (systemd 257; RHEL 8's systemd 239 spells it `--kill-who=main`: both run by tests/integ/test_units_systemd.py); the packages do it after installing | a new version, or settings a reload keeps (`listen`, `workers`, `user`, `events` ...) |
+| drain | titer stops accepting and ends when its open connections have ended (or at a deadline) | `titerctl drain [DURATION]`, the old process of an upgrade | maintenance of a machine (with the unit's restart held off, below); a pod's `preStop`; the end of an upgrade |
+
+A reload by the service (`systemctl reload titer`, `rc-service titer reload`) also applies the firewall directives of titer.conf (`titer system apply` runs before `titerctl reload`); `titerctl reload` and SIGHUP alone do not. A binary upgrade and a package upgrade leave the firewall and the journal as they are: the package scripts take the system changes back only when the package is removed, not when it is replaced by a newer version.
+
+A restart (`systemctl restart titer`) is none of these: it closes the listeners and every connection, and a new connection is refused until the new process listens (socket activation, below, keeps them waiting instead).
+
+**What a binary upgrade keeps and what it does not.** titer starts the binary at the path it was started from, with the same arguments, and hands it every listening socket, the admin sockets, the access log and its connection to systemd. The new process reads titer.conf and the rules; once its workers run, the old one stops accepting and exits with status 0 when its last connection has ended (or at `drain_timeout`). Both accept on the same sockets in between. A listener that stays keeps its sockets, one that is gone closes with the old process, a new one is opened by the new process. What the old process had in memory starts empty in the new one: the counters of `/metrics` and `/stats` (Prometheus' `rate()` and `increase()` take that as a counter reset), the accounting tables, rules and list entries added with `titerctl rules add` and `list add`, upstream health (checked again at once), rate-limit buckets.
+
+**A new process that cannot run changes nothing**: the old one logs the reason and goes on with its pid file and its admin socket (an error in the new titer.conf, a binary that is not there, a start longer than `upgrade_timeout`).
+
+## Diagram
+
+![titerctl upgrade or SIGUSR2 makes the old titer start the binary at its path with the same arguments and hand it every listening socket, the admin sockets, the access log and the systemd connection; the new titer reads titer.conf and the rules, starts its workers and tells the old one; both accept on the same sockets until the old one stops accepting, finishes its open connections within drain_timeout and exits; a new process that fails changes nothing](../img/upgrade-handover.svg)
+
+## What is needed
+
+- The build feature upgrade (in the default build and every package; `titer -V`), a `pid_file` and an `admin_socket` (in the packaged titer.conf) for `titerctl` and the service manager to follow the new process.
+- The new binary at the same path as the old one (a package upgrade puts it there); under `user`, the new process starts as that user: the files it reads must be readable by it, and a new listener on a port below 1024 needs CAP_NET_BIND_SERVICE, which only a start as root (with `user`) or the unit's `AmbientCapabilities=` gives.
+- For socket activation: the packaged `titer.socket` (systemd).
+
+## Files
+
+On the titer machine, as root: an HTTP proxy with the control socket, the pid file, and the two bounds of an upgrade:
+
+```sh lab router
+mkdir -p /etc/titer /run/titer /var/log/titer
+cat > /etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /run/titer/titer.pid
+admin_socket /run/titer/titer.sock
+# a new binary gets 2 minutes to start; an old process stays at most 30 minutes for its connections
+upgrade_timeout 2m
+drain_timeout 30m
+EOF
+echo '* -> allow' > /etc/titer/rules.conf
+titer -t -c /etc/titer/titer.conf | grep valid
+systemctl restart titer
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) from 1 file(s)
+```
+
+| Value | Meaning | Here |
+|---|---|---|
+| `pid_file` | titer's pid; the new process of an upgrade writes its own, so the service manager and scripts follow it | /run/titer/titer.pid |
+| `admin_socket` | titerctl's socket; it moves to the new process with the upgrade | /run/titer/titer.sock |
+| `upgrade_timeout 2m` | how long a new process may take until its workers run (default 60 s); large rule sets or slow network sources need more | 2 minutes |
+| `drain_timeout 30m` | how long an old process (and `titerctl drain` without a duration) waits for its open connections; the rest are closed, logged as `drained` (default 0: as long as they last) | 30 minutes |
+
+**Socket activation** (systemd): with `titer.socket`, systemd holds the listening sockets, so connections that arrive during a restart wait in the socket's queue instead of being refused. Each `ListenStream=` names the address of a `listen` directive; titer takes the sockets by address and opens the others itself:
+
+| titer.conf | titer.socket |
+|---|---|
+| `listen *:3910 proxy` | `ListenStream=3910` with `BindIPv6Only=both` |
+| `listen 0.0.0.0:443 reverse` | `ListenStream=0.0.0.0:443` |
+| `listen [::]:443 reverse` | `ListenStream=[::]:443` with `BindIPv6Only=ipv6-only` |
+| `listen 0.0.0.0:9443 tproxy` | `ListenStream=0.0.0.0:9443` with `Transparent=yes` |
+
+```
+systemctl enable --now titer.socket titer.service
+```
+
+The workers then share one socket from systemd (instead of one `SO_REUSEPORT` socket each), whose backlog is the socket unit's `Backlog=`. A socket that matches no `listen`, or differs from it, stops the start with the reason (`titer: socket 0.0.0.0:9443 from systemd: a tproxy listener needs a transparent socket (Transparent=yes)`); dns and quic listeners open their own sockets always. tests/integ/test_systemd.py runs the shipped units with systemd, tests/integ/test_hardening.py the socket handover with the test in systemd's role.
+
+## Client side
+
+Clients notice nothing: a new connection is accepted by the old or the new process, an open one goes on in the old process until it ends. Long connections (tunnels, WebSockets, streamed answers, SSH through a SOCKS5 listener) keep the old process alive up to `drain_timeout`; at that deadline they are closed, and the client sees its connection end as when a server goes away.
+
+## Checks
+
+**A binary upgrade with a transfer under way.** From a client, a large download (32 MB, at most 8 MB/s) in the background:
+
+```sh lab client
+rm -f /tmp/big.out
+( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
+    -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
+for i in $(seq 50); do ss -Htn state established dst 192.168.1.1:3910 | grep -q . && break; sleep 0.1; done
+ss -Htn state established dst 192.168.1.1:3910 | wc -l
+```
+```
+1
+```
+
+On the titer machine, meanwhile, the upgrade (the same binary here; a package puts the new one in place first): the pid file names the new process once it serves, and the old one drains:
+
+```sh lab router
+old=$(cat /run/titer/titer.pid); echo "$old" > /run/titer/old.pid
+titerctl upgrade
+for i in $(seq 100); do [ "$(cat /run/titer/titer.pid)" != "$old" ] && break; sleep 0.05; done
+[ "$(cat /run/titer/titer.pid)" != "$old" ] && echo "new process"
+kill -0 "$old" && echo "the old one drains"
+journalctl -u titer | grep -o 'upgrade: the new titer (pid [0-9]*) serves; this one hands over and drains' | sed 's/pid [0-9]*/pid N/'
+```
+```
+upgrade started; the log has the outcome
+new process
+the old one drains
+upgrade: the new titer (pid N) serves; this one hands over and drains
+```
+
+From the client: a new connection is served by the new process, and the download that began before ends whole; then the old process exits:
+
+```sh lab client
+curl -s -o /dev/null -w 'new: %{http_code}\n' -x http://192.168.1.1:3910 http://www.example.com/
+for i in $(seq 100); do [ -s /tmp/big.out ] && break; sleep 0.1; done
+echo "open before the upgrade: $(cat /tmp/big.out)"
+```
+```
+new: 200
+open before the upgrade: 200 32000000
+```
+
+```sh lab router
+old=$(cat /run/titer/old.pid)
+for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+kill -0 "$old" 2>/dev/null || echo "the old process has ended"
+grep -c 'www.example.com http rule=1 ok' /var/log/titer/access.log
+```
+```
+the old process has ended
+2
+```
+
+Both connections are in the one access log: the file was handed to the new process too.
+
+**A setting only a new process applies.** A reload names it and keeps the old value; the upgrade applies it:
+
+```sh lab router
+cat > /etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+listen 192.168.1.1:3911 proxy name=lan2
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /run/titer/titer.pid
+admin_socket /run/titer/titer.sock
+upgrade_timeout 2m
+drain_timeout 30m
+EOF
+titerctl reload
+titerctl upgrade > /dev/null
+for i in $(seq 100); do ss -Hltn src 192.168.1.1:3911 | grep -q . && break; sleep 0.05; done
+ss -Hltn src 192.168.1.1:3911 | grep -q . && echo "listening on 3911"
+```
+```
+reloaded; changed but kept until titerctl upgrade: listen
+listening on 3911
+```
+
+```sh lab client
+curl -s -o /dev/null -w '3911: %{http_code}\n' -x http://192.168.1.1:3911 http://www.example.com/
+```
+```
+3911: 200
+```
+
+**A new process that fails changes nothing.** A titer.conf with an error: the new process refuses it, the old one says why and goes on serving with its pid file and socket:
+
+```sh lab router
+cp /etc/titer/titer.conf /etc/titer/titer.conf.good
+echo 'workers many' >> /etc/titer/titer.conf
+pid=$(cat /run/titer/titer.pid)
+titerctl upgrade > /dev/null
+for i in $(seq 100); do journalctl -u titer | grep -q 'the new titer exited with status 1' && break; sleep 0.05; done
+mv /etc/titer/titer.conf.good /etc/titer/titer.conf
+journalctl -u titer | grep -o 'titer: .*workers: .*\|upgrade: the new titer exited with status 1 (its messages are above).*' | sed 's|^titer: .*titer.conf:|titer.conf:|'
+[ "$(cat /run/titer/titer.pid)" = "$pid" ] && titerctl stats 0 | grep -o '"rules":1'
+```
+```
+titer.conf:9: workers: expected auto or 1-1024
+upgrade: the new titer exited with status 1 (its messages are above); this titer goes on
+"rules":1
+```
+
+**Drain.** `titerctl drain` closes the listening sockets at once (a new connection is refused, so a load balancer or a client's second address takes over), finishes the open connections and ends titer with status 0; with a duration, the connections still open then are closed and logged as `drained`. From a client, a download that is still running, and a new connection after the drain began:
+
+```sh lab client
+rm -f /tmp/big.out
+( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
+    -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
+for i in $(seq 50); do ss -Htn state established dst 192.168.1.1:3910 | grep -q . && break; sleep 0.1; done
+ss -Htn state established dst 192.168.1.1:3910 | wc -l
+```
+```
+1
+```
+
+```sh lab router
+p=$(cat /run/titer/titer.pid); echo "$p" > /run/titer/old.pid
+titerctl drain 1s
+for i in $(seq 100); do ss -Hltn src 192.168.1.1:3910 | grep -q . || break; sleep 0.05; done
+ss -Hltn src 192.168.1.1:3910 | grep -q . || echo "port 3910 closed"
+```
+```
+draining
+port 3910 closed
+```
+
+```sh lab client
+curl -s -o /dev/null -w 'new: %{http_code}\n' -x http://192.168.1.1:3910 http://www.example.com/ || true
+for i in $(seq 100); do [ -s /tmp/big.out ] && break; sleep 0.1; done
+read code size < /tmp/big.out
+[ "$size" -lt 32000000 ] && echo "open during the drain: $code, cut short at the deadline"
+```
+```
+new: 000
+open during the drain: 200, cut short at the deadline
+```
+
+The download had 1 s left: titer closed it at the deadline (about 8 MB of 32 sent at 8 MB/s; the number varies with the timing), and wrote its line before it exited:
+
+```sh lab router
+old=$(cat /run/titer/old.pid)
+for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+kill -0 "$old" 2>/dev/null || echo "titer has ended"
+grep -o 'www.example.com http rule=1 drained' /var/log/titer/access.log
+journalctl -u titer | grep -o 'draining: .*\|titer.info.: stopped' | tail -2
+```
+```
+titer has ended
+www.example.com http rule=1 drained
+draining: no new connections; titer exits when the open ones have ended or at the deadline
+titer[info]: stopped
+```
+
+With systemd, `Restart=always` starts titer again after a drain (exit status 0 counts as an end that the unit restarts): one second after the drain ended titer listens again. That suits the end of an upgrade; with socket activation, connections that arrive meanwhile wait in systemd's socket and are served by the new process.
+
+**A drain for maintenance** keeps titer down afterwards: a runtime drop-in (gone at the next boot) turns the restart off before the drain and is removed when the machine is back (`systemctl revert` would remove the drop-ins in /etc as well); systemd applies the changed `Restart=` to the running service at `daemon-reload` (run under systemd 257 by tests/integ/test_units_systemd.py: titer stays down after the drain and starts again afterwards):
+
+```sh
+mkdir -p /run/systemd/system/titer.service.d
+printf '[Service]\nRestart=no\n' > /run/systemd/system/titer.service.d/maintenance.conf
+systemctl daemon-reload
+titerctl drain 10m
+# ... once titer has ended (systemctl is-active titer: inactive), the maintenance; afterwards:
+rm /run/systemd/system/titer.service.d/maintenance.conf
+systemctl daemon-reload
+systemctl start titer
+```
+
+`systemctl stop titer` instead of a drain ends titer at once, its open connections with it.
+
+## Logs and Grafana
+
+An upgrade, its failure and a drain in titer's log:
+
+```
+titer[info]: upgrade: starting /usr/sbin/titer (pid 4242)
+titer[info]: listen 0.0.0.0:443: 4 socket(s) from the previous titer
+titer[info]: started 4 worker(s), 2 listener(s)
+titer[info]: upgrade: the new titer (pid 4242) serves; this one hands over and drains
+titer[info]: draining: no new connections; titer exits when the open ones have ended or at the deadline
+titer[info]: stopped
+titer[error]: upgrade: the new titer exited with status 1 (its messages are above); this titer goes on
+titer[error]: upgrade: cannot start /usr/sbin/titer: No such file or directory; this titer goes on
+titer[error]: upgrade: the new titer was not ready within 60000 ms and was stopped; this titer goes on
+```
+
+| Metric | Shows |
+|---|---|
+| `titer_uptime_seconds` | starts at 0 in the new process: `resets(titer_uptime_seconds[1h])` counts upgrades and restarts |
+| `titer_build_info{version}` | the version of the process that answers the scrape: the new one after an upgrade |
+| `titer_connections_active` | of the process that answers: the old one's connections are not in it while it drains |
+| `titer_connections_ended_total{result="drained"}` | connections closed at a drain's deadline |
+
+The Grafana dashboard shows the version and the uptime in its first row; a fleet's upgrade shows as the version changing per instance.
+
+**A package upgrade** hands over the same way: the package's scripts install the new binary and send SIGUSR2 to every running titer and titer@NAME (no restart):
+
+| How titer runs | Upgrade | Rollback |
+|---|---|---|
+| package, systemd or OpenRC | the package manager installs the new binary and hands over by SIGUSR2: no connection is refused or cut (INSTALL.md "Upgrades") | the previous version installed by the package manager, handed over the same way |
+| `make install` | the new binary at the same path, then `titerctl upgrade` | the previous binary at that path and `titerctl upgrade` |
+| container | a new container from the new image; the old one drained (`docker exec NAME titerctl drain`) | the old image |
+
+Before a fleet-wide upgrade one instance is upgraded and watched (the scrape target's `up`, `titer_connections_refused_total`, the log); a new titer.conf is checked with the new binary (`/usr/sbin/titer -t -c ...`) before it is installed, since a new version may refuse what an old one took (CHANGELOG.md lists such changes).
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `...: the user of line M again (each user once)` after an upgrade | a proxy_users file that names a user twice: older versions took both lines | one line per user, then `titer -t -c /etc/titer/titer.conf` |
+| `the new titer exited with status 1 (its messages are above)` | an error in titer.conf or the rules for the new binary | the lines before it in the log; `titer -t -c /etc/titer/titer.conf` with the new binary |
+| `the new titer was not ready within 60000 ms` | a large rule set or a slow network source | a longer `upgrade_timeout` |
+| `cannot start /usr/sbin/titer: No such file or directory` | the binary moved (a package that changed the path, a wrapper) | the binary at the path titer was started from; a wrapper there only `exec`s titer |
+| two titer processes for a long time after an upgrade | the old one drains long connections | `drain_timeout`; `titerctl conns` of the new one shows only its own |
+| `titerctl upgrade` answers `this titer was built without upgrade` | a build without the feature | a build with it, or a restart |
+| a new listener below port 1024 does not open after an upgrade | the new process runs as `titer` without CAP_NET_BIND_SERVICE | the unit's `AmbientCapabilities=` (it has it), or a restart as root with `user` |
+| counters fell to 0 at an upgrade | the new process starts its counters at 0 | expected; `rate()` and `increase()` handle it |
+| rules added with `titerctl rules add` are gone after an upgrade | they live in the process's memory | the rules in a file or the fleet's source |
+| `titerctl` shows nothing of the old process | the admin socket belongs to the new one | expected; the old one's connections end on their own |
+
+## Undo
+
+A binary upgrade is undone by the previous binary at the same path and another `titerctl upgrade` (or the package manager's downgrade); a setting applied by an upgrade by the old titer.conf and another upgrade. A drain cannot be called back: the process ends, and systemd (or the container runtime) starts a new one.

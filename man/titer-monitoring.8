@@ -1,0 +1,200 @@
+.\" SPDX-License-Identifier: AGPL-3.0-only
+.\" Copyright (c) 2026 Arthur Tumanyan
+.TH TITER-MONITORING 8 "2026" "titer 1.0.0" "System Administration"
+.SH NAME
+titer-monitoring \- Prometheus and Grafana for the local titer
+.SH SYNOPSIS
+.B titer-monitoring
+.RB [ \-c
+.IR TITER_CONF ]
+.B enable
+|
+.B disable
+|
+.B status
+|
+.B setup-repo
+.SH DESCRIPTION
+.B titer-monitoring
+is the command of the package titer-monitoring. The package holds a Prometheus scrape configuration for
+titer's admin endpoint, the alert rules of titer, and a Grafana data source and dashboard provider with the
+titer dashboard; it runs Prometheus and Grafana as two services of its own,
+.B titer-prometheus
+and
+.BR titer-grafana ,
+as the system user
+.BR titer-monitoring ,
+both on loopback. Nothing is started by the installation: the services run only after
+.BR "titer-monitoring enable" .
+The distribution's own Prometheus and Grafana services (prometheus.service, grafana-server.service) are not
+used and not changed; Debian and Ubuntu start prometheus.service on port 9090 when the package prometheus is
+installed, which is why the Prometheus of titer-monitoring listens on 9095.
+.PP
+The programs
+.B prometheus
+and
+.B grafana
+come from the distribution: the packages prometheus and grafana are recommended dependencies (rpm, deb) or
+dependencies (apk). Debian and Ubuntu have no Grafana package; Grafana's own APT repository has one, which
+.B setup-repo
+adds (docs/INSTALL.md "titer-monitoring").
+.SH OPTIONS
+.TP
+.BR \-c " \fIFILE\fR"
+titer's configuration file (default
+.IR /etc/titer/titer.conf ),
+read for its
+.B admin
+and
+.B admin_users
+lines.
+.TP
+.BR \-h ", " \-\-help
+The usage text, with exit status 2.
+.SH COMMANDS
+.TP
+.B enable
+As root. Grafana's
+.B admin
+password is made once (48 random hexadecimal digits) into
+.IR /etc/titer-monitoring/grafana-admin.password .
+When titer.conf has
+.B admin
+and
+.B admin_users
+.IR FILE ,
+the login
+.B prometheus
+of that file is taken; when the file has none, a login with a random password is added to it (the file is
+created, owned by the user titer with mode 0600, when it does not exist; a symbolic link is refused) and a
+running titer is reloaded, which makes it read the file again. The password is written into
+.IR /etc/titer-monitoring/titer.password .
+Without an
+.B admin
+line a warning names the two lines titer.conf needs; with an admin address other than
+.B TITER_TARGET
+a warning names both. Then the services are enabled and started: under systemd
+.BR titer-monitoring.target ,
+which starts both services at every boot; under OpenRC both scripts in the runlevel default.
+.TP
+.B disable
+As root. Both services are stopped and no longer started at boot. The configuration, the passwords, the
+login in titer's admin_users file and the collected data stay.
+.TP
+.B remove-login
+As root; the removal of the package runs it. The login
+.B prometheus
+that
+.B enable
+added is taken out of titer's admin_users file again, when its password is still that of
+.IR titer.password ,
+and a running titer is reloaded; a login the administrator wrote or changed stays.
+.TP
+.B status
+One line per service: running or not, enabled or not, and its address; then the state of the scrape of
+titer as Prometheus has it, asked with curl, wget or promtool:
+.BR up ,
+.BR down ,
+or
+.B unknown
+(before the first scrape, or none of the three installed).
+.TP
+.B setup-repo
+As root, on Debian and Ubuntu. Nothing is done when both
+.B prometheus
+and
+.B grafana
+are installed. Otherwise, when no source of apt names apt.grafana.com yet, Grafana's key is downloaded from
+.BR GRAFANA_APT_URL /gpg.key
+and written into
+.I /etc/apt/keyrings/grafana.gpg
+only when the file holds exactly one key with the fingerprint
+.BR GRAFANA_APT_KEY_FPR ;
+a key with another fingerprint is refused and nothing is written. The repository is written into
+.IR /etc/apt/sources.list.d/grafana.list ,
+restricted to that key with signed-by; curl, gpg and ca-certificates are installed first where they are
+missing. Then the missing ones of the packages prometheus and grafana are installed with apt-get. Elsewhere
+the command names the distribution's packages and fails.
+.TP
+.BI exec " prometheus" \fR|\fPgrafana
+Runs the server with the files below; the units and the OpenRC scripts start the services this way.
+.SH FILES
+.TP
+.I /etc/titer-monitoring/login-added
+the admin_users file to which
+.B enable
+added the login (only then)
+.TP
+.I /etc/titer-monitoring/titer-monitoring.conf
+shell variables:
+.B PROMETHEUS_LISTEN
+(default 127.0.0.1:9095),
+.B PROMETHEUS_RETENTION
+(15d),
+.B GRAFANA_LISTEN
+(127.0.0.1:3000),
+.B TITER_TARGET
+(127.0.0.1:9180, the target of prometheus.yml),
+.B GRAFANA_APT_URL
+(https://apt.grafana.com) and
+.B GRAFANA_APT_KEY_FPR
+(B53AE77BADB630A683046005963FA27710458545, the fingerprint its key must have) for
+.B setup-repo
+.TP
+.I /etc/titer-monitoring/prometheus.yml
+the scrape configuration: job titer, target 127.0.0.1:9180, every 15 s, the login prometheus
+.TP
+.I /etc/titer-monitoring/alerts.yml
+the alert rules (the handbook, chapter 17, "Checks")
+.TP
+.I /etc/titer-monitoring/grafana.ini
+Grafana's settings: no sign-up, no anonymous access, no update checks, no plugins fetched
+.TP
+.I /etc/titer-monitoring/grafana/provisioning/
+the data source (the Prometheus above) and the dashboard provider
+.TP
+.I /usr/share/titer-monitoring/dashboards/titer.json
+the titer dashboard; at each start of titer-grafana it is copied into
+.IR /var/lib/titer-monitoring/grafana/dashboards ,
+which Grafana shows as its home page
+.TP
+.IR /etc/titer-monitoring/titer.password ", " grafana-admin.password
+made by
+.BR enable ,
+mode 0640, group titer-monitoring
+.TP
+.I /var/lib/titer-monitoring/
+Prometheus's samples and Grafana's database
+.PP
+The files in /etc/titer-monitoring are configuration files of the package: an upgrade keeps their changes.
+.SH EXIT STATUS
+.TP
+.B 0
+done; for
+.BR status :
+both services run and titer's target is up
+.TP
+.B 1
+an error; for
+.BR status :
+a service runs, but not both, or titer's target is not up
+.TP
+.B 2
+usage error
+.TP
+.B 3
+.BR status :
+neither service runs
+.SH EXAMPLES
+.nf
+titer-monitoring setup-repo
+titer-monitoring enable
+titer-monitoring status
+systemctl status titer-prometheus titer-grafana
+titer-monitoring disable
+.fi
+.SH SEE ALSO
+.BR titer (8),
+.BR titerctl (8),
+.BR titer.conf (5),
+.BR prometheus (1)

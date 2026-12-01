@@ -1,0 +1,9 @@
+# The titer dashboard, in the folder titer-monitoring (Grafana 10.2 refuses a folder named as the dashboard): the one of the installed titer, written at each start of titer-grafana; edits in Grafana are not saved.
+apiVersion: 1
+providers:
+  - name: titer
+    folder: titer-monitoring
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/titer-monitoring/grafana/dashboards

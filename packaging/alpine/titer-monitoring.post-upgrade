@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# an upgrade restarts the services of titer-monitoring that run, with the new files; stopped ones stay stopped
+if [ -e /run/openrc/softlevel ]; then
+	for s in titer-prometheus titer-grafana; do
+		rc-service --ifstarted "$s" restart > /dev/null 2>&1
+	done
+fi
+exit 0

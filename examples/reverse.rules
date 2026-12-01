@@ -1,0 +1,24 @@
+# Rules for reverse.conf (titer.conf(5), section RULES). First match wins; default deny.
+
+# Round robin over three web servers (lb rr is the default when no lb is given).
+listener public,public6,web host www.example.com,example.com -> upstream 10.0.1.10:443,10.0.1.11:443,10.0.1.12:443 lb rr
+# Weighted: the new server takes a quarter of the connections.
+listener public,public6 host shop.example.com      -> upstream 10.0.2.10:443@3,10.0.2.11:443@1 lb weighted
+# The same client always reaches the same backend (sessions kept on the server).
+listener public,public6 host app.example.com       -> upstream 10.0.3.10:443,10.0.3.11:443 lb hash
+# Long-lived connections: the backend with the fewest open connections.
+listener public,public6 host ws.example.com        -> upstream 10.0.4.10:443,10.0.4.11:443 lb leastconn
+# The backend learns the client address from a PROXY protocol header (v2 binary, v1 text).
+listener public,public6 host api.example.com       -> upstream 10.0.5.20:8443 proxy_protocol v2
+listener web host legacy.example.com               -> upstream 10.0.5.30:80 proxy_protocol v1
+
+# Behind the load balancer: one pool, uploads limited per connection.
+listener lb host upload.example.com                -> upstream 10.0.6.10:443 ratelimit 20MB per conn
+listener lb                                        -> upstream 10.0.1.10:443,10.0.1.11:443
+
+# The sni listener: internal names only (the destination is the name itself, port 4443).
+listener internal host .corp.example               -> allow
+listener internal                                  -> deny close
+
+# Anything else on the public listeners: closed without an answer.
+listener public,public6,web                        -> deny close

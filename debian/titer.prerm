@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+set -e
+
+# the instances of titer@.service (dh_installsystemd stops titer.service, not template instances)
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl stop 'titer@*.service' || true
+fi
+
+#DEBHELPER#
+
+# the removal takes back every system change titer recorded (titer(8) "SYSTEM CHANGES"): the service's stop has taken
+# back its own runtime ones; changes made without the service go
+# now. A removal in favour of a package that replaces this one (in-favour) leaves them to that package.
+if [ "$1" = remove ] && [ "${2:-}" != in-favour ] && [ -x /usr/sbin/titer ]; then
+    /usr/sbin/titer system undo || true
+fi
+exit 0

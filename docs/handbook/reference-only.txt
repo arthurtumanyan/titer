@@ -1,0 +1,2 @@
+# Items that the handbook names in its reference part only (tests/handbook_check.py): no task chapter needs them.
+# One per line: KIND NAME -- the reason. KIND is directive, rule-word, metric, titerctl or limit.

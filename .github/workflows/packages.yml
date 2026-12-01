@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The packages of one commit, built for the workflows that publish them (latest.yml: every push to main;
+# release.yml: a version tag). Nothing is published here: every job leaves its files as an artifact of the run.
+#   source          the source tarball (make dist, with the time of the commit as SOURCE_DATE_EPOCH) and the source
+#                   RPM (.copr/Makefile, in a Fedora container)
+#   package         deb (Debian 13), rpm (Fedora) and apk (Alpine), each for x86-64 and arm64 on a runner of that
+#                   architecture, built, tested and linted in a clean container by packaging/container-build.sh;
+#                   the deb and the rpm come with their debug packages (titer-dbgsym, titer-debuginfo,
+#                   titer-debugsource), which that script checks against the packaged binary
+# With the input snapshot (latest.yml), the packaging files are first given the snapshot version of the commit
+# (.github/scripts/snapshot.sh: below the release of the tree's version, other file names) and the tarball is
+# named by it as well; a release (release.yml) builds the version of the tree.
+# No secret is read, and the token of the run can only read the repository.
+name: packages
+
+on:
+  workflow_call:
+    inputs:
+      snapshot:
+        description: the snapshot version of the commit instead of the tree's version
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SNAPSHOT: ${{ inputs.snapshot }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Snapshot version
+        if: inputs.snapshot
+        run: sh .github/scripts/snapshot.sh "$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d)" "$GITHUB_SHA"
+      - name: Source tarball (make dist)
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          mkdir -p out
+          make dist
+          if [ "$SNAPSHOT" = true ]; then
+              # named by the snapshot version (the deb's), its top directory stays titer-VERSION
+              v=$(sed -n '1s/^titer (\([^)]*\)).*/\1/p' debian/changelog)
+              cp build/titer-*.tar.gz "out/titer-$v.tar.gz"
+          else
+              cp build/titer-*.tar.gz out/
+          fi
+      - name: Source RPM (.copr/Makefile)
+        run: |
+          set -eu
+          docker run --rm -e SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" -e HOST_UID="$(id -u)" \
+              -e HOST_GID="$(id -g)" -v "$PWD":/src:ro -v "$PWD/out":/out fedora:latest sh -c '
+              set -eu
+              dnf -y -q install make rpm-build git-core tar > /dev/null
+              cp -a /src /build && cd /build
+              git config --global --add safe.directory /build
+              make -f .copr/Makefile srpm outdir=/build/build/srpm
+              cp build/srpm/titer-*.src.rpm /out/
+              chown -R "$HOST_UID:$HOST_GID" /out'
+          ls -l out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  package:
+    if: github.server_url == 'https://github.com'
+    name: ${{ matrix.kind }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: deb, image: 'debian:13', arch: amd64, runner: ubuntu-24.04, noarch: keep }
+          - { kind: deb, image: 'debian:13', arch: arm64, runner: ubuntu-24.04-arm, noarch: drop }
+          - { kind: rpm, image: 'fedora:latest', arch: x86_64, runner: ubuntu-24.04, noarch: keep }
+          - { kind: rpm, image: 'fedora:latest', arch: aarch64, runner: ubuntu-24.04-arm, noarch: drop }
+          - { kind: apk, image: 'alpine:latest', arch: x86_64, runner: ubuntu-24.04, noarch: keep }
+          - { kind: apk, image: 'alpine:latest', arch: aarch64, runner: ubuntu-24.04-arm, noarch: drop }
+    env:
+      KIND: ${{ matrix.kind }}
+      IMAGE: ${{ matrix.image }}
+      ARCH: ${{ matrix.arch }}
+      NOARCH: ${{ matrix.noarch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Snapshot version
+        if: inputs.snapshot
+        run: sh .github/scripts/snapshot.sh "$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d)" "$GITHUB_SHA"
+      - name: Packages (packaging/container-build.sh)
+        run: |
+          set -eu
+          mkdir -p built
+          docker run --rm -e CHECK=1 -e LINT=1 -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+              -v "$PWD":/src:ro -v "$PWD/built":/out "$IMAGE" sh /src/packaging/container-build.sh
+      - name: Files of the release
+        run: sh .github/scripts/pick.sh "$KIND" "$ARCH" "$NOARCH" built out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14

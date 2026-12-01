@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# A purge removes the passwords titer-monitoring enable made and the collected data; the user stays (as for
+# titer), and so does the login prometheus in titer's admin_users file.
+set -e
+
+if [ "$1" = purge ]; then
+    rm -f /etc/titer-monitoring/titer.password /etc/titer-monitoring/grafana-admin.password
+    rm -rf /var/lib/titer-monitoring
+    rmdir --ignore-fail-on-non-empty /etc/titer-monitoring/grafana/provisioning/datasources \
+        /etc/titer-monitoring/grafana/provisioning/alerting /etc/titer-monitoring/grafana/provisioning/plugins /etc/titer-monitoring/grafana/provisioning/notifiers \
+        /etc/titer-monitoring/grafana/provisioning/dashboards /etc/titer-monitoring/grafana/provisioning \
+        /etc/titer-monitoring/grafana /etc/titer-monitoring 2> /dev/null || true
+fi
+
+#DEBHELPER#
+exit 0

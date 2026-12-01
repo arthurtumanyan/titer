@@ -1,0 +1,39 @@
+# Prometheus of titer-monitoring (titer-monitoring(8)): started with titer-monitoring.target, never alone at boot.
+[Unit]
+Description=Prometheus of titer-monitoring
+Documentation=man:titer-monitoring(8)
+PartOf=titer-monitoring.target
+After=network.target titer.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/titer-monitoring exec prometheus
+Restart=on-failure
+RestartSec=5s
+User=titer-monitoring
+Group=titer-monitoring
+StateDirectory=titer-monitoring/prometheus
+StateDirectoryMode=0750
+UMask=0027
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

@@ -1,0 +1,15 @@
+# Optional: systemd opens titer's listening sockets (titer(8), docs/ADMIN.md "Socket activation").
+# Each ListenStream= must name the address of a listen directive in titer.conf: "*:3910" there is
+# ListenStream=3910 with BindIPv6Only=both here, "0.0.0.0:443" is ListenStream=0.0.0.0:443. A tproxy
+# listener needs Transparent=yes. Listeners without a socket here are opened by titer itself.
+# The sockets below are the listeners of the titer.conf installed by the package.
+[Unit]
+Description=titer listening sockets
+
+[Socket]
+ListenStream=127.0.0.1:3910
+ListenStream=127.0.0.1:1080
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

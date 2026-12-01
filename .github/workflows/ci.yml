@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Continuous integration: every push to a branch and every pull request is built and tested in a container of each
+# supported distribution, with gcc and with clang, and passes the gate (make gate: make check and the documentation
+# checks of tests/doccheck.py). One arm64 build runs beside the x86-64 ones.
+# No secret is read, and the token of the run can only read the repository.
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+# a newer push to the same branch or pull request ends the run of the older one; runs of main are all finished
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    # (a mirror on another forge does not run the jobs)
+    if: github.server_url == 'https://github.com'
+    name: ${{ matrix.image }} ${{ matrix.cc }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:13', 'ubuntu:24.04', 'ubuntu:26.04', 'fedora:latest', 'alpine:latest']
+        cc: [gcc, clang]
+        runner: [ubuntu-24.04]
+        arch: [x86_64]
+        include:
+          - image: 'debian:13'
+            cc: gcc
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      CC: ${{ matrix.cc }}
+      # the timing comparison of the unit tests is reported, not judged: the runners are shared machines
+      TITER_TEST_NO_TIMING: 1
+    steps:
+      - name: Build and test dependencies, the user of the tests
+        shell: sh
+        run: |
+          set -eu
+          if command -v apk > /dev/null 2>&1; then
+              apk add -q build-base clang bash linux-headers coreutils procps-ng python3 py3-yaml util-linux git \
+                  tar openssl gnupg nftables iproute2
+              adduser -D ci
+          elif command -v dnf > /dev/null 2>&1; then
+              dnf -y -q install gcc clang make python3 python3-pyyaml systemd procps-ng openssl git-core tar \
+                  findutils diffutils which util-linux shadow-utils gnupg2 nftables iproute
+              useradd -m ci
+          else
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get -qq update
+              apt-get -qq -y install --no-install-recommends build-essential clang python3 python3-yaml systemd \
+                  procps openssl git ca-certificates gnupg nftables iproute2 > /dev/null
+              useradd -m ci
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # the tests run as a user without privileges, who owns the tree (titer trusts the files of its own user only,
+      # and the tests of a refused privilege need a user that has none); make takes the compiler from CC of the
+      # environment, which su keeps
+      - name: Build
+        shell: sh
+        run: |
+          "$CC" --version
+          chown -R ci: .
+          su ci -s /bin/sh -c "make -j$(nproc) titer test-bins && ./titer -V"
+      - name: Versions agree
+        shell: sh
+        run: su ci -s /bin/sh -c 'sh .github/scripts/version.sh'
+      - name: Tests (make check)
+        shell: sh
+        run: su ci -s /bin/sh -c 'make check'
+      - name: Gate (make gate)
+        shell: sh
+        run: su ci -s /bin/sh -c 'make gate'

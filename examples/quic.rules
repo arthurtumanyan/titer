@@ -1,0 +1,13 @@
+# Rules for quic.conf (titer.conf(5), section RULES). First match wins.
+# via, proxy_protocol, ratelimit and bind classifier do not apply to UDP: a flow they match is refused.
+
+# No HTTP/3 to video sites: the browser falls back to TCP, where the tproxy listener sees it.
+proto quic host .googlevideo.com,.youtube.com      -> deny
+# A JA4 fingerprint of QUIC clients (the q prefix) that is not wanted.
+proto quic ja4 q13d0310h3_*                        -> deny
+# Streaming over the second uplink, for QUIC and TCP alike.
+host .netflix.com,.nflxvideo.net                   -> mark 0x2
+# Other UDP (games, VoIP, WireGuard) from the guest network is not relayed.
+proto udp client 192.168.60.0/24                   -> deny
+
+* -> allow

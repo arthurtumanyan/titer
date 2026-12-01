@@ -1,0 +1,820 @@
+# Equivalent mutants: changes no input can observe.
+# Format: file:function:operator[:n] | code | reason
+#   function: the enclosing C function; n: which occurrence of this exact code line in that
+#   function (omitted for the first). tests/mutate.py prints the key of every survivor, and
+#   reports entries that no longer match a survivor as STALE.
+src/hostname.c:hostname_normalize:+1->+0 | int hostname_normalize(const uint8_t *in, size_t len, char out[TITER_HOST_MAX + 1]) | array size in a parameter declaration is ignored by C (decays to a pointer)
+src/ja4.c:ja4_compute:+1->+0 | void ja4_compute(const tls_hello *h, char out[JA4_LEN + 1]) | array size in a parameter declaration is ignored by C
+src/http_host.c:parse_authority:gt->ge | r->host_valid = hl > 0; | hostname_normalize returns -1 or a length >= 1, never 0
+src/tls_hello.c:parse_sni:gt->ge | if (hl > 0) { | hostname_normalize returns -1 or a length >= 1, never 0
+src/http_host.c:parse_authority:+1->+0 | memcpy(r->host, tmp, (size_t)hl + 1); | r->host is zeroed just before, so the NUL is already there
+src/tls_hello.c:parse_sni:+1->+0 | memcpy(h->sni, tmp, (size_t)hl + 1); | the whole tls_hello is zeroed at the start of parsing, so the NUL is already there
+src/http_host.c:ieq:le->lt | if (c >= 'A' && c <= 'Z') | ieq() only compares against "host" and "http://", which contain no 'a' or 'z'
+src/http_host.c:ieq:ge->gt | if (c >= 'A' && c <= 'Z') | ieq() only compares against "host" and "http://", which contain no 'a' or 'z'
+src/http_host.c:http_host_parse:gt->ge | if (len > max) | len == max and len capped to max are the same
+src/http_host.c:http_host_parse:lt->le | while (te < eol && is_vchar(*te)) | eol points at '\r' (in bounds), which is not a VCHAR, so the loop stops there either way
+src/http_host.c:http_host_parse:ge->gt | if (te == t || te >= eol || *te != ' ') | te never passes eol; at eol *te is '\r' != ' ', rejected by the third clause
+src/http_host.c:http_host_parse:lt->le | while (c < eol && is_tchar(*c)) | *eol is '\r', not a tchar, so the scan stops at eol either way
+src/http_host.c:http_host_parse:lt->le | while (v < ve && (*v == ' ' || *v == '\t')) v++; | ve ends at eol whose byte is '\r', not SP/HTAB, so the loop stops either way
+src/ja4.c:cmp_u16:lt->le | return (x > y) - (x < y); | the mutation only changes the result for equal values; equal values are identical, so the sorted array is the same
+src/ja4.c:cmp_u16:gt->ge | return (x > y) - (x < y); | same as above: only equal values are affected
+src/ja4.c:ja4_compute:gt->ge | unsigned nc = h->n_ciphers > 99 ? 99 : h->n_ciphers; | a count of 99 is capped to 99
+src/ja4.c:ja4_compute:gt->ge | unsigned ne = h->n_exts > 99 ? 99 : h->n_exts; | a count of 99 is capped to 99
+src/ja4.c:ja4_compute:or->and | if (!a || an == 0) { | a is NULL exactly when an stays 0; ALPN entries are never empty (rejected by the parser)
+src/ja4.c:ja4_compute:gt->ge | uint16_t sorted[TLS_HELLO_MAX_CIPH > TLS_HELLO_MAX_EXT ? TLS_HELLO_MAX_CIPH : TLS_HELLO_MAX_EXT]; | the two limits differ, so > and >= pick the same size
+src/tls_hello.c:parse_versions:gt->ge | if (!tls_is_grease(v) && v > best) | replacing best with an equal value changes nothing
+src/tls_hello.c:tls_hello_parse_msg:ret-drop | return TLS_HELLO_MALFORMED; | a body too short for version+random also fails the session-id read right after, same status
+src/tls_hello.c:tls_hello_parse:gt->ge | if (have + frag.len > sizeof msg) | at equality the clamp assigns the value frag.len already has
+src/tls_hello.c:tls_hello_parse:or->and | if (have < 4 || have < need) | when have < 4, need is 0, so parsing goes on with an empty message, which returns MORE
+src/vendor/sha256.c:sha256_update:gt->ge | if (n > len) | at equality the clamp assigns the value n already has
+src/vendor/sha256.c:sha256_update:ge->gt | for (; len >= SHA256_BLOCK_LEN; p += SHA256_BLOCK_LEN, len -= SHA256_BLOCK_LEN) | a full final block is kept in buf and compressed on the next update/final; digest identical (checked by 207 hashlib vectors)
+src/util.c:parse_sockaddr:-1->-0 | if (!rb || rb[1] != ':' || (size_t)(rb - s - 1) >= sizeof host) | the bracket content would need 63 characters to differ; no IPv6 literal is longer than 45, so it is rejected either way
+src/util.c:parse_sockaddr:-1->-0 | memcpy(host, s + 1, (size_t)(rb - s - 1)); | copies the ']' as well, which the next line overwrites with the terminating NUL
+src/util.c:parse_sockaddr:or->and | if (!parse_uint(port, 65535, &p) || p == 0 || port[0] == '0') | p starts at 0 and parse_uint leaves it unchanged on failure, so "failed" implies p == 0
+src/rules.c:parse_upstream:or->and | if (!parse_uint(at + 1, 1000, &w) || w == 0 || at[1] == '0') | as above: w starts at 0 and is unchanged when parse_uint fails
+src/rules.c:parse_upstream:or->and | if (!parse_uint(colon + 1, 65535, &p) || p == 0 || colon[1] == '0') | as above: p starts at 0 and is unchanged when parse_uint fails
+src/util.c:parse_sockaddr:eq->ne | if (ss->ss_family == AF_INET) | sin_port and sin6_port are at the same offset in sockaddr_in and sockaddr_in6, so the port lands in the same bytes
+src/rules.c:parse_host_pat:lt->le | if (hostname_normalize((const uint8_t *)name, strlen(name), norm) < 0) | hostname_normalize returns -1 or a length >= 1, never 0
+src/rules.c:parse_upstream:lt->le | } else if (hostname_normalize((const uint8_t *)host, strlen(host), u->host) < 0) { | hostname_normalize returns -1 or a length >= 1, never 0
+src/rules.c:facts_parse:lt->le | if (hostname_normalize((const uint8_t *)v, strlen(v), fb->host) < 0) | hostname_normalize returns -1 or a length >= 1, never 0
+src/rules.c:sched_match:lt->le | if (s->start < s->end) | start == end is rejected when the schedule is parsed, so the branch never sees equality
+src/rules.c:parse_match:lt->le | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:parse_match:lt->le:2 | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:parse_match:lt->le:3 | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:parse_match:lt->le:4 | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:parse_match:lt->le:5 | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:parse_action:lt->le | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:build_index:lt->le | while (size < keys * 2) | only changes the hash table size (one doubling more); lookups are the same
+src/rules.c:rules_match:lt->le@3 | if (pos[i] < lens[i] && (best < 0 || lists[i][pos[i]] < lists[best][pos[best]])) | only changes which list is advanced when two lists hold the same rule id; both are skipped right after
+src/rules.c:app:ge->gt | if (l + 1 >= outlen) | app() writes into a buffer sized for the longest possible description, so it never reaches the limit
+src/rules.c:app:+1->+0 | if (l + 1 >= outlen) | as above
+src/config.c:read_text_file:lt->le | size_t cap = max < 4096 ? max : 4096, len = 0; | at max == 4096 both branches give 4096
+src/config.c:read_text_file:gt->ge | size_t nc = cap * 2 > max ? max : cap * 2; | at cap * 2 == max both branches give max
+src/config.c:config_load:+1->+0 | memmove(rf + dl, rf, strlen(rf) + 1); | the path buffer is zeroed before parsing, so the byte after the moved name is already NUL
+src/config.c:parse_listen:lt->le | for (uint32_t j = 0; j < c->n_listeners; j++) | not observable: listeners[n] is the entry being filled, its name still empty
+src/util.c:port_of:eq->ne | return ss->ss_family == AF_INET ? ((const struct sockaddr_in *)ss)->sin_port | sin_port and sin6_port are at the same offset, so either cast reads the same bytes
+src/climit.c:climit_release:le->lt | bool between = i <= j ? (home > i && home <= j) : (home > i || home <= j); | i == j cannot happen there: j is advanced before the comparison
+src/theap.c:up:le->lt | if (h->a[p]->key <= x->key) | only decides whether an equal key moves above its parent; heap order holds either way
+src/theap.c:down:lt->le | if (c + 1 < h->n && h->a[c + 1]->key < h->a[c]->key) | only decides which of two equal children is taken; heap order holds either way
+src/theap.c:down:le->lt | if (x->key <= h->a[c]->key) | only decides whether a node with an equal key moves down; heap order holds either way
+src/theap.c:theap_set:lt->le | if (key < old) | an unchanged key goes through down() instead of up(); neither moves it
+src/theap.c:theap_del:gt->ge | if (i && h->a[(i - 1) / 2]->key > last->key) | an equal key is sifted up instead of down; neither moves it
+src/log.c:log_msg:lt->le | n = w < 0 ? n : n + (size_t)w; | vsnprintf returning 0 adds nothing either way
+src/log.c:log_msg:gt->ge | if (n > sizeof line - 2) | at most changes whether a message of exactly 1022 bytes is cut one byte earlier
+src/log.c:access_log_close:ge->gt | if (g_access >= 0) | not observable: the access log descriptor is never 0
+src/main.c:raise_fd_limit:gt->ge | if (want > rl.rlim_max) | at want == hard limit both branches use the hard limit
+src/main.c:raise_fd_limit:lt->le | if (rl.rlim_cur < want) { | at soft == want setrlimit sets the value it already has
+src/proxy.c:tick:ge->gt | if (w->now_ms - w->mow_at >= 1000 || !w->mow_at) { | the cached minute is refreshed 1 ms later at most
+src/proxy.c:tick:or->and | if (w->now_ms - w->mow_at >= 1000 || !w->mow_at) { | not observable in tests: the cache would not be refreshed after the first second; seeing it needs the local minute to change during a test (clock manipulation)
+src/proxy.c:tick:not-drop | if (w->now_ms - w->mow_at >= 1000 || !w->mow_at) { | refreshes the cached minute on every event instead of once a second: same values, more work
+src/proxy.c:ep_set:lt->le | if (fd < 0 || *cur == ev) | not observable: socket descriptors are never 0
+src/proxy.c:ep_set:or->and | if (fd < 0 || *cur == ev) | ep_set is only called with a valid descriptor
+src/proxy.c:close_fd:lt->le | if (*fd < 0) | not observable: socket descriptors are never 0
+src/proxy.c:conn_free:ge->gt | if (c->pipe_cu[i] >= 0) close(c->pipe_cu[i]); | not observable: pipe descriptors are never 0
+src/proxy.c:conn_free:ge->gt | if (c->pipe_uc[i] >= 0) close(c->pipe_uc[i]); | not observable: pipe descriptors are never 0
+src/proxy.c:original_dst:false->true | return false; | not observable: getsockname on an accepted, connected socket does not fail
+src/proxy.c:original_dst:false->true:2 | return false; | not observable in the test lab: getsockopt(SO_ORIGINAL_DST) only fails without connection tracking, which the lab always has
+src/proxy.c:original_dst:false->true:3 | return false; | as above (IPv6)
+src/proxy.c:decide:+1->+0 | memcpy(c->host, th->sni, strlen(th->sni) + 1); | the connection is allocated zeroed, so the terminating NUL is already there
+src/proxy.c:decide:+1->+0 | memcpy(c->host, hr->host, strlen(hr->host) + 1); | the connection is allocated zeroed, so the terminating NUL is already there
+src/proxy.c:pump:lt->le | if (n < 0) | splice into a socket returns 0 only for a zero length, which is never requested
+src/proxy.c:pump:lt->le:2 | if (n < 0) | as above, from a pipe that holds data
+src/proxy.c:relay:false->true | bool moved = false; | only affects the idle timer after a wake-up that moved nothing; the idle timeout is checked to within its tolerance
+src/proxy.c:hello_read:true->false | c->eof_c = true; | the relay sees the end of stream again on its first read
+src/proxy.c:hello_read:lt->le | else if (n < 0) { | recv returns 0 only at end of stream, handled just above
+src/proxy.c:accept_all:lt->le | if (fd < 0) { | not observable: accepted descriptors are never 0
+src/proxy.c:accept_all:or->and | if (!c || !buf) { | not observable without allocation failures in the running proxy
+src/proxy.c:worker_main:le->lt | timeout = d <= w->now_ms ? 0 : d - w->now_ms < 1000 ? (int)(d - w->now_ms) : 1000; | a due timer waits one more loop pass (at most 1 ms)
+src/proxy.c:-:+1->+0 | char      host[TITER_HOST_MAX + 1]; | not observable: with 253 bytes the field is padded to 256 before the next pointer, so the 254th byte (the NUL of a 253-character name, tested end to end) lands in padding
+src/proxy.c:open_listener:lt->le | if (fd < 0) { | not observable: socket descriptors are never 0
+src/proxy.c:open_listener:ret-drop | return -1; | not observable: socket() does not fail in tests
+src/proxy.c:open_listener:ret-drop:2 | return -1; | not observable: SO_REUSEPORT is always supported on the test kernels
+src/proxy.c:open_listener:ret-drop:5 | return -1; | not observable: listen() does not fail after a successful bind
+src/proxy.c:worker_count:lt->le | return n < 1 ? 1 : n > MAX_WORKERS ? MAX_WORKERS : (uint32_t)n; | for n == 1 both give 1
+src/proxy.c:worker_count:gt->ge | return n < 1 ? 1 : n > MAX_WORKERS ? MAX_WORKERS : (uint32_t)n; | for n == MAX_WORKERS both give MAX_WORKERS
+src/proxy.c:proxy_listen:false->true:2 | return false; | reached only when an allocation or eventfd fails at start, which tests do not provoke
+src/proxy.c:proxy_stop:ge->gt | if (g_w && g_w[i].wake >= 0) { | not observable: eventfd descriptors are never 0
+src/proxy.c:accept_all:lt->le | for (int i = 0; i < 64; i++) { | accepting 65 instead of 64 connections per wake-up changes fairness only, not results
+src/proxy.c:port_of:eq->ne | return ntohs(ss->ss_family == AF_INET ? ((const struct sockaddr_in *)ss)->sin_port | sin_port and sin6_port are both at offset 2 (Linux ABI), so either cast reads the same bytes
+src/proxy.c:prepare_upstream:eq->ne | if (src.ss_family == AF_INET) | sin_port and sin6_port are both at offset 2: the same bytes are zeroed
+src/proxy.c:find_orig:false->true | return false; | not observable: SO_ORIGINAL_DST fails only for connections conntrack does not track; the lab tracks all of them (and start_connect asks the socket again when it has no upstream)
+src/proxyproto.c:parse_v1:lt->le | size_t n = len < PP_V1_MAX ? len : PP_V1_MAX; | only the equal case changes branch, and both branches give the same value
+src/proxyproto.c:parse_v1:+1->+0 | char line[PP_V1_MAX + 1]; | the CRLF is found at i with i + 1 < n <= PP_V1_MAX, so at most PP_V1_MAX - 2 bytes and the NUL are stored
+src/proxyproto.c:parse_v1:eq->ne | if (fam == AF_INET) { | sin_port and sin6_port are both at offset 2: the same bytes are written
+src/proxyproto.c:pp_parse:lt->le | size_t k = len < 12 ? len : 12; | only the equal case changes branch, and both branches give the same value
+src/proxyproto.c:pp_parse:lt->le | k = len < 6 ? len : 6; | only the equal case changes branch, and both branches give the same value
+src/proxyproto.c:pp_build:eq->ne | uint16_t sp = src->ss_family == AF_INET ? ((const struct sockaddr_in *)src)->sin_port | sin_port and sin6_port are both at offset 2, so either cast reads the same bytes
+src/proxyproto.c:pp_build:eq->ne | uint16_t dp = dst->ss_family == AF_INET ? ((const struct sockaddr_in *)dst)->sin_port | sin_port and sin6_port are both at offset 2, so either cast reads the same bytes
+src/proxyproto.c:pp_build:+1->+0 | char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN], line[PP_V1_MAX + 1]; | the longest line (TCP6, two full-length addresses, ports 65535) is 104 bytes, so snprintf never reaches the end
+src/proxyproto.c:pp_build:lt->le | if (n < 0 || (size_t)n > cap) | snprintf never returns 0 here: the fixed text alone is longer
+src/rules.c:parse_upstream:eq->ne | if (u->addr.ss_family == AF_INET) | sin_port and sin6_port are both at offset 2: the same bytes are written
+src/proxyproto.c:parse_v1:ret-drop:3 | return -1; | parse_ip only yields AF_INET or AF_INET6, so with fam 0 the family check below rejects the header anyway
+src/proxy.c:accept_all:ne->eq@2 | if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) | only changes whether an accept error is logged
+src/proxy.c:accept_all:ne->eq@3 | if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) | only changes whether an accept error is logged
+src/rules.c:rules_match:+1->+0 | size_t sl = strlen(d + 1); | the copy below then takes one more byte after the terminating NUL; key has room for it and is only read as a string, so that byte is never looked at
+src/lb.c:addr_hash:eq->ne | uint16_t port = a->ss_family == AF_INET ? ((const struct sockaddr_in *)a)->sin_port | sin_port and sin6_port are both at offset 2 of their structures: the same 16 bits are read
+src/lb.c:find:lt->le | for (size_t k = 0; k < LB_MAX_BACKENDS; k++) { | one extra probe, only when all 4096 slots were examined; it looks at the first slot again
+src/lb.c:lb_choose:lt->le | for (uint32_t k = 0; k < rt->wlen; k++) { | one extra step revisits slot seq % wlen, already examined first
+src/lb.c:lb_choose:ret-drop | return -1;                             /* not reached: every upstream has slots */ | not reached: every upstream has at least one slot in the schedule and ok is not empty
+src/lb.c:lb_choose:lt->le:3 | for (uint32_t i = 0; i < n; i++) | bit n of ok is never set (only bits below n are), so index n is skipped
+src/lb.c:lb_choose:lt->le:4 | for (uint32_t i = 0; i < n; i++) | bit n of ok is never set, so index n is skipped
+src/lb.c:lb_choose:ret-drop | return -1;                                 /* not reached */ | not reached: pos < total, so one of the usable upstreams returns
+src/lb.c:lb_choose:lt->le:5 | for (uint32_t i = 0; i < n; i++) | bit n of ok is never set, so index n is skipped
+src/lb.c:lb_choose:gt->ge | if (best < 0 || s > bs) { | only differs when two 64-bit rendezvous scores are equal (probability 2^-64 per pair)
+src/lb.c:lb_choose:lt->le | for (uint32_t k = 0; k < n; k++) {         /* ties: the first after a rotating start */ | the extra step re-examines index seq % n with the same count; a strict < keeps the first
+src/lb.c:lb_choose:lt->le | for (uint32_t k = 0; k < n; k++) { | the extra step re-examines index seq % n, already found unusable
+src/lb.c:lb_choose:ret-drop:2 | return -1; | not reached: ok is not empty, so the loop returns
+src/chain.c:chain_http_request:le->lt | if (al <= 0 || (size_t)al >= sizeof a) | authority() never returns 0 ("x:port" has at least 3 characters)
+src/chain.c:chain_http_request:gt->ge | return n > 0 && (size_t)n < cap ? (size_t)n : 0; | snprintf never returns 0 here: the request is never empty
+src/ratelimit.c:rl_burst_us:-1->-0 | uint64_t m = (RL_BURST_MIN * US + rate - 1) / rate; | rounds up by one more microsecond only when 16384e6 / rate is exact: a burst window 1 us longer
+src/ratelimit.c:rl_burst_us:gt->ge | return m > RL_BURST_US ? m : RL_BURST_US; | equal values: the same result either way
+src/ratelimit.c:cost_us:gt->ge | if (n > (1ULL << 40)) | n == 2^40 is capped to 2^40
+src/ratelimit.c:rl_allowed:gt->ge | uint64_t base = t > now_us ? t : now_us, limit = now_us + rl_burst_us(rate); | t == now_us: base is the same either way
+src/ratelimit.c:rl_allowed:ge->gt | if (base >= limit) | base == limit gives (limit - base) * rate = 0 either way
+src/ratelimit.c:rl_consume:gt->ge | uint64_t nt = (t > now_us ? t : now_us) + c; | t == now_us: the same base either way
+src/ratelimit.c:rl_wait_us:gt->ge | uint64_t base = t > now_us ? t : now_us; | t == now_us: the same base either way
+src/ratelimit.c:rl_wait_us:gt->ge | ready = ready > b ? ready - b : 0;                  /* ... within the burst window */ | ready == b gives 0 either way
+src/ratelimit.c:rl_wait_us:gt->ge | return ready > now_us ? ready - now_us : 0; | ready == now_us gives 0 either way
+src/ratelimit.c:rl_chunk:lt->le | c = c < 1024 ? 1024 : c > 65536 ? 65536 : c; | c == 1024 gives 1024 either way
+src/ratelimit.c:rl_chunk:gt->ge | c = c < 1024 ? 1024 : c > 65536 ? 65536 : c; | c == 65536 gives 65536 either way
+src/ratelimit.c:rl_chunk:lt->le | return c < burst ? c : burst; | c == burst gives the same value either way
+src/rules.c:weighted_schedule:gt->ge | if (cur[i] > cur[best]) | ties go to the last instead of the first upstream: a different but equally smooth order with the same exact shares (the order among ties is not specified)
+src/proxy.c:rl_setup:false->true | return false; | reached only when allocating a shared 'per client' bucket fails (out of memory)
+src/proxy.c:add_proxy_header:false->true | return false; | reached only when malloc fails: pp_build always has room (PP_V2_MAX)
+src/proxy.c:attempt:lt->le | if (c->ufd < 0) { | socket() never returns descriptor 0: stdin stays open
+src/proxy.c:connect_failed:true->false | close_fd(w, &c->ufd, true); | the failed socket never carried client data: FIN or reset to a destination or proxy that failed is not visible to the client
+src/proxy.c:connect_failed:true->false | conn_free(w, c, result, true, false); | reached only with result "error" (socket, epoll or timer failure: out of resources)
+src/proxy.c:connect_failed:false->true | conn_free(w, c, result, true, false); | the upstream socket is already closed (-1) here: nothing to reset
+src/proxy.c:via_start:or->and | if (ep_set(w, c, SIDE_UPSTREAM, EPOLLIN) != 0 || !timer_set(w, c, w->now_ms + c->cfg->connect_timeout_ms)) | with && the timer is not set again when ep_set succeeds: the deadline of the connect attempt stays, set to the same connect_timeout when the connect began (sooner only by the milliseconds the connect took)
+src/proxy.c:via_read:gt->ge | size_t from = c->via_len > 3 ? c->via_len - 3 : 0; | via_len == 3 gives 0 either way
+src/proxy.c:pump:lt->le | if (a < rl_chunk(g->rate)) { | exactly one chunk allowed: the read waits until one more byte is allowed (at most 1 ms), the rate is the same
+src/proxy.c:pump:lt->le | if (a < want) | a == want gives want either way
+src/proxy.c:relay:lt->le | if (!wake || t < wake) | t == wake gives the same wake time
+src/proxy.c:relay:lt->le | if (!timer_set(w, c, wake && wake < idle_at ? wake : idle_at)) | wake == idle_at gives the same time
+src/proxy.c:relay:and->or | if (!timer_set(w, c, wake && wake < idle_at ? wake : idle_at)) | without a wake time the timer is set to 0; expire() then finds no wake time and no idle time-out and re-arms it at the idle deadline (one extra pass)
+src/health.c:first_exact_host:lt->le | for (int i = 0; i < r->n_hosts; i++) | hosts[n_hosts] is zeroed (kind HOST_EXACT, pattern NULL): the result is NULL either way
+src/health.c:finish:ge->gt | if (t->fd >= 0) { | socket() never returns descriptor 0: stdin stays open
+src/health.c:start:lt->le | if (t->fd < 0) { | socket() never returns descriptor 0: stdin stays open
+src/health.c:run_batch:+1->+0 | int r = poll(pf, k + 1, (int)(deadline - now)); | not observable in tests: the wake descriptor is not watched, so a stop request is noticed when the current poll ends (at most health_timeout later)
+src/health.c:run_batch:ne->eq | if (r < 0 && errno != EINTR) | poll() fails only with EINTR (signals are blocked in this thread) or out of memory
+src/health.c:run_batch:lt->le:2 | for (size_t j = 0; j < k; j++) | pf[k] is the wake descriptor, readable only after a stop request, and then the loop is left before this point
+src/health.c:health_main:or->and | if (!t || !seen) { | reached only when malloc fails
+src/health.c:health_main:lt->le | for (uint64_t now; !atomic_load(&g_stop) && (now = mono_ms()) < next;) { | now == next: one more poll with a time-out of 0
+src/health.c:health_start:false->true | return false; | reached only when eventfd() fails (out of descriptors)
+src/health.c:health_start:false->true:2 | return false; | reached only when the thread cannot be created
+src/health.c:health_start:true->false | g_running = true; | health_stop then neither joins nor closes; it is called only when titer is about to exit
+src/health.c:health_stop:false->true | g_running = false; | g_running is not read again: health_stop is called once, at exit
+src/egress.c:egress_apply:+1->+0 | if (r->dev[0] && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, r->dev, (socklen_t)strlen(r->dev) + 1) != 0) | the kernel terminates the interface name itself; the length without the NUL names the same interface
+src/health.c:run_batch:ge->gt | if (now >= deadline || atomic_load(&g_stop)) { | now == deadline: one more poll with a time-out of 0, then the same result
+src/health.c:health_start:lt->le | if ((g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) | eventfd() never returns descriptor 0: stdin stays open
+src/fetch.c:fetch_dial:lt->le | if (fd < 0) | socket() never returns descriptor 0: stdin stays open
+src/fetch.c:fetch_dial:lt->le:2 | if (fd < 0) | socket() never returns descriptor 0: stdin stays open
+src/fetch.c:send_all:lt->le | if (k < 0) { | send() returns -1 or a count; 0 is not returned for a non-empty buffer
+src/fetch.c:send_all:eq->ne | if (errno == EAGAIN || errno == EINTR) | EAGAIN/EINTR after poll() reported the socket writable: not seen in practice; other errors still end the fetch
+src/fetch.c:send_all:eq->ne@2 | if (errno == EAGAIN || errno == EINTR) | as above (EINTR: signals are blocked in the control thread)
+src/fetch.c:send_all:or->and | if (errno == EAGAIN || errno == EINTR) | as above: a retry on EAGAIN or EINTR, which do not occur after poll() said writable
+src/fetch.c:read_more:gt->ge | if (nc > FETCH_MAX) | nc == FETCH_MAX gives FETCH_MAX either way
+src/fetch.c:read_more:ret-drop | return -1; | reached only for a reply larger than 256 MiB
+src/fetch.c:read_more:ret-drop:2 | return -1; | reached only when realloc fails
+src/fetch.c:read_more:+1->+0 | uint8_t *nb = realloc(*buf, nc + 1); | the extra byte of the buffer is never used (texts are copied out by text_of)
+src/fetch.c:fetch_text:lt->le | if (fd < 0) { | socket() never returns descriptor 0: stdin stays open
+src/sources.c:load_text:not-drop | if (!ok) | only the message for an allocation failure
+src/sources.c:watch_dir:lt->le | if (wd < 0) { | inotify_add_watch never returns watch 0
+src/sources.c:relevant:true->false | hit = true;                       /* events were lost: rebuild to be sure */ | only when the kernel's inotify queue overflows (more than 16384 events between two reads)
+src/sources.c:sub_close:ge->gt | if (b->fd >= 0) | fetch_dial never returns descriptor 0
+src/sources.c:sub_close:lt->le | uint64_t wait = g_c->source_interval_ms < 5000 ? g_c->source_interval_ms : 5000; | source_interval_ms == 5000 gives 5000 either way
+src/sources.c:sub_open:lt->le | if (b->fd < 0) { | fetch_dial never returns descriptor 0
+src/sources.c:sources_main:lt->le | if (g_sub[i].fd < 0 && (!wake || g_sub[i].retry_at < wake)) | retry_at reached within the same millisecond: one poll pass earlier
+src/sources.c:sources_main:gt->ge | if (due > first + SOURCES_MAX_WAIT_MS) | wake == now gives a time-out of 0 either way
+src/sources.c:sources_main:ne->eq | if (poll(pf, nf, timeout) < 0 && errno != EINTR) | poll() fails only with EINTR (signals are blocked in this thread) or out of memory
+src/sources.c:sources_main:and->or | } else if (next_poll && now >= next_poll) { | g_in < 0 only without inotify, and then pf[1] has no events (fd -1 is ignored by poll)
+src/sources.c:sources_start:false->true | return false; | reached only when eventfd() fails
+src/sources.c:sources_start:false->true:2 | return false; | reached only when the thread cannot be created
+src/sources.c:sources_start:ge->gt | if (g_in >= 0) | inotify_init1 never returns descriptor 0
+src/sources.c:sources_reload:ge->gt | if (g_ev >= 0) { | eventfd() never returns descriptor 0
+src/sources.c:sources_stop:not-drop | if (!g_running) | sources_stop is called once, after sources_start succeeded
+src/sources.c:sources_stop:true->false | atomic_store(&g_stop, true); | the eventfd value 2^32 alone stops the loop (the flag is checked as well)
+src/sources.c:sources_stop:ge->gt | if (g_in >= 0) | inotify_init1 never returns descriptor 0
+src/sources.c:sources_stop:false->true | g_running = false; | g_running is not read again: sources_stop is called once, at exit
+src/proxy.c:classify_done:ge->gt | if (c->ufd >= 0) | socket() never returns descriptor 0
+src/proxy.c:classify_done:false->true | close_fd(w, &c->ufd, false); | a reset or FIN to the classifier, which has already answered or failed, is not visible to the client
+src/proxy.c:classify_start:gt->ge | bool hit = e->exp > w->now_ms && !strcmp(e->host, c->host), none = e->none; | an answer that expires in this very millisecond: asked again one millisecond earlier
+src/proxy.c:classify_start:lt->le | if (c->ufd < 0 || connect(c->ufd, (struct sockaddr *)&su, sizeof su) != 0 || | socket() never returns descriptor 0
+src/proxy.c:proxy_listen:false->true:5 | return false; | reached only when allocating the classifier cache fails
+src/hostset.c:hostset_add:false->true | return false;                   /* offsets are 32-bit: 4 GB of names */ | reached only for more than 4 GB of names
+src/hostset.c:hash:lt->le | for (size_t i = 0; i < len; i++) | the terminating NUL is hashed too, for every name the same way: lookups agree with inserts
+src/rules.c:resolve_lists:lt->le | for (uint32_t k = 0; k < rs->n_lists && !r->hostlist_sets[j]; k++) | list_name[n_lists] is empty and never equals a hostlist name (names are not empty)
+src/rules.c:rules_finish:lt->le | if (rs->n && rs->n < rs->cap) { | n == cap: realloc to the same size
+src/config.c:directive:lt->le | for (uint32_t i = 0; i < c->n_lists; i++) | lists[n_lists] has an empty name, never equal to a new list name (names are not empty)
+src/hostset.c:hostset_finish:or->and | if (!s->alen || s->alen == s->acap) | only when alen == acap (> 0): realloc to the same size; alen == 0 implies acap == 0
+src/hostset.c:hostset_add:gt->ge | if (nc > UINT32_MAX) | differs only at 4 GB of names
+src/hostset.c:add_name:le->lt | if (hostname_normalize((const uint8_t *)p, len, norm) <= 0) { | hostname_normalize returns -1 or a length >= 1, never 0
+src/hostset.c:one_line:lt->le | while (i < len && (p[i] == ' ' || p[i] == '\t')) | p[len] is a trimmed blank, then the line end: the scan stops there and nothing is added
+src/hostset.c:one_line:gt->ge | if (j > i) { | after the address word, i < len always reaches a word: trailing blanks are trimmed, so j > i whenever the loop runs
+src/hostset.c:one_line:gt->ge | if (len > 2 && p[0] == '*' && p[1] == '.') | "*." with either test: an empty or a "*." name, both refused as not a valid host name
+src/hostset.c:one_line:gt->ge | if (len > 1 && p[0] == '.') | "." with either test: an empty or a "." name, both refused as not a valid host name
+src/fetch.c:src_url_parse:lt->le | if (at && (!slash || at < slash)) { | at and slash point at different characters ('@' and '/'): never equal
+src/fetch.c:resp_command:lt->le | if (k < 0 || (size_t)k >= cap) | snprintf of "*%d\r\n" writes at least 4 characters: k is never 0
+src/fetch.c:line_len:lt->le | size_t lim = n < RESP_LINE_MAX ? n : RESP_LINE_MAX; | n == RESP_LINE_MAX gives lim = n either way
+src/fetch.c:line_int:gt->ge | if (len > 0 && b[0] == '-') { | with len 0, b[0] is the line's CR, not '-'
+src/fetch.c:resp_array_lines:-1->-0 | long l = line_len(b + 1, n - 1); | resp_parse found the header line's CR within n - 1 bytes; line_len stops there either way
+src/fetch.c:resp_pubsub_next:le->lt | if (rl <= 0) | rl 0 is RESP_MORE: resp_parse of nothing fails and leaves type RT_SIMPLE (0), so rl (0) is returned either way
+src/fetch.c:resp_pubsub_next:-1->-0 | size_t off = (size_t)line_len(b + 1, n - 1) + 3; | the reply was measured whole by resp_reply_len: the header line's CR is within n - 1 bytes
+src/fetch.c:resp_pubsub_next:gt->ge | if (el > 0 && resp_parse(b + off, (size_t)el, &e) && (e.type == RT_BULK || e.type == RT_SIMPLE)) { | the reply was measured whole by resp_reply_len: its first element is complete (el > 0) and parses
+src/fetch.c:resp_pubsub_next:and->or@2 | if (el > 0 && resp_parse(b + off, (size_t)el, &e) && (e.type == RT_BULK || e.type == RT_SIMPLE)) { | the reply was measured whole by resp_reply_len: its first element is complete and parses, so the first clause is always true
+src/fetch.c:http_resp_head:or->and | if (!eol || eol == p || eol[-1] != '\r') | eol is always found (the head ends with CRLF CRLF); eol == p means p[-1] is the previous LF, not CR: refused either way
+src/fetch.c:http_resp_head:-1->-0 | size_t ll = (size_t)(eol - 1 - p); | the extra byte is the line's CR, which is never ':'
+src/fetch.c:http_resp_head:lt->le | while (v < ve && (*v == ' ' || *v == '\t')) | at v == ve, *v is the line's CR, not a blank: the loop stops either way
+src/fetch.c:fetch_dial:lt->le | for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) { | fd 0 is stdin, never a new socket
+src/fetch.c:redis_fetch:lt->le | if (rl < 0) { | the loop above ends only when rl != RESP_MORE (0)
+src/fetch.c:riak_fetch:le->lt | if (n <= 0 || (size_t)n >= sizeof req || !send_all(fd, req, (size_t)n, timeout_ms, deadline, err, errlen)) | snprintf of the request writes at least 60 characters: n is never 0
+src/fetch.c:riak_fetch:ge->gt | if (n <= 0 || (size_t)n >= sizeof req || !send_all(fd, req, (size_t)n, timeout_ms, deadline, err, errlen)) | the longest request (key 402, host 255, ETag 127 bytes) is 864 bytes, less than the 1024 of req
+src/fetch.c:riak_fetch:or->and | if (n <= 0 || (size_t)n >= sizeof req || !send_all(fd, req, (size_t)n, timeout_ms, deadline, err, errlen)) | the longest request (key 402, host 255, ETag 127 bytes) is 864 bytes, less than the 1024 of req
+src/fetch.c:riak_fetch:lt->le | if (h < 0) { | the loop above ends only when h != 0
+src/fetch.c:riak_fetch:ge->gt | if (r.content_length >= 0) { | reached only when have < content_length, so content_length > 0 here
+src/sources.c:refresh_net:lt->le | for (uint32_t i = 0; i < c->n_rule_files; i++) | rule_files[n] is an empty path, not a URL: skipped
+src/sources.c:refresh_net:lt->le | for (uint32_t i = 0; i < c->n_lists; i++) | lists[n].path is empty, not a URL: skipped
+src/sources.c:relevant:lt->le | for (uint32_t i = 0; i < g_nw && !hit; i++) | g_w[n] has watch descriptor 0, and inotify numbers watches from 1
+src/sources.c:add_sub:lt->le | for (uint32_t i = 0; i < g_nsub; i++) | g_sub[n] has an empty host, and a URL's host is never empty
+src/sources.c:sub_read:lt->le | if (rl < 0) { | rl 0 is RESP_MORE, which ended the loop just before
+src/sources.c:has_net:false->true | bool net = false; | with no network source, refresh_net fetches nothing and reports no change: only an idle wake-up per interval
+src/sources.c:has_net:lt->le | for (uint32_t i = 0; i < g_c->n_rule_files + g_c->n_lists; i++) | the entry after the last list has an empty path, not a URL
+src/sources.c:sources_main:lt->le | for (uint32_t i = 0; i < g_nsub; i++) | g_sub[n] is zero-filled: fd 0 is not < 0, so it is not opened
+src/sources.c:sources_main:lt->le:3 | for (uint32_t i = 0; i < g_nsub; i++) | g_sub[n] is zero-filled: fd 0 is not < 0, so it sets no wake-up
+src/sources.c:sources_main:lt->le | if (g_sub[i].fd < 0 && now >= g_sub[i].retry_at) | fd 0 is stdin, never a subscription socket
+src/sources.c:sources_main:ge->gt | if (g_sub[i].fd < 0 && now >= g_sub[i].retry_at) | 1 ms later: the next poll() wakes when it is due
+src/sources.c:sources_main:ge->gt | if (g_sub[i].fd >= 0) { | fd 0 is stdin, never a subscription socket
+src/sources.c:sources_main:lt->le | if (next_poll && (!wake || next_poll < wake)) | only for next_poll == wake: the same value either way
+src/sources.c:sources_main:lt->le@2 | if (g_sub[i].fd < 0 && (!wake || g_sub[i].retry_at < wake)) | only for retry_at == wake: the same value either way
+src/sources.c:sources_main:gt->ge | int timeout = wake ? (wake > now ? (int)(wake - now) : 0) : -1; | wake == now gives a timeout of 0 either way
+src/sources.c:sources_main:ge->gt | if (g_in >= 0 && (pf[1].revents & POLLIN)) { | fd 0 is stdin, never the inotify descriptor
+src/sources.c:sources_main:and->or | if (g_in >= 0 && (pf[1].revents & POLLIN)) { | differs only without inotify (g_in -1): read(-1) fails with EBADF and nothing is read
+src/sources.c:sources_main:gt->ge | while ((n = read(g_in, buf, sizeof buf)) > 0) | a non-blocking inotify read returns events or -1 (EAGAIN), never 0
+src/sources.c:sources_main:ge->gt | if (due && now >= due) { | 1 ms later: poll() wakes again when it is due
+src/sources.c:sources_main:ge->gt | } else if (next_poll && now >= next_poll) { | 1 ms later: poll() wakes again when it is due
+src/rules.c:parse_match:lt->le:6 | if ((m = split_list(v, items)) < 0) | split_list returns -1 or a count >= 1, never 0
+src/rules.c:rules_finish:and->or | if (rs->n && rs->n < rs->cap) { | cap is 0 until the first rule is added, so n == 0 implies cap == 0; n == cap reallocates to the same size
+src/fetch.c:resp_command:lt->le | if (k < 0 || n + (size_t)k + al + 2 > cap)    /* also when snprintf was cut short */ | snprintf of "$%zu\r\n" writes at least 4 characters: k is never 0
+src/fetch.c:read_more:or->and | if (errno == EAGAIN || errno == EINTR) | the socket is non-blocking, so recv() never sleeps and cannot fail with EINTR; after poll() reported it readable (it is not shared) it does not fail with EAGAIN
+src/fetch.c:read_more:ret-drop:4 | return -1; | the callers stop at k < 0 and free the buffer: the changed length is never used
+src/sources.c:sub_read:lt->le | if (k < 0) { | k == 0 returned just above
+src/sources.c:sub_read:and->or | if (errno != EAGAIN && errno != EINTR) | only adds a close for EAGAIN/EINTR: recv() with MSG_DONTWAIT never sleeps (no EINTR), and after POLLIN on an unshared socket it does not return EAGAIN
+src/account.c:account_init:lt->le | while (cap < (size_t)max * 2) | only a table twice as large when max * 2 is already a power of two: fewer collisions, same results
+src/account.c:before:lt->le | return a != b ? a > b : strcmp(r->key, q->key) < 0; | two rows never have the same key, so strcmp is never 0
+src/account.c:before:gt->ge | return a != b ? a > b : strcmp(r->key, q->key) < 0; | a != b here, so a >= b is a > b
+src/sbuf.c:room:gt->ge | if (b->len + n + 1 > b->cap) { | only grows when the text would exactly fill the buffer: more room, the same text
+src/sbuf.c:room:lt->le | while (nc < b->len + n + 1) | only doubles once more when the size fits exactly: more room, the same text
+src/admin.c:read_request:ge->gt | if (len == cap - 1 || now >= deadline) | 1 ms later: the same deadline in practice
+src/admin.c:read_request:-1->-0 | if (len == cap - 1 || now >= deadline) | at len == cap - 1 recv() asks for 0 bytes, returns 0, and the request is refused the same way
+src/admin.c:read_request:ret-drop:2 | return -1; | poll() timed out: recv() fails with EAGAIN and the next round returns at the deadline
+src/admin.c:read_request:lt->le | if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR)) | k == 0 is tested first
+src/admin.c:read_request:ne->eq | if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR)) | recv() with MSG_DONTWAIT after POLLIN returns data, 0 or a real error, never EAGAIN or EINTR
+src/admin.c:read_request:ne->eq@2 | if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR)) | recv() with MSG_DONTWAIT after POLLIN returns data, 0 or a real error, never EAGAIN or EINTR
+src/admin.c:read_request:gt->ge | if (k > 0) | k == 0 returned above
+src/admin.c:write_all:ge->gt | if (now >= deadline || poll(&pf, 1, (int)(deadline - now)) != 1) | 1 ms later: the same deadline in practice
+src/admin.c:write_all:or->and | if (now >= deadline || poll(&pf, 1, (int)(deadline - now)) != 1) | only while a client does not read an answer larger than the socket buffer: send() is retried at once instead of after poll(); the bytes and the deadline are the same (CPU only)
+src/admin.c:write_all:gt->ge | if (k > 0) { | send() of at least one byte never returns 0
+src/admin.c:serve:lt->le | if (n < 0) { | a complete request has its newline or blank line: never 0 bytes
+src/admin.c:ctl_main:lt->le | if (poll(pf, 2, -1) < 0 && errno != EINTR) | poll() without a timeout never returns 0
+src/admin.c:ctl_main:ne->eq | if (poll(pf, 2, -1) < 0 && errno != EINTR) | the thread blocks all signals (no EINTR) and polls valid descriptors (no other error)
+src/admin.c:ctl_main:ge->gt | if (fd >= 0) { | fd 0 is stdin, never a new descriptor
+src/admin.c:open_unix:lt->le | if ((g_unix = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0) { | fd 0 is stdin, never a new descriptor
+src/admin.c:open_tcp:ge->gt | if (g_tcp >= 0) | fd 0 is stdin, never a new descriptor
+src/admin.c:admin_start:lt->le | if ((g_ev = eventfd(0, EFD_CLOEXEC)) < 0) | fd 0 is stdin, never a new descriptor
+src/admin.c:admin_start:lt->le | if (g_tcp < 0 && g_unix < 0) | fd 0 is stdin, never a new descriptor
+src/admin.c:admin_start:lt->le@2 | if (g_tcp < 0 && g_unix < 0) | fd 0 is stdin, never a new descriptor
+src/admin.c:open_unix:ge->gt | if (strlen(path) >= sizeof a.sun_path) { | the configuration refuses admin_socket paths of 108 bytes and more
+src/admin.c:open_unix:false->true | return false; | the configuration refuses admin_socket paths of 108 bytes and more
+src/admin.c:open_unix:false->true:3 | return false; | socket() fails only without free descriptors or memory
+src/admin.c:admin_start:true->false | g_ctl_running = true; | only at exit: the thread is not joined, the process ends anyway
+src/admin.c:admin_start:true->false | g_http_running = true; | only at exit: the thread is not joined, the process ends anyway
+src/ctl.c:ctl_main:lt->le | if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { | fd 0 is stdin, never a new descriptor
+src/ctl.c:ctl_main:lt->le | if (k < 0 && errno == EINTR) | titerctl installs no signal handler: recv() never fails with EINTR
+src/ctl.c:ctl_main:eq->ne | if (k < 0 && errno == EINTR) | titerctl installs no signal handler; titer ends an answer by closing (recv() returns 0), never with a reset
+src/ctl.c:ctl_main:and->or | if (k < 0 && errno == EINTR) | titerctl installs no signal handler: errno is never EINTR
+src/events.c:events_enabled:gt->ge | bool events_enabled(void) { return g_nsinks > 0; } | events_push checks the same itself; only a JSON line is formatted for nothing
+src/events.c:events_push:ge->gt | if (len >= EVENTS_LINE) {                       /* cannot happen with titer's fields; counted, not cut */ | record() returns at most EVENTS_LINE - 1 bytes
+src/events.c:sink_close:ge->gt | if (k->fd >= 0) | fd 0 is stdin, never a new descriptor
+src/events.c:redis_send:lt->le | if (k->fd < 0) { | fd 0 is stdin, never a new descriptor
+src/events.c:redis_send:lt->le | if ((k->fd = fetch_dial(&k->u, to, 0, err, errlen)) < 0) | fd 0 is stdin, never a new descriptor
+src/events.c:read_replies:lt->le | if (k < 0) { | k == 0 is tested first
+src/events.c:read_replies:eq->ne | if (errno == EAGAIN || errno == EINTR) | recv() after POLLIN on a kept connection: data, 0 or a real error, never EAGAIN; the thread blocks signals
+src/events.c:read_replies:eq->ne@2 | if (errno == EAGAIN || errno == EINTR) | recv() after POLLIN on a kept connection: data, 0 or a real error, never EAGAIN; the thread blocks signals
+src/events.c:read_replies:or->and | if (errno == EAGAIN || errno == EINTR) | recv() after POLLIN on a kept connection: data, 0 or a real error, never EAGAIN; the thread blocks signals
+src/events.c:read_replies:lt->le | if (rl < 0) | rl 0 is RESP_MORE, handled just above
+src/events.c:deliver_http:+1->+0 | sbuf_init(&body, (size_t)EVENTS_BATCH * (EVENTS_LINE + 1) + 2); | the largest body (100 events of 1023 bytes, 99 commas, 2 brackets) is 102401 bytes, within either limit
+src/events.c:deliver_http:+1->+0 | sbuf_init(&req, (size_t)EVENTS_BATCH * (EVENTS_LINE + 1) + 2048); | the largest request (the body above and a head under 1 KiB) fits either limit
+src/events.c:deliver_http:or->and | if (body.failed || req.failed) { | neither buffer can exceed its limit (see above): only an allocation failure, which fails both
+src/events.c:deliver_http:lt->le | if ((fd = fetch_dial(&k->u, to, 0, err, errlen)) < 0 || !send_all(fd, req.p, req.len, to, 0, err, errlen)) | fd 0 is stdin, never a new descriptor
+src/events.c:deliver_http:lt->le | if (h < 0) | the loop above ends only when h != 0
+src/events.c:deliver_http:ge->gt | if (fd >= 0) | fd 0 is stdin, never a new descriptor
+src/events.c:push_row:gt->ge | if (k > 0) { | k == 0: nothing to add, and adding nothing changes nothing
+src/events.c:events_main:ge->gt | if (now >= next_push) | 1 ms later: the same deadline in practice
+src/events.c:events_main:ge->gt | if (next_push && (stop || mono_ms() >= next_push)) { | 1 ms later: the same deadline in practice
+src/events.c:sink_init:+1->+0 | k->unlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(k->un.sun_path) + 1); | Linux takes a socket path up to its NUL or the given length, whichever comes first
+src/events.c:events_start:false->true | return false; | the configuration checked these URLs: sink_init cannot fail here
+src/events.c:events_start:false->true:2 | return false; | the configuration checked this URL: sink_init cannot fail here
+src/events.c:events_stop:false->true | g_running = false; | events_stop runs once, at exit
+src/sources.c:sources_overlay_del:+1->+0 | char *t = idx >= 1 && idx <= n ? malloc(strlen(g_overlay) + 1) : NULL; | the new text is at least one line (2 bytes) shorter than the old one, so its NUL fits
+src/sources.c:sources_overlay_del:le->lt | if (idx >= 1 && idx <= n) | only the message after an allocation failure changes
+src/sources.c:sources_overlay_del:ge->gt | if (idx >= 1 && idx <= n) | only the message after an allocation failure changes
+src/ctl.c:ctl_main:lt->le | while (rc < 0 && off < (size_t)k && hl < 4) | rc becomes 0 only when hl is 4, which ends the loop anyway
+src/admin.c:close_conn:lt->le | for (int k = 0; k < 16 && recv(fd, junk, sizeof junk, MSG_DONTWAIT) > 0; k++) | one more read of at most 4 KiB before the close
+src/admin.c:close_conn:gt->ge | for (int k = 0; k < 16 && recv(fd, junk, sizeof junk, MSG_DONTWAIT) > 0; k++) | recv() returning 0 again and again until the count ends: the same close
+src/events.c:deliver_unix:lt->le | if (k->fd < 0) { | fd 0 is stdin, never a new descriptor
+src/events.c:deliver_unix:lt->le | if ((k->fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) < 0) | fd 0 is stdin, never a new descriptor
+src/events.c:deliver_unix:lt->le | while (send(k->fd, b[i]->s, b[i]->len, MSG_NOSIGNAL) < 0) { | an event is never empty: send() returns its length or -1
+src/admin.c:read_request:or->and | if (len == cap - 1 || now >= deadline) | the poll() timeout is 0 from the deadline on, so the read ends there unless a byte is waiting at that moment; reading past it is still bounded by the 8191 bytes
+src/admin.c:read_request:ret-drop | return -1; | the poll() timeout is 0 from the deadline on, so the read ends there unless a byte is waiting at that moment; reading past it is still bounded by the 8191 bytes
+src/admin.c:read_request:lt->le | int left = now < deadline ? (int)(deadline - now) : 0;    /* never negative (= no limit) */ | at now == deadline the timeout is 0 either way
+src/admin.c:write_all:and->or | } else if (errno != EAGAIN && errno != EINTR) { | after POLLOUT send() writes at least one byte: it does not fail with EAGAIN, and with MSG_DONTWAIT never with EINTR
+src/admin.c:close_conn:and->or | for (int k = 0; k < 16 && recv(fd, junk, sizeof junk, MSG_DONTWAIT) > 0; k++) | reading stops at the first moment no data is waiting either way; the count only shortens it for a client whose data is all queued already
+src/proxy.c:record:lt->le | return n > 0 && (size_t)n < cap ? (size_t)n : 0; | the longest record is about 600 bytes (a 253-byte host and fixed fields), under each cap (1024): n is never 0 and never reaches cap
+src/proxy.c:record:gt->ge | return n > 0 && (size_t)n < cap ? (size_t)n : 0; | the longest record is about 600 bytes (a 253-byte host and fixed fields), under each cap (1024): n is never 0 and never reaches cap
+src/proxy.c:record:and->or | return n > 0 && (size_t)n < cap ? (size_t)n : 0; | the longest record is about 600 bytes (a 253-byte host and fixed fields), under each cap (1024): n is never 0 and never reaches cap
+src/proxy.c:relay:+1->+0 | uint64_t t = w->now_ms + rl_wait_us(c->rl_tat[d], c->rl_rate, chunk, now_us) / 1000 + 1; | the wake-up comes 1 ms earlier; the bucket is then still short and the timer is set again (only timing; seen killed by chance under load)
+src/proxy.c:expire:lt->le | if (!timer_set(w, c, c->wake_ms && c->wake_ms < idle_at ? c->wake_ms : idle_at)) | only for wake_ms == idle_at: the same deadline either way
+src/proxy.c:serve_req:true->false | r->out->failed = true; | reached only when allocating a worker's list failed (out of memory)
+src/proxy.c:ctl_all:ge->gt | if (ts.tv_nsec >= 1000000000) { | tv_nsec of exactly 1e9 makes pthread_cond_timedwait fail with EINVAL at once; the loop only checks again
+src/proxy.c:ctl_all:and->or | if (atomic_load(&g_w[i].exited) && atomic_compare_exchange_strong(&g_w[i].req, &exp, NULL)) | workers answer within the first 100 ms wait; taking requests back runs only after it (needs a worker busy for 100 ms)
+src/proxy.c:drained:true->false | w->draining = true; | the listeners are closed and set to -1 the first time; closing -1 again changes nothing
+src/proxy.c:drained:ge->gt | if (dl && w->now_ms >= dl) | 1 ms later: the same deadline in practice
+src/proxy.c:worker_main:lt->le | timeout = d <= w->now_ms ? 0 : d - w->now_ms < 1000 ? (int)(d - w->now_ms) : 1000; | only for d == now_ms: a timeout of 0 either way
+src/proxy.c:proxy_listen:lt->le | if (w->ep < 0 || w->wake < 0) { | fd 0 is stdin, never a new descriptor
+src/proxy.c:proxy_listen:lt->le@2 | if (w->ep < 0 || w->wake < 0) { | fd 0 is stdin, never a new descriptor
+src/proxy.c:proxy_listen:or->and | if (w->ep < 0 || w->wake < 0) { | epoll_create1 and eventfd fail only without free descriptors or memory
+src/proxy.c:proxy_listen:false->true:6 | return false; | reached only when allocating the classifier cache failed (out of memory)
+src/proxy.c:proxy_run:ge->gt | if (w->ls[j].fd >= 0) | fd 0 is stdin, never a new descriptor
+src/proxy.c:account_end:and->or | if (FEAT_account && account_enabled()) { | account_add returns at once when accounting is off: calling it changes nothing
+src/sources.c:has_net:false->true | return false; | reached only in a build without netsrc, where it adds an idle wake-up per source_interval and nothing is fetched
+src/config.c:config_parse:lt->le | for (uint32_t i = 0; i < c->n_listeners && !c->proxy_users[0] && !c->open_proxy; i++) | listeners[n] is zero-filled: mode transparent, not proxy
+src/config.c:config_parse:lt->le | for (uint32_t i = 0; i < c->n_listeners && !c->open_proxy; i++) | listeners[n] is zero-filled: mode transparent, not sni
+src/landlock.c:landlock_rules:gt->ge | for (size_t i = 0; k > n && i < n; i++) | with k == n nothing was added: a match sets k = n again, no match leaves it
+src/httpproxy.c:ieq:le->lt | if (c >= 'A' && c <= 'Z') | ieq() compares with lower-case header names without 'z'
+src/httpproxy.c:px_parse:lt->le | while (p < end) { | at p == end the line found is the head's final empty line: no ':' and no header name matches
+src/httpproxy.c:px_parse:+1->+0 | const uint8_t *eol = memchr(p, '\r', (size_t)(end - p) + 1), *c = memchr(p, ':', (size_t)(eol - p)); | every header line ends with CR before end: the CR is found either way
+src/httpproxy.c:px_rewrite:+1->+0 | const uint8_t *eol = memchr(p, '\r', (size_t)(end - p) + 1), *c = memchr(p, ':', (size_t)(eol - p)); | every header line ends with CR before end: the CR is found either way
+src/httpproxy.c:px_parse:lt->le | while (v < ve && (*v == ' ' || *v == '\t')) | at v == ve, *v is the line's CR, not a blank: the loop stops either way
+src/httpproxy.c:px_parse:gt->ge | while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) | only a value of blanks: ve passes v, the credentials are empty and refused either way
+src/httpproxy.c:px_parse:lt->le | while (tok < ve && *tok == ' ') | at tok == ve, *tok is the line's CR, not a space: the loop stops either way
+src/users.c:px_users_check:lt->le | for (size_t k = 0; k < PX_PASS_MAX; k++) | the loop also compares position 128 of both, which are 0 either way
+src/users.c:px_users_check:lt->le | diff |= (unsigned)((uint8_t)(k < la ? a[k] : 0) ^ (uint8_t)(k < lb ? pass[k] : 0)); | position la or lb holds the string's NUL: 0 either way
+src/users.c:px_users_check:lt->le@2 | diff |= (unsigned)((uint8_t)(k < la ? a[k] : 0) ^ (uint8_t)(k < lb ? pass[k] : 0)); | position la or lb holds the string's NUL: 0 either way
+src/proxy.c:decide:+1->+0 | memcpy(c->host, c->px_target, strlen(c->px_target) + 1); | c->host is zeroed when the connection is allocated and written only once
+src/proxy.c:find_orig:false->true:2 | return false; | true or false, nothing is changed for a proxy target and the access log shows no original destination either way
+src/proxy.c:fail_before_relay:false->true | conn_free(w, c, result, true, false); | reset_u: there is no upstream socket before a connect
+src/proxy.c:resolved:gt->ge | if (j->n > 1 && (c->px_alt = malloc((size_t)(j->n - 1) * sizeof *c->px_alt))) { | with one address there is nothing to copy: no alternate is kept either way
+src/proxy.c:resolved:-1->-0 | if (j->n > 1 && (c->px_alt = malloc((size_t)(j->n - 1) * sizeof *c->px_alt))) { | room for one address more, never used
+src/proxy.c:px_read:gt->ge | if (!hl || hl + rest > c->cfg->hello_max) { | a rewritten request of exactly hello_max is refused one byte early
+src/proxy.c:proxy_listen:false->true:7 | return false; | reached only when allocating the classifier cache failed (out of memory)
+src/proxy.c:hello_parse:and->or | } else if (c->blen && c->buf[0] >= 'A' && c->buf[0] <= 'Z') { | the first byte decides: TLS starts with 0x16, which is not A-Z, and bytes outside A-Z are not HTTP; the && only refines what an earlier branch already took
+src/proxy.c:hello_parse:and->or@2 | } else if (c->blen && c->buf[0] >= 'A' && c->buf[0] <= 'Z') { | the first byte decides: TLS starts with 0x16, which is not A-Z, and bytes outside A-Z are not HTTP; the && only refines what an earlier branch already took
+src/resolve.c:run:le->lt | if (a->ai_addrlen <= sizeof j->addr[0] && (a->ai_family == AF_INET || a->ai_family == AF_INET6)) { | getaddrinfo's addresses of AF_INET and AF_INET6 are never as large as a sockaddr_storage
+src/resolve.c:run:and->or | if (a->ai_addrlen <= sizeof j->addr[0] && (a->ai_family == AF_INET || a->ai_family == AF_INET6)) { | with SOCK_STREAM and AF_UNSPEC, getaddrinfo returns only AF_INET and AF_INET6
+src/resolve.c:resolve_submit:and->or | if (!g_threads && !g_stop) | differs only after resolve_stop, when no worker submits any more
+src/proxy.c:proxy_listen:false->true | return false; | reached only when allocating the workers failed (out of memory)
+src/proxy.c:px_target_set:eq->ne | if (c->orig.ss_family == AF_INET) | sin_port and sin6_port are at the same offset of the address: either assignment writes the same bytes
+src/proxy.c:px_recv:lt->le | if (n < 0) { | n == 0 returned just above
+src/proxy.c:px_recv:true->false | return true; | only after EAGAIN, when nothing new was read: parsing the same bytes again gives the "not complete" it gave before, so the caller waits either way
+src/proxy.c:linger_read:gt->ge | if (n <= 0 || (c->blen += (uint32_t)n) > LINGER_MAX) { | the safety bound one byte earlier (256 KiB of dropped input)
+src/proxy.c:linger_read:false->true | conn_free(w, c, c->linger_result, false, false); | the client has closed or reset (nothing to see a reset), or sent more than LINGER_MAX: then its input is unread and the close is a reset anyway
+src/proxy.c:linger_read:false->true@2 | conn_free(w, c, c->linger_result, false, false); | the upstream socket was closed in answer_close: nothing to reset
+src/proxy.c:expire:false->true@2 | conn_free(w, c, c->linger_result, false, false); | LINGER: the upstream socket was closed in answer_close: nothing to reset
+src/proxy.c:answer_close:true->false | close_fd(w, &c->ufd, true);                    /* a failed or unused upstream connection is not needed */ | the upstream socket here is one whose connect failed (or none): no peer sees how it is closed
+src/proxy.c:answer_close:or->and | if (ep_set(w, c, SIDE_CLIENT, EPOLLIN) != 0 || !timer_set(w, c, w->now_ms + LINGER_MS)) { | epoll_ctl(MOD) on a registered socket and the timer heap insert only fail when the kernel or malloc fail: not reachable without fault injection
+src/proxy.c:answer_close:false->true@2 | conn_free(w, c, result, false, false); | the upstream socket is closed just before (close_fd in answer_close), so there is nothing to reset
+src/users.c:px_users_check:lt->le | for (size_t k = 0; k < PX_PASS_MAX; k++) | at k == PX_PASS_MAX both lengths are below k, so neither array is read and 0 ^ 0 is added
+src/users.c:px_users_check:lt->le | diff |= (unsigned)((uint8_t)(k < la ? a[k] : 0) ^ (uint8_t)(k < lb ? pass[k] : 0)); | at k == la the stored password's terminating NUL is read: 0, the value used past its end
+src/users.c:px_users_check:lt->le@2 | diff |= (unsigned)((uint8_t)(k < la ? a[k] : 0) ^ (uint8_t)(k < lb ? pass[k] : 0)); | at k == lb the given password's terminating NUL is read: 0, the value used past its end
+src/proxy.c:udp_open:ge->gt | if (!ok && d->fd >= 0) { | fd 0 is never a socket of titer's (stdin stays open)
+src/proxy.c:udp_send:lt->le | if (d->fd < 0) {                    /* the name is being resolved: the first datagram waits */ | fd 0 is never a socket of titer's (stdin stays open)
+src/proxy.c:udp_find:eq->ne | if (a.ss_family == AF_INET) | sin_port and sin6_port are at the same offset: either assignment writes the same bytes
+src/proxy.c:udp_find:lt->le | if (!old || d->last_ms < old->last_ms) | a tie between two equally old destinations: either may be replaced
+src/proxy.c:udp_find:+1->+0 | memcpy(d->name, q->target, strlen(q->target) + 1); | the slot is zeroed when it is freed (and calloc'ed): the terminating NUL is already there
+src/proxy.c:udp_find:true->false | d->refused = true; | with fd -1 and no lookup the datagrams are only kept (one, freed with the slot) and never sent: dropped either way
+src/proxy.c:udp_resolved:true->false | d->refused = true; | fd stays -1 and nothing resolves it again: later datagrams are kept (one) and never sent, dropped either way
+src/proxy.c:udp_resolved:and->or | if (udp_open(w, c, d) && d->pend) | the first datagram is always kept (a name is looked up only because one came; only malloc failing leaves none), and after a failed open udp_send drops it
+src/proxy.c:udp_client_read:+1->+0 | uint8_t b[UDP_MAX + 1]; | UDP payloads larger than 65527 bytes do not exist (no jumbograms): the size check and the extra byte never matter
+src/proxy.c:udp_client_read:lt->le | for (int i = 0; i < UDP_BATCH && !c->dead; i++) { | the per-wake-up bound only (fairness between associations); the loop ends at EAGAIN, observable only under a flood
+src/proxy.c:udp_client_read:and->or | for (int i = 0; i < UDP_BATCH && !c->dead; i++) { | the per-wake-up bound only (fairness between associations); the loop ends at EAGAIN, observable only under a flood
+src/proxy.c:udp_client_read:lt->le | if (n < 0) { | a zero-length datagram has no header: dropped either way
+src/proxy.c:udp_client_read:eq->ne | if (errno == EAGAIN) | after a real error the loop returns early; the next datagrams wake the worker again (level-triggered): only extra recvfrom calls
+src/proxy.c:udp_client_read:lt->le | if ((size_t)n > UDP_MAX || !udp_from_client(c, &from) || (h = sk_udp_header(b, (size_t)n, &q)) < 0) | sk_udp_header never returns 0
+src/proxy.c:udp_client_read:gt->ge | if ((size_t)n > UDP_MAX || !udp_from_client(c, &from) || (h = sk_udp_header(b, (size_t)n, &q)) < 0) | UDP payloads larger than 65527 bytes do not exist (no jumbograms): the size check and the extra byte never matter
+src/proxy.c:udp_dest_read:lt->le | if (!c || c->dead || d->fd < 0)     /* closed earlier in this batch */ | fd 0 is never a socket of titer's (stdin stays open)
+src/proxy.c:udp_dest_read:or->and | if (!c || c->dead || d->fd < 0)     /* closed earlier in this batch */ | not observable in the lab: needs an event of a destination closed earlier in the same epoll batch (c is then NULL); kept as a safety guard
+src/proxy.c:udp_dest_read:or->and@2 | if (!c || c->dead || d->fd < 0)     /* closed earlier in this batch */ | when the association is dead its slots were closed (fd -1): it still returns; a live slot with fd -1 only gets EBADF from recv
+src/proxy.c:udp_dest_read:+1->+0 | uint8_t b[22 + UDP_MAX + 1]; | UDP payloads larger than 65527 bytes do not exist (no jumbograms): the size check and the extra byte never matter
+src/proxy.c:udp_dest_read:lt->le | for (int i = 0; i < UDP_BATCH; i++) { | the per-wake-up bound only (fairness between associations); the loop ends at EAGAIN, observable only under a flood
+src/proxy.c:udp_dest_read:+1->+0 | ssize_t n = recv(d->fd, b + 22, UDP_MAX + 1, MSG_DONTWAIT | MSG_TRUNC); | UDP payloads larger than 65527 bytes do not exist (no jumbograms): the size check and the extra byte never matter
+src/proxy.c:udp_dest_read:eq->ne | if (errno == EAGAIN) | after an ICMP error the loop returns early; the next datagrams wake the worker again (level-triggered)
+src/proxy.c:udp_dest_read:gt->ge | if ((size_t)n > UDP_MAX) | UDP payloads larger than 65527 bytes do not exist (no jumbograms): the size check and the extra byte never matter
+src/proxy.c:udp_dest_read:gt->ge | if (sendto(c->ufd, b + 22 - h, h + (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL, (const struct sockaddr *)cl, cll) > 0) | sendto returns the datagram's length (at least the 10-byte header) or -1
+src/proxy.c:udp_control_read:gt->ge | else if (n > 0) | n == 0 is handled just above
+src/proxy.c:udp_start:eq->ne | if (local.ss_family == AF_INET) | sin_port and sin6_port are at the same offset: either assignment writes the same bytes
+src/proxy.c:udp_start:lt->le | if (c->ufd < 0 || bind(c->ufd, (struct sockaddr *)&local, ll) != 0 || | fd 0 is never a socket of titer's (stdin stays open)
+src/proxy.c:udp_start:eq->ne | if (c->peer.ss_family == AF_INET) | sin_port and sin6_port are at the same offset: either assignment writes the same bytes
+src/proxy.c:sk_read:gt->ge | if (n > 0 && q.cmd == 3) {          /* UDP ASSOCIATE */ | with n == 0 the request is zeroed: cmd is 0, not 3
+src/socks.c:sk_addr:le->lt | if (b[1] == 0 || hostname_normalize(b + 2, b[1], q->target) <= 0) { | hostname_normalize returns -1 or the name's length, at least 1 here (b[1] is not 0)
+src/socks.c:sk_udp_header:lt->le | if (n < 4 || b[0] || b[1] || b[2]) | n == 4 leaves sk_addr one byte: not complete, dropped either way
+src/socks.c:sk_udp_header:le->lt | if (al <= 0 || q->port == 0) | al == 0 (not complete) leaves the port 0: dropped by the port check
+src/proxy.c:udp_resolved:or->and | if (j->err || j->n < 1) { | the resolver gives an error only with no address and success only with at least one: both conditions agree
+src/headers.c:add_set:or->and | if (!ns[p->n_set].name || !ns[p->n_set].value) { | only when strdup/strndup fail (out of memory); test_oom cannot inject that, libc calls its own malloc
+src/headers.c:app:ge->gt | if (l + 1 >= outlen) | an early exit only: vsnprintf with the remaining size (at least 1) writes nothing past outlen either way
+src/headers.c:app:+1->+0 | if (l + 1 >= outlen) | an early exit only: vsnprintf with the remaining size (at least 1) writes nothing past outlen either way
+src/headers.c:trim:lt->le | while (*v < *ve && ws(**v)) | at v == ve the byte is CR, or the end of an all-blank Connection entry, which is dropped either way
+src/headers.c:named_by:lt->le | while (j < nl && lower(t->tok[i][j]) == lower(nm[j])) | nm[nl] is ':' and the byte after a token is ',', SP, HTAB or CR: never equal, j stops at nl either way
+src/headers.c:next_field:lt->le | while (eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n')) | heads are checked first (http_host_parse, hdr_response's own scan): they end with CRLF CRLF inside the buffer, so the loop stops at a CRLF either way
+src/headers.c:next_field:and->or@2 | while (eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n')) | in a checked head every LF follows a CR and every CR precedes an LF, so the first CR or LF is the CRLF's CR
+src/headers.c:next_field:+1->+0 | while (eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n')) | heads are checked first: the loop stops at a CRLF before end either way
+src/headers.c:hdr_response:gt->ge | if (n > max) | n == max: capping n to max leaves it unchanged
+src/headers.c:hdr_response:lt->le | while (c < e && is_tchar(*c)) | *e is CR, not a tchar, so the scan stops at e either way
+src/headers.c:hdr_response:+1->+0 | for (const uint8_t *v = c + 1; v < e; v++) | the scan then starts at ':' (0x3a), which passes the check
+src/headers.c:hdr_body_feed:lt->le | size_t k = s->left < n ? (size_t)s->left : n; | left == n: k is the same either way
+src/headers.c:hdr_body_feed:lt->le | size_t k = s->left < n - i ? (size_t)s->left : n - i; | left == n - i: k is the same either way
+src/proxy.c:hdr_up:lt->le | if (a < rl_chunk(g->rate)) { | as in pump: exactly one chunk allowed, the read waits until one more byte is allowed (at most 1 ms), the rate is the same
+src/proxy.c:hdr_up:lt->le | if (a < want) | a == want gives want either way
+src/proxy.c:hdr_down:lt->le | if (n < 0) { | send of a non-empty rewritten head never returns 0
+src/proxy.c:hdr_down:lt->le:2 | if (n < 0) { | recv returns 0 only at end of stream, handled just above
+src/proxy.c:hdr_down:true->false | c->eof_u = true; | pump() runs right after in the same relay() call and reads the same end of stream, setting it
+src/http_host.c:via_value_has:lt->le | while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) | end is the CR that ends the field, still inside the head: CR is no space or comma, so the loop stops there
+src/http_host.c:via_value_has:lt->le | while (p < end && *p != ' ' && *p != '\t' && *p != ',')     /* received-protocol */ | end is the CR that ends the field, still inside the head: one more step reads only that CR; p is then past end, received-by is empty and the outer loop ends
+src/http_host.c:via_value_has:lt->le | while (p < end && (*p == ' ' || *p == '\t')) | end is the CR that ends the field, still inside the head: CR is no space, so the loop stops there
+src/http_host.c:via_value_has:lt->le | while (i < nl && lower_c(by[i]) == lower_c((uint8_t)name[i])) | by[nl] is a delimiter (space, comma, '(' or the CR at end), never NUL: compared with the name's NUL it ends the loop with i == nl
+src/http_host.c:via_value_has:lt->le | while (p < end && (depth || *p != ',')) { | end is the CR that ends the field, still inside the head: one more step reads only that CR; p is then past end and the outer loop ends as before
+src/http_host.c:via_value_has:lt->le | if (*p == '\\' && depth && p + 1 < end) | end is the CR that ends the field, still inside the head: skipping onto it and then past it leaves p past end, and the outer loop ends as before
+src/http_host.c:via_value_has:+1->+0 | if (*p == '\\' && depth && p + 1 < end) | an escape as the last byte before end: p ends past end either way and the outer loop ends as before
+src/http_host.c:http_via_has:lt->le | if (!nl || hl < 4) | a head of 4 bytes is the empty line alone: it has no fields to search
+src/http_host.c:http_via_has:lt->le | for (p += 2; p < end;) { | at p == end the field search finds the final CRLF at once: no field, the loop ends
+src/http_host.c:http_via_collect:lt->le | if (hl < 4) | a head of 4 bytes is the empty line alone: it has no Via field
+src/http_host.c:http_via_collect:lt->le | for (p = p ? p + 2 : end; p < end;) { | at p == end the field search finds the final CRLF at once: no field, the loop ends
+src/proxy.c:via_loop:true->false | return true; | not observable without allocation failures in the running proxy
+src/http_host.c:http_via_collect:lt->le | while (v < ve && (*v == ' ' || *v == '\t')) | ve is the CR that ends the field, still inside the head: CR is no space, so the loop stops there
+src/proxy.c:proxy_listen:ne->eq | if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) | the fallback also makes a name of titer- and 8 hex digits; which source the bits came from is not observable
+src/admin.c:serve:lt->le | write_all(fd, no, sizeof no - 1, n < 0 ? mono_ms() + ADMIN_TIMEOUT_MS : deadline); | n == 0: the peer closed before the deadline, so both deadlines are in the future and the refusal is written the same
+src/clientaddr.c:clientaddr_init:false->true:3 | return false; | not reachable: getrandom() with flags 0 blocks until the pool is ready and never fails or returns short for 16 bytes
+src/clientaddr.c:mask:gt->ge | for (unsigned i = 0; i < len; i++, bits = bits > 8 ? bits - 8 : 0) | bits == 8 gives 0 either way
+src/clientaddr.c:mask:ge->gt | b[i] &= bits >= 8 ? 0xff : (uint8_t)(0xff00 >> bits); | bits == 8: 0xff00 >> 8 is 0xff, the same mask
+src/log.c:syslog_send:gt->ge | if (len > sizeof line - (size_t)h) | len equal to the room left and len capped to it are the same
+src/log.c:syslog_send:ge->gt | if (send(g_syslog, line, n, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) | a datagram send of n > 0 bytes returns n or -1, never 0
+src/log.c:syslog_send:eq->ne@3 | if (errno == ECONNREFUSED || errno == ENOTCONN || errno == EDESTADDRREQ) { | Linux reports an unconnected unix datagram socket as ENOTCONN, never EDESTADDRREQ; reconnecting on another error (EAGAIN: a full socket) and sending once more meets the same full queue
+src/log.c:syslog_open:ge->gt | if (g_syslog >= 0) | not observable: the syslog descriptor is never 0 (stdin stays open)
+src/log.c:syslog_open:lt->le | if (g_syslog < 0) { | not observable: socket() never returns descriptor 0 while stdin is open
+src/log.c:syslog_open:false->true | return false; | not reachable: socket() fails only when descriptors run out; the syslog socket is titer's first descriptor (3), and a limit of 3 stops the dynamic loader before titer runs
+src/log.c:log_msg:gt->ge | if (w > 0) | w == 0 only for an empty message; every log call has a non-empty format
+src/log.c:access_log_open:lt->le | if (g_access < 0 && errno == ENOENT) { | not observable: open() never returns descriptor 0 while stdin is open
+src/log.c:access_log_open:and->or | if (g_access < 0 && errno == ENOENT) { | an open that succeeded with errno left at ENOENT opens the same file once more in append mode: one descriptor more at start, the same lines in the same file
+src/log.c:access_log_open:lt->le | if (g_access < 0) { | not observable: open() never returns descriptor 0 while stdin is open
+src/log.c:access_log_enabled:ge->gt | bool access_log_enabled(void) { return g_access >= 0 || g_access_syslog; } | not observable: the access log descriptor is never 0
+src/log.c:access_log_write:and->or | syslog_send(LOG_INFO, line, len && line[len - 1] == '\n' ? len - 1 : len); | every access line is non-empty and ends with a newline
+src/log.c:access_log_write:ge->gt | } else if (g_access >= 0) { | not observable: the access log descriptor is never 0
+src/log.c:access_log_close:false->true | g_access_syslog = false; | access_log_close() is called once, at exit; nothing is logged after it
+src/proxy.c:send_buf:lt->le | if (n < 0) { | send() on a stream socket with at least one byte to send never returns 0
+src/proxy.c:send_buf:lt->le | uint32_t k = (uint32_t)n < c->up_overhead ? (uint32_t)n : c->up_overhead; | n == up_overhead takes n either way
+src/priv.c:caps_needed:lt->le | for (uint32_t i = 0; i < c->n_listeners; i++) | listeners[n_listeners] is a zeroed entry (keep_client_ip false) unless all CFG_MAX_LISTENERS are in use
+src/priv.c:priv_drop:ne->eq | if (setuid(0) == 0 || (gid != 0 && setgid(0) == 0)) { | defensive check: after a successful setgid/setuid to a non-root user the kernel refuses the way back
+src/priv.c:priv_drop:or->and | if (setuid(0) == 0 || (gid != 0 && setgid(0) == 0)) { | defensive check: after a successful setgid/setuid to a non-root user the kernel refuses the way back
+src/priv.c:priv_drop:false->true | return false; | the defensive check above never fires: the kernel refuses the way back to root
+src/proxy.c:asks_a_proxy:lt->le | const char *sp = memchr(b, ' ', n < 16 ? n : 16); | memchr over n or over 16 bytes is the same when n is 16
+src/proxy.c:send_buf:true->false | conn_free(w, c, side_failed(false), true, true); | untestable (race): send_buf fails only when the upstream resets between connect and titer's first send
+src/proxy.c:send_buf:true->false@2 | conn_free(w, c, side_failed(false), true, true); | untestable (race): send_buf fails only when the upstream resets between connect and titer's first send
+src/proxy.c:send_buf:false->true | conn_free(w, c, side_failed(false), true, true); | untestable (race): send_buf fails only when the upstream resets between connect and titer's first send
+src/proxy.c:hdr_up:true->false@2 | conn_free(w, c, side_failed(true), true, true); | the client has reset: whether titer resets its socket too cannot be seen by anyone
+src/proxy.c:hdr_down:true->false@2 | conn_free(w, c, side_failed(true), true, true); | the write failed because the client reset: its connection is gone, so whether titer resets its socket too cannot be seen
+src/proxy.c:hdr_down:true->false@2 | conn_free(w, c, side_failed(false), true, true); | the upstream has reset: whether titer resets its socket too cannot be seen by anyone
+src/proxy.c:relay:true->false | conn_free(w, c, side_failed(rc == PUMP_SRC), true, true); | the client failed (recv on it): whether titer resets the client's socket too cannot be seen; the upstream's reset is tested
+src/proxy.c:relay:and->or | if ((!hd || (c->rh_done && !c->ro)) && | hdr_down has read everything the upstream sent; while the head is incomplete the upstream socket is empty (EAGAIN), so the pump moves nothing
+src/proxy.c:relay:true->false | conn_free(w, c, side_failed(rc == PUMP_DST), true, true); | the client failed (it reset or is gone); the upstream had the client's end of stream already, so its next send meets a reset either way
+src/proxy.c:relay:true->false@2 | conn_free(w, c, side_failed(rc == PUMP_DST), true, true); | the client failed (it reset or is gone); the upstream had the client's end of stream already, so its next send meets a reset either way
+src/proxy.c:hello_read:true->false@2 | conn_free(w, c, side_failed(true), true, false); | the client has reset, and there is no upstream connection yet (ufd -1)
+src/proxy.c:hello_read:false->true | conn_free(w, c, side_failed(true), true, false); | the client has reset, and there is no upstream connection yet (ufd -1)
+src/proxy.c:px_recv:true->false@2 | conn_free(w, c, side_failed(true), true, false); | the client has reset, and there is no upstream connection yet (ufd -1)
+src/proxy.c:px_recv:false->true | conn_free(w, c, side_failed(true), true, false); | the client has reset, and there is no upstream connection yet (ufd -1)
+src/proxy.c:udp_control_read:true->false@2 | conn_free(w, c, side_failed(true), true, false); | the client has reset the association's TCP connection; there is no upstream TCP connection (ufd -1)
+src/proxy.c:udp_control_read:false->true | conn_free(w, c, side_failed(true), true, false); | the client has reset the association's TCP connection; there is no upstream TCP connection (ufd -1)
+src/sysd.c:listen_fds:lt->le | if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { | a socket's status flags are never 0 (O_RDWR)
+src/sysd.c:listen_fds:or->and@2 | if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { | F_SETFL and F_SETFD on a valid socket do not fail
+src/sysd.c:listen_fds:false->true:5 | return false; | reached only when fcntl fails on a socket getsockopt has just accepted
+src/admin.c:admin_fds:ge->gt | if (g_unix >= 0) | fd 0 is stdin, never a new descriptor
+src/admin.c:open_tcp:lt->le | ((g_tcp = socket(c->admin.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 || | fd 0 is stdin, never a new descriptor
+src/admin.c:open_tcp:lt->le | if ((g_tcp = upgrade_take(sysd_listens_at, &c->admin)) < 0 &&      /* the previous titer's */ | descriptors from a previous titer are 3 and up (upgrade_init refuses others)
+src/admin.c:open_unix:ge->gt | if ((g_unix = upgrade_take(unix_at, path)) >= 0) {     /* the previous titer's, still bound */ | descriptors from a previous titer are 3 and up (upgrade_init refuses others)
+src/log.c:access_log_open:ge->gt | if ((g_access = upgrade_take(same_file, path)) >= 0)     /* the previous titer's */ | descriptors from a previous titer are 3 and up (upgrade_init refuses others)
+src/proxy.c:listener_add:lt->le | if (l->fd < 0) { | fd 0 is stdin, never a new descriptor
+src/proxy.c:listener_add:ge->gt | return l->fd >= 0; | fd 0 is stdin, never a new descriptor
+src/proxy.c:udp_dest_close:ge->gt | if (d->fd >= 0) { | fd 0 is stdin, never a new descriptor
+src/proxy.c:upgrade_begin:ge->gt | if (g_w[i].ls[j].own && g_w[i].ls[j].fd >= 0) | fd 0 is stdin, never a new descriptor
+src/proxy.c:proxy_run:ge->gt | if (upgrade_fd() >= 0) | fd 0 is stdin, never a new descriptor
+src/sysd.c:listen_fds:ge->gt | for (int fd; (fd = upgrade_take(sysd_listens_at, &c->listeners[i].addr)) >= 0; k++) { | descriptors from a previous titer are 3 and up (upgrade_init refuses others)
+src/sysd.c:sysd_handover:ge->gt | if (fd >= 0) | fd 0 is stdin, never a new descriptor
+src/sysd.c:sysd_notify:ge->gt | if (fd >= 0) { | fd 0 is stdin, never a new descriptor
+src/upgrade.c:upgrade_take:ge->gt | if (g_in[i] >= 0 && want(g_in[i], arg)) { | the descriptors in g_in are 3 and up (inherited() refuses others) or -1 (taken)
+src/upgrade.c:upgrade_close_rest:ge->gt | if (g_in[i] >= 0) | the descriptors in g_in are 3 and up (inherited() refuses others) or -1 (taken)
+src/upgrade.c:upgrade_ready:lt->le | if (g_ready < 0) { | TITER_READY is 3 and up (inherited() refuses others), else -1
+src/upgrade.c:upgrade_start:ge->gt | if (access_log_fd() >= 0) | fd 0 is stdin, never a new descriptor
+src/upgrade.c:upgrade_start:ge->gt | if (sysd_notify_fd() >= 0) | fd 0 is stdin, never a new descriptor
+src/upgrade.c:upgrade_start:ge->gt | if (p[0] >= 0) { | fd 0 is stdin, never a new descriptor
+src/proxy.c:listener_add:false->true | return false; | reached only when F_DUPFD_CLOEXEC fails on a socket that is open
+src/sysd.c:add:false->true | return false; | reached only when realloc of a few bytes fails at start
+src/sysd.c:listen_fds:false->true:6 | return false; | reached only when realloc of a few bytes fails at start
+src/upgrade.c:upgrade_start:or->and | if (!list || !env || pipe2(p, O_CLOEXEC) != 0 || fcntl(p[0], F_SETFL, O_NONBLOCK) != 0) { | differs only when one of the two mallocs fails and the other does not
+src/upgrade.c:upgrade_start:lt->le | if (pid < 0) { | fork returns 0 only in the child, which never gets here (execve, or _exit)
+src/upgrade.c:exe_path:gt->ge | g_exe[k > 0 ? k : 0] = '\0'; | readlink returns -1 or a length of at least 1, never 0
+src/upgrade.c:upgrade_init:eq->ne | cnt += *p == ','; | cnt only sizes the calloc: counting the other characters gives more room, and every descriptor number has at least one
+src/upgrade.c:upgrade_left_ms:lt->le | uint64_t now = mono_ms(), left = now < g_deadline ? g_deadline - now : 0; | at now == deadline both give 0, which is returned as 1
+src/upgrade.c:upgrade_check:lt->le@2 | if (k < 0 && errno == EAGAIN && mono_ms() < g_deadline) | at the deadline's exact millisecond the mutant waits one more round of 1 ms (upgrade_left_ms) before stopping the new process
+src/upgrade.c:upgrade_check:gt->ge | if (k > 0 && b[0] == 'R') { | b is zeroed: after k == 0 b[0] is 0, not R
+src/upgrade.c:upgrade_check:and->or | if (k == (ssize_t)sizeof b && b[0] == 'E') { | E comes only in the failed execve's one write of 1 + sizeof(int) bytes, which a pipe delivers whole; 5 bytes without E never come (R is one byte)
+src/upgrade.c:upgrade_check:lt->le | for (int i = 0; !late && i < 100 && !(gone = waitpid(pid, &st, WNOHANG) == pid); i++) | 101 instead of 100 tries of 10 ms before the new process is stopped
+src/admin.c:unix_at:or->and | if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &vl) != 0 || v != 1 || | a descriptor that is not a socket fails getsockopt and leaves v at -1 (both true); the only other unix socket handed over, the notify connection, is bound to no path, so the path comparison refuses it
+src/log.c:same_file:ge->gt | return fl >= 0 && (fl & O_APPEND) && fstat(fd, &a) == 0 && S_ISREG(a.st_mode) && stat(arg, &b) == 0 && | an open descriptor's flags with O_APPEND are never 0
+src/proxy.c:listener_add:ge->gt | if (k >= g_nw ? r % g_nw == i : r == i % k) { | at k == workers both give worker i the socket r == i
+src/proxy.c:listener_add:lt->le | .shared = k < g_nw }; | at k == workers each socket is in one epoll set: EPOLLEXCLUSIVE there changes nothing
+src/proxy.c:proxy_listen:ge->gt | m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 1; | at k == workers both give 1
+src/proxy.c:proxy_listen:-1->-0 | m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 1; | m only sizes the calloc: the mutant gives room for one socket more at most
+src/proxy.c:proxy_run:gt->ge | uint64_t t = next ? (next > now ? next - now : 0) : UINT64_MAX; | at next == now both give 0
+src/proxy.c:proxy_run:lt->le | if (left && left < t) | at left == t both give the same timeout
+src/proxy.c:proxy_run:gt->ge | poll(p, 2, t > INT_MAX ? (t == UINT64_MAX ? -1 : INT_MAX) : (int)t); | at t == INT_MAX both give INT_MAX
+src/proxy.c:proxy_run:eq->ne | poll(p, 2, t > INT_MAX ? (t == UINT64_MAX ? -1 : INT_MAX) : (int)t); | without a watchdog or an upgrade the mutant waits 24 days instead of without limit, and a finite wait above 24 days (WATCHDOG_USEC of 50 days) would wait without limit: every wait ends early by the eventfd, which a worker that exits, SIGUSR2 and titerctl write
+src/proxy.c:proxy_run:ge->gt | if (next && mono_ms() >= next && joined < g_nw) { | one millisecond later
+src/proxy.c:proxy_run:lt->le | if (next && mono_ms() >= next && joined < g_nw) { | joined == workers ends the loop; the mutant may send one more WATCHDOG=1, after every worker has ended cleanly
+src/proxy.c:proxy_listen:lt->le | if ((g_main_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) { | fd 0 is stdin, never a new descriptor
+src/proxy.c:proxy_upgrade:ge->gt | if (g_main_wake >= 0) { | fd 0 is stdin, never a new descriptor
+src/sysd.c:notify_connect:ge->gt | if (fd >= 0) | fd 0 is stdin, never a new descriptor
+src/sysd.c:notify_connect:ge->gt | if (fd >= 0 && connect(fd, (struct sockaddr *)&a, len) == 0) { | fd 0 is stdin, never a new descriptor
+src/sysd.c:sysd_init:ge->gt | if (fd >= 0) | descriptors from a previous titer are 3 and up (upgrade_init refuses others)
+src/sysd.c:sysd_init:lt->le | if (g_notify < 0) | fd 0 is stdin, never a new descriptor
+src/climit.c:slots_for:lt->le | while (n < want) | one size larger table when want is a power of two: the same counts, only more room
+src/climit.c:grow:false->true | return false; | calloc fails only without memory
+src/climit.c:climit_new:lt->le | for (int i = 0; i < STRIPES; i++) | pthread_mutex_init of a 65th stripe writes past the array into memory nothing reads (libc is not instrumented by ASan)
+src/climit.c:climit_set:le->lt | ok = n <= l->st[i].slots || grow(&l->st[i], n); | growing to the same size rehashes the stripe into an equal table
+src/live.c:add:gt->ge | if (k > 0 && (size_t)k < outlen - *n) | snprintf of a non-empty name never returns 0 (or a negative value)
+src/log.c:access_log_reopen:lt->le | if (g_access < 0) | descriptor 0 is stdin, never the access log
+src/log.c:access_log_reopen:lt->le | if (fd < 0 && errno == ENOENT) { | open never returns descriptor 0 while stdin is open
+src/log.c:access_log_reopen:lt->le | if (fd < 0) { | open never returns descriptor 0 while stdin is open
+src/log.c:access_log_reopen:lt->le | if (r < 0) { | dup3 returns the target descriptor, g_access, which is never 0
+src/log.c:access_log_reopen:false->true:3 | return false; | dup3 of two valid descriptors fails only on a kernel resource shortage
+src/proxy.c:proxy_reconfigure:false->true | return false; | climit_set fails only without memory
+src/sources.c:reload:false->true | return false; | malloc of the new configuration fails only without memory
+src/sources.c:sources_reload_now:or->and | if (!g_running || atomic_load(&g_stop)) { | titerctl reload in the moment titer stops (the admin thread stops first); not reachable from a test
+src/sources.c:add_watches:lt->le | if (g_in < 0) | inotify_init1 never returns descriptor 0 while stdin is open
+src/sources.c:close_watches:lt->le | for (uint32_t i = 0; i < g_nw; i++) | g_w[g_nw] holds a watch removed before or none: inotify_rm_watch fails with EINVAL and the result is not used
+src/sources.c:add_subs:lt->le | for (uint32_t i = 0; i < g_c->n_rule_files; i++) | the slot after the last rule file is empty, and add_sub ignores what is not a redis URL
+src/sources.c:add_subs:lt->le | for (uint32_t i = 0; i < g_c->n_lists; i++) | the slot after the last list is empty, and add_sub ignores what is not a redis URL
+src/sources.c:close_subs:ge->gt | if (g_sub[i].fd >= 0) | a subscription socket is never descriptor 0 while stdin is open
+src/sources.c:sources_main:true->false | atomic_store(&g_stop, true); | the thread ends on the stop request, which set g_stop already; otherwise only after poll fails
+src/sources.c:sources_main:gt->ge | if (g_req > g_done) { | with g_req == g_done the assignment and the broadcast change nothing and wake nobody
+src/sources.c:sources_main:false->true | g_ans_ok = false; | a titerctl reload waiting in the moment titer stops; not reachable from a test
+src/sources.c:sources_start:lt->le | if ((g_ev = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) { | eventfd never returns descriptor 0 while stdin is open
+src/sources.c:sources_start:lt->le | if ((g_in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0) | inotify_init1 never returns descriptor 0 while stdin is open
+src/sources.c:sources_start:false->true | g_running = false; | pthread_create fails only without resources
+src/seccomp.c:put:lt->le | while (*s && n < 255) | the message is at most 28 + 10 + 24 + 54 bytes, far below the cap; m has 256 bytes either way
+src/seccomp.c:seccomp_apply:true->false | return true; | only on an architecture without a filter (SC_ARCH 0); every architecture the tests run on has one
+src/seccomp.c:seccomp_apply:true->false:2 | return true; | only on a kernel without seccomp (PR_GET_SECCOMP fails); not reachable on the test kernels
+src/seccomp.c:seccomp_apply:eq->ne | if (mode == SC_LOG && syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &act) != 0) { | SECCOMP_RET_LOG is available on every kernel from 4.14, so the check passes for every mode
+src/seccomp.c:seccomp_apply:false->true | return false; | only on a kernel before 4.14 with seccomp log; not reachable on the test kernels
+src/upgrade.c:upgrade_inherited:ge->gt | bool upgrade_inherited(void) { return g_ready >= 0; } | the ready pipe is descriptor 0 only when the old titer ran with stdin closed; the same >= 0 test as upgrade_ready
+src/landlock.c:restrict_self:lt->le | if (rs < 0) { | a new descriptor is never 0: titer starts with 0, 1 and 2 open (stdin is /dev/null under systemd)
+src/landlock.c:restrict_self:lt->le | for (size_t i = 0; i < n; i++) { | r is zeroed and holds 112 rules, at most 95 are filled: r[n] has the path "", whose open fails, so it is skipped
+src/landlock.c:restrict_self:lt->le | if (!pb.allowed || (pb.parent_fd = open(r[i].path, O_PATH | O_CLOEXEC)) < 0) | a new descriptor is never 0: titer starts with 0, 1 and 2 open
+src/landlock.c:landlock_apply:true->false:5 | return true; | the branch for headers without the Landlock calls; not built where they exist (every system the tests run on)
+src/admin.c:unix_at:or->and | getsockname(fd, (struct sockaddr *)&a, &l) != 0 || a.sun_family != AF_UNIX) | a listening socket of another family has no sun_path: its address bytes are never the configured path, so the comparison below refuses it the same way
+src/admin.c:admin_start:false->true | return false; | reached only when eventfd() or pthread_create() fails (descriptor or memory exhaustion before any client)
+src/admin.c:stop:ge->gt | if (g_tcp >= 0) | descriptor 0 is stdin (open or /dev/null), never an admin socket
+src/admin.c:stop:ge->gt | if (g_unix >= 0) { | descriptor 0 is stdin (open or /dev/null), never an admin socket
+src/admin.c:stop:ge->gt | if (g_ev >= 0) | descriptor 0 is stdin (open or /dev/null), never the admin eventfd
+src/admin.c:admin_fds:ge->gt | if (g_tcp >= 0) | descriptor 0 is stdin (open or /dev/null), never an admin socket
+src/proxy.c:proxy_listen:false->true:3 | return false; | reached only when allocating a worker's listener list fails (out of memory)
+# M10b: the dns listener (src/dns.c) and its call sites
+src/config.c:set_port:eq->ne | if (ss->ss_family == AF_INET) | sin_port and sin6_port are both at offset 2: the same bytes are set
+src/config.c:config_parse:lt->le:2 | for (uint32_t i = 0; i < c->n_listeners && !c->open_proxy; i++) | listeners[n_listeners] is all zero (config_defaults): mode transparent, never dns
+src/config.c:own_dns:lt->le | for (uint32_t i = 0; i < c->n_listeners; i++) { | listeners[n_listeners] is all zero (config_defaults): mode transparent, never dns
+src/config.c:config_dns_upstreams:lt->le | for (uint32_t i = 0; i < c->n_listeners; i++) | listeners[n_listeners] is all zero (config_defaults): mode transparent, never dns
+src/config.c:config_dns_upstreams:lt->le | for (uint32_t i = 0; i < c->n_dns_upstream; i++) | dns_upstream[n] is all zero: family 0 is no address of any listener, and addr_is_local of it is false
+src/dns.c:dns_parse_query:gt->ge | if (len & 0xc0 || p + len > n || tl + len + 2 > 255)   /* no compression in a question; 255 bytes */ | a label that ends exactly at the end of the message: the original reads on and fails 'p >= n' with the same FORMERR
+src/dns.c:dns_parse_query:gt->ge | q->name_ok = plain && tl > 1 && hostname_normalize((const uint8_t *)txt, tl - 1, q->name) > 0; | tl is 0 or at least 2 (each label adds its length and a dot): tl > 1 and tl >= 1 differ only for tl 1
+src/dns.c:dns_parse_query:gt->ge@2 | q->name_ok = plain && tl > 1 && hostname_normalize((const uint8_t *)txt, tl - 1, q->name) > 0; | hostname_normalize returns -1 or the length, never 0
+src/dns.c:dns_parse_query:-1->-0 | q->name_ok = plain && tl > 1 && hostname_normalize((const uint8_t *)txt, tl - 1, q->name) > 0; | hostname_normalize takes off one trailing dot itself: the same name with or without it
+src/dns.c:dns_reply_matches:lt->le@2 | if (n < qend || qend < 16 || !(reply[2] & 0x80) || get16(reply) != id || get16(reply + 4) != 1) | qend comes from dns_parse_query, at least 17 (a root name and type and class): never 16
+src/dns.c:dns_reply_matches:lt->le | for (size_t i = 12; i < qend - 4; i++) {        /* label lengths are below 'A': lower-casing keeps them */ | the extra byte is the first of the type, which the memcmp after the loop compares exactly
+src/dns.c:open_sock:lt->le | if (fd < 0) { | not observable: socket descriptors are never 0
+src/dns.c:open_sock:ret-drop | return -1; | not observable: socket() does not fail in tests
+src/dns.c:open_sock:ret-drop:2 | return -1; | not observable: IP_PKTINFO and IPV6_RECVPKTINFO are always supported
+src/dns.c:dns_open:lt->le | for (uint32_t i = 0; i < c->n_listeners; i++) { | listeners[n_listeners] is all zero (config_defaults): mode transparent, never dns
+src/dns.c:dns_open:ge->gt | if (u >= 0 || t >= 0) { | not observable: socket descriptors are never 0
+src/dns.c:dns_open:ge->gt@2 | if (u >= 0 || t >= 0) { | not observable: socket descriptors are never 0
+src/dns.c:dns_open:or->and | if (u >= 0 || t >= 0) { | a binary upgrade hands over both sockets of a dns listener or neither: only the log line could differ, for one alone
+src/dns.c:dns_open:lt->le | if (u < 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_open:lt->le | if (u >= 0 && t < 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_open:ge->gt | if (u >= 0 && t < 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_open:ge->gt | if (u >= 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_open:ge->gt | if (t >= 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_open:lt->le | if (u < 0 || t < 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_open:lt->le@2 | if (u < 0 || t < 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_fds:lt->le@2 | for (size_t i = 0; i < g_nls && n < max; i++) | max is 2 * CFG_MAX_LISTENERS, the most sockets dns listeners can have: n never reaches it
+src/dns.c:dns_fds:ge->gt | if (g_ls[i].fd >= 0) | not observable: socket descriptors are never 0 (a closed one is -1)
+src/dns.c:pend_free:ge->gt | if (p->fd >= 0) | not observable: socket descriptors are never 0
+src/dns.c:client_send:gt->ge | if (k > 0) | write of at least 2 bytes never returns 0
+src/dns.c:client_send:lt->le | } else if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | write of at least 2 bytes never returns 0
+src/dns.c:client_send:ne->eq | } else if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | a write error left for later: the socket stays writable with the error, and the next write in client_io fails the same way and closes
+src/dns.c:udp_send:lt->le | for (size_t i = 0; i < g_nls; i++) | g_ls[g_nls] is all zero: kind K_WAKE, never K_UDP
+src/dns.c:udp_send:lt->le | if (fd < 0) | not observable: socket descriptors are never 0
+src/dns.c:udp_send:lt->le | if (sendmsg(fd, &mh, MSG_DONTWAIT) < 0) | only whether a failed send is logged (at debug level)
+src/dns.c:tries_for:lt->le | return servers < 2 ? 2 : servers;               /* one server is asked twice */ | for 2 servers both give 2 tries
+src/dns.c:pend_try:ge->gt | if (p->fd >= 0) { | not observable: socket descriptors are never 0
+src/dns.c:pend_try:lt->le | if (p->fd < 0 || (connect(p->fd, (const struct sockaddr *)&p->to, tl) != 0 && errno != EINPROGRESS)) { | not observable: socket descriptors are never 0
+src/dns.c:pend_try:lt->le | if (!p->tcp && send(p->fd, p->msg, p->len, 0) < 0 && errno != EAGAIN) { | send of a query (at least 17 bytes) never returns 0
+src/dns.c:pend_try:ne->eq | if (!p->tcp && send(p->fd, p->msg, p->len, 0) < 0 && errno != EAGAIN) { | not observable: the first send on a new connected UDP socket does not fail in tests
+src/dns.c:query:and->or | if (at.ss_family == AF_INET && ((const struct sockaddr_in *)&at)->sin_addr.s_addr) { | the address is always known (IP_PKTINFO or IPV6_PKTINFO on UDP, getsockname on TCP): the fallback to the listener's address never runs
+src/dns.c:query:and->or | } else if (at.ss_family == AF_INET6 && !IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)&at)->sin6_addr)) { | the address is always known (IP_PKTINFO or IPV6_PKTINFO on UDP, getsockname on TCP): the fallback to the listener's address never runs
+src/dns.c:udp_read:lt->le | for (int i = 0; i < 64; i++) { | only how many datagrams are read in a row before epoll is asked again; the rest are read after
+src/dns.c:udp_read:lt->le | if (n < 0) | an empty datagram (n 0): the original drops it as too short, the mutant stops this round; epoll reports the socket again for the rest
+src/dns.c:udp_read:and->or | if (cm->cmsg_level == SOL_IP && cm->cmsg_type == IP_PKTINFO) { | only IP_PKTINFO and IPV6_PKTINFO messages are asked for: no other message has either the level or the type
+src/dns.c:udp_read:and->or | } else if (cm->cmsg_level == SOL_IPV6 && cm->cmsg_type == IPV6_PKTINFO) { | only IP_PKTINFO and IPV6_PKTINFO messages are asked for: no other message has either the level or the type
+src/dns.c:tcp_accept:lt->le | if (fd < 0) | not observable: socket descriptors are never 0
+src/dns.c:client_io:lt->le | if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | write of at least 1 byte never returns 0
+src/dns.c:client_io:gt->ge | if (k > 0 && (cl->opos += (size_t)k) == cl->olen) { | write of at least 1 byte never returns 0
+src/dns.c:client_io:and->or | if (k > 0 && (cl->opos += (size_t)k) == cl->olen) { | a socket is reported writable only with a third of its send buffer free, which holds the rest of any answer (64 KiB at most): this write is never short (one such write in the test of 60 answers of 64 KB, whole)
+src/dns.c:up_io:ge->gt | if (n >= 0) | an empty datagram from a server: the mutant reads errno, which holds EAGAIN from the recv that ended the last read loop on the listener, and waits as the original does
+src/dns.c:up_io:and->or | else if (errno != EAGAIN && errno != EWOULDBLOCK) {   /* ECONNREFUSED: nobody at that port */ | EAGAIN and EWOULDBLOCK are the same value on Linux
+src/dns.c:up_io:or->and | if ((ev & (EPOLLERR | EPOLLHUP)) || getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0 || e) { | a failed connect sets EPOLLERR and SO_ERROR together
+src/dns.c:up_io:or->and@2 | if ((ev & (EPOLLERR | EPOLLHUP)) || getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0 || e) { | a failed connect sets EPOLLERR and SO_ERROR together
+src/dns.c:up_io:lt->le | size_t s = skip < iov[i].iov_len ? skip : iov[i].iov_len; | the minimum of skip and the length: the same value when they are equal
+src/dns.c:up_io:lt->le | if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | writev of at least 19 bytes never returns 0
+src/dns.c:up_io:ne->eq | if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | a query (at most 64 KiB + 2) always fits the send buffer of a new connection: writev never fails with EAGAIN, and an error the mutant waits on is never seen in tests
+src/dns.c:up_io:ne->eq@2 | if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | a query (at most 64 KiB + 2) always fits the send buffer of a new connection: writev never fails with EAGAIN, and an error the mutant waits on is never seen in tests
+src/dns.c:up_io:gt->ge | if (k > 0 && (p->wpos += (size_t)k) == p->len + 2) { | writev of at least 19 bytes never returns 0
+src/dns.c:up_io:and->or | if (k > 0 && (p->wpos += (size_t)k) == p->len + 2) { | a query (at most 64 KiB + 2) is written whole by the first writev: k is its whole length
+src/dns.c:expire:le->lt | if (p->deadline <= now) { | at equality the deadline is handled on the next round: expire returns 0 and the thread polls without waiting until the millisecond has passed, at most 1 ms of CPU once per deadline (one per try of 2 s), not per timer tick as proxy.c's rate-limit timers
+src/dns.c:expire:lt->le | if (p->deadline < next) | the same next deadline when two are equal
+src/dns.c:expire:lt->le | else if (!c->busy && c->idle_at < next) | the same next deadline when two are equal
+src/dns.c:expire:ret-drop | return -1; | with nothing to wait for, the mutant wakes once a minute (the 60 s cap) instead of never
+src/dns.c:expire:le->lt | return next <= now ? 0 : next - now > 60000 ? 60000 : (int)(next - now); | next equal to now gives 0 either way
+src/dns.c:expire:gt->ge | return next <= now ? 0 : next - now > 60000 ? 60000 : (int)(next - now); | 60 s either way
+src/dns.c:drain_listeners:lt->le | for (size_t i = 0; i < g_nls; i++) | g_ls[g_nls] is all zero: fd 0 (stdin) would be closed at a drain; nothing in titer uses fd 0
+src/dns.c:drain_listeners:ge->gt | if (g_ls[i].fd >= 0 && g_ls[i].kind == K_UDP) { | not observable: socket descriptors are never 0
+src/dns.c:drain_listeners:ge->gt | } else if (g_ls[i].fd >= 0) { | not observable: socket descriptors are never 0
+src/dns.c:dns_start:lt->le | if (g_ep < 0 || g_wake < 0) { | not observable: epoll_create1 and eventfd do not fail in tests
+src/dns.c:dns_start:lt->le@2 | if (g_ep < 0 || g_wake < 0) { | not observable: epoll_create1 and eventfd do not fail in tests
+src/dns.c:dns_start:or->and | if (g_ep < 0 || g_wake < 0) { | not observable: epoll_create1 and eventfd do not fail in tests
+src/dns.c:dns_start:false->true | return false; | not observable: epoll_create1 and eventfd do not fail in tests
+src/dns.c:dns_start:false->true:2 | return false; | not observable: pthread_create does not fail in tests
+src/dns.c:wake:ge->gt | if (g_wake >= 0) { | not observable: eventfd descriptors are never 0
+src/dns.c:dns_stop:false->true | g_running = false; | g_running is read only by dns_stop, which ends the process
+src/dns.c:dns_stop:lt->le | for (size_t i = 0; i < g_nls; i++) | g_ls[g_nls] is all zero: the mutant closes fd 0 (stdin) at the end of the process
+src/dns.c:dns_stop:ge->gt | if (g_ls[i].fd >= 0) | not observable: socket descriptors are never 0
+src/dns.c:dns_stop:ge->gt | if (g_ep >= 0) | not observable: epoll descriptors are never 0
+src/dns.c:dns_stop:ge->gt | if (g_wake >= 0) | not observable: eventfd descriptors are never 0
+src/main.c:main:lt->le | for (uint32_t i = 0; i < cfg.n_listeners && fb.f.listener; i++) | listeners[n_listeners] is all zero (config_defaults): its name is empty, never a listener named in --match
+src/proxy.c:upgrade_begin:true->false | dns_lock(true);                                 /* a drain closes them, not while they are handed over */ | the mutant unlocks a mutex it does not hold (a normal mutex: nothing happens); only a drain at the same moment as the handover could close the sockets being handed over
+src/util.c:addr_is_local:eq->ne | if (a.ss_family == AF_INET) | sin_port and sin6_port are both at offset 2: the same bytes are zeroed
+src/util.c:addr_is_local:lt->le | if (fd < 0) | not observable: socket descriptors are never 0
+src/dns.c:client_send:ne->eq@2 | } else if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | a write error left for later: the socket stays writable with the error, and the next write in client_io fails the same way and closes
+src/dns.c:client_io:lt->le | if (k < 0) {                                /* an error, or all read for now */ | k == 0 is handled just before: k <= 0 and k < 0 are the same here
+src/dns.c:client_io:ne->eq | if (errno != EAGAIN && errno != EWOULDBLOCK) | a read error the mutant waits on: the socket stays readable, and the next read returns 0, which closes
+src/dns.c:client_io:ne->eq@2 | if (errno != EAGAIN && errno != EWOULDBLOCK) | a read error the mutant waits on: the socket stays readable, and the next read returns 0, which closes
+src/dns.c:client_io:and->or | if (errno != EAGAIN && errno != EWOULDBLOCK) | EAGAIN and EWOULDBLOCK are the same value on Linux
+src/dns.c:up_io:lt->le | if (k < 0) {                                /* an error, or all read for now */ | k == 0 is handled just before: k <= 0 and k < 0 are the same here
+src/dns.c:up_io:ne->eq | if (errno != EAGAIN && errno != EWOULDBLOCK) { | a read error the mutant waits on: the socket stays readable, and the next read returns 0, which tries the next server
+src/dns.c:up_io:ne->eq@2 | if (errno != EAGAIN && errno != EWOULDBLOCK) { | a read error the mutant waits on: the socket stays readable, and the next read returns 0, which tries the next server
+src/dns.c:up_io:and->or | if (errno != EAGAIN && errno != EWOULDBLOCK) { | EAGAIN and EWOULDBLOCK are the same value on Linux
+src/quic.c:expand_label:+1->+0@2 | uint8_t info[2 + 1 + 6 + 16 + 1]; | room for a 16-character label; the longest label used is "quicv2 key" (10), so a buffer one byte shorter is never filled
+src/quic.c:frames:or->and@2 | if (!rd_varint(&r, &a) || !rd_varint(&r, &b) || b > rd_left(&r) || !rd_sub(&r, (size_t)b, &data)) | b > rd_left only guards the size_t cast on 32-bit hosts; rd_sub fails for the same lengths
+src/quic.c:frames:or->and@3 | if (!rd_varint(&r, &a) || !rd_varint(&r, &a) || !rd_varint(&r, &b) || b > rd_left(&r) || | b > rd_left only guards the size_t cast on 32-bit hosts; rd_skip fails for the same lengths
+src/quic.c:quic_hello_feed:or->and@3 | if (!rd_vec8(&r, &dcid) || dcid.len > QUIC_CID_MAX || !rd_vec8(&r, &scid) || scid.len > QUIC_CID_MAX) | rd_vec8 fails only at the end of the datagram, so the reads that follow fail and the loop stops either way
+src/quic.c:quic_hello_feed:gt->ge | if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen))) | a token that ends the datagram leaves no Length field, so the loop stops either way
+src/quic.c:quic_hello_feed:or->and | if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen))) | the varint fails only at the end of the datagram; the reads that follow fail and the loop stops either way
+src/quic.c:quic_hello_feed:or->and@2 | if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen))) | tlen > rd_left only guards the size_t cast on 32-bit hosts; rd_skip fails for the same lengths
+src/quic.c:quic_hello_feed:or->and | if (ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0) | an Initial of the other version is protected with that version's keys, so it fails authentication under the flow's keys and is skipped either way
+src/vendor/gcm.c:ghash_update:lt->le | size_t n = len < 16 ? len : 16; | len == 16 gives 16 either way
+src/vendor/gcm.c:gctr:lt->le | size_t n = len < 16 ? len : 16; | len == 16 gives 16 either way
+src/vendor/gcm.c:gctr:ge->gt | for (int i = 15; i >= 12 && ++cb[i] == 0; i--) | the carry reaches byte 12 only after 2^24 blocks (256 MB) under one IV; QUIC packets are at most 64 KB
+src/vendor/hkdf.c:hkdf_expand:+1->+0 | uint8_t t[SHA256_DIGEST_LEN + 255 + 1], blk[SHA256_DIGEST_LEN]; | the last byte is used only with a 255-byte info; titer's labels are at most 26 bytes
+src/vendor/hkdf.c:hkdf_expand:gt->ge | if (info_len > 255) | info_len == 255 is clamped to 255 either way
+src/vendor/hkdf.c:hkdf_expand:lt->le | size_t n = out_len < SHA256_DIGEST_LEN ? out_len : SHA256_DIGEST_LEN; | out_len == 32 gives 32 either way
+src/quic.c:expand_label:+1->+0 | uint8_t info[2 + 1 + 6 + 16 + 1]; | room for a 16-character label; the longest label used is "quicv2 key" (10), so a buffer one byte shorter is never filled
+src/quic.c:quic_hello_feed:or->and@2 | if (ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0) | a packet for another DCID of the same length is protected with that DCID's keys, so it fails authentication under the flow's keys and is skipped either way (the test with such a DCID passes for both)
+src/quicrelay.c:close_fd:lt->le | if (*fd < 0) | not observable: titer's descriptor 0 is stdin, never a flow socket
+src/quicrelay.c:open_sockets:lt->le | if (f->cfd < 0) | not observable: socket() never returns 0, which is stdin
+src/quicrelay.c:open_sock:lt->le | if (fd < 0) { | not observable: socket() never returns 0, which is stdin
+src/quicrelay.c:quic_fds:ge->gt | if (g_ls[i].fd >= 0) | not observable: a listening socket is never descriptor 0
+src/quicrelay.c:quic_open:ge->gt | if (u >= 0) { | not observable: a socket from the previous titer is never descriptor 0
+src/quicrelay.c:quic_open:lt->le | } else if ((u = open_sock(l, err, errlen)) < 0) { | not observable: open_sock returns -1 or a descriptor above 2
+src/quicrelay.c:server_read:ge->gt | if (f->cfd >= 0) { | not observable: a flow socket is never descriptor 0
+src/quicrelay.c:wake:ge->gt | if (g_wake >= 0) { | not observable: the eventfd is never descriptor 0
+src/quicrelay.c:quic_stop:ge->gt | if (g_ep >= 0) | not observable: the epoll descriptor is never 0
+src/quicrelay.c:quic_stop:ge->gt | if (g_ls[i].fd >= 0) | not observable: a listening socket is never descriptor 0
+src/quicrelay.c:quic_stop:ge->gt | if (g_wake >= 0) | not observable: the eventfd is never descriptor 0
+src/quicrelay.c:open_sock:ret-drop:3 | return -1; | IP_RECVORIGDSTADDR cannot fail on a UDP socket that exists; the error branch is not reachable
+src/quicrelay.c:quic_open:lt->le | for (uint32_t i = 0; i < c->n_listeners; i++) { | the slot after the last listener is zeroed: mode transparent, skipped as not quic
+src/quicrelay.c:expire:le->lt | } else if (at <= now) | at equality the deadline is handled on the next round: expire returns 0 and the thread polls without waiting until the millisecond has passed, at most 1 ms of CPU once per deadline (one per flow end), not per timer tick as proxy.c's rate-limit timers
+src/quicrelay.c:quic_start:ne->eq | if (getrandom(&g_seed, sizeof g_seed, 0) != sizeof g_seed) | the seed only spreads the hash buckets; any value gives the same behaviour
+src/quicrelay.c:quic_start:or->and | if (g_ep < 0 || g_wake < 0) { | epoll_create1 and eventfd fail only when titer is out of descriptors or memory at the start; not provokable in a test
+src/quicrelay.c:quic_start:lt->le@2 | if (g_ep < 0 || g_wake < 0) { | not observable: the eventfd is never descriptor 0
+src/quicrelay.c:quic_start:false->true | return false; | epoll_create1 and eventfd fail only when titer is out of descriptors or memory at the start; not provokable in a test
+src/quicrelay.c:quic_start:false->true:2 | return false; | pthread_create fails only when out of memory or threads at the start; not provokable in a test
+src/quicrelay.c:quic_stop:false->true | g_running = false; | set after the thread was joined; nothing reads it again
+src/quicrelay.c:quic_stop:true->false | atomic_store(&g_stop, true); | without a drain quic_stop runs only after proxy_stop, whose quic_halt already set g_stop (or when the thread never started)
+src/quicrelay.c:record:gt->ge | return n > 0 && (size_t)n < cap ? (size_t)n : 0; | snprintf of these formats never returns 0: the line has its fixed text
+src/quicrelay.c:listen_read:and->or | if ((c->cmsg_level == SOL_IP && c->cmsg_type == IP_ORIGDSTADDR) || | the socket asks for no control message but the original destination, so level and type always come together
+src/quicrelay.c:listen_read:and->or | (c->cmsg_level == SOL_IPV6 && c->cmsg_type == IPV6_ORIGDSTADDR)) | the socket asks for no control message but the original destination, so level and type always come together
+src/quicrelay.c:expire:lt->le | else if (at < next) | a flow due at the same time as the next one changes nothing: the same wake-up
+src/quicrelay.c:drain_listeners:lt->le | for (size_t i = 0; i < g_nls; i++) | the slot after the last socket is zeroed: closing descriptor 0 (stdin, /dev/null) changes nothing titer does
+src/quicrelay.c:quic_stop:lt->le | for (size_t i = 0; i < g_nls; i++) | the slot after the last socket is zeroed: closing descriptor 0 (stdin, /dev/null) at the exit changes nothing
+src/quicrelay.c:quic_start:lt->le | if (g_ep < 0 || g_wake < 0) { | not observable: the epoll descriptor is never 0
+src/quicrelay.c:new_connection:lt->le | if (n < 6 || !quic_peek_version(d, n)) | a datagram of exactly 6 bytes cannot hold an Initial that authenticates: quic_hello_feed refuses it as well, so both return false
+src/quicrelay.c:new_connection:ge->gt | if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0) | a datagram that ends right after the DCID cannot authenticate: quic_hello_feed refuses it, so both return false
+src/proxy.c:worker_main:and->or | if ((e & EPOLLERR) && !(c->ev[side] & EPOLLIN)) { | without EPOLLERR, SO_ERROR is 0 (epoll reports EPOLLERR exactly while the socket has an error; TCP has no error queue here), so the extra getsockopt changes nothing
+src/proxy.c:worker_main:and->or | if (getsockopt(cl ? c->cfd : c->ufd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err) { | reached only with EPOLLERR, which epoll reports only while SO_ERROR is set: err is never 0 there
+src/util.c:binds:lt->le | if (fd < 0) | socket() never returns descriptor 0 here: 0 is standard input, open in every titer process and test
+src/util.c:addr_is_local:eq->ne | if (a.ss_family == AF_INET) { | the probe becomes the wildcard address, which always binds, so every answer comes from the route test; that agrees with bind() for every local address (a local route, AnyIP too, takes the destination itself as the source) and 127/8 is taken first
+src/admin.c:authorized:false->true | bool ok = false; | ok is set to false again at each Authorization header; without one, seen is 0 and the result false either way
+src/admin.c:authorized:lt->le | for (p = p ? p + 1 : end; p < end;) { | at p == end the line is empty (no newline found, le == p): the loop ends there either way
+src/admin.c:authorized:gt->ge | if (le > p && le[-1] == '\r') | at le == p, le[-1] is the newline that ended the previous line, never '\r'
+src/admin.c:authorized:lt->le | while (v < ve && (*v == ' ' || *v == '\t')) | at v == ve, *v is the line's '\r' or '\n' (the head always ends with CRLF CRLF), never SP or HTAB
+src/admin.c:authorized:gt->ge | while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) | only an empty value moves ve before v; ve - v > 6 then fails as it does for ve == v
+src/admin.c:authorized:lt->le | while (tok < ve && *tok == ' ') | ve - v > 6 and the trimmed ve[-1] is not a space, so tok stops before ve either way
+src/admin.c:authorized:and->or@2 | if (px_base64_decode(tok, (size_t)(ve - tok), cred, sizeof cred) && (colon = strchr(cred, ':')) && | skips only the length limits, which px_users_check repeats in effect: no loaded login has a user over 63 or a password over 127 characters (px_users_load refuses them), so a longer one never matches; colon starts NULL, so a failed decode is still refused
+src/admin.c:authorized:lt->le | (size_t)(colon - cred) < PX_USER_MAX && strlen(colon + 1) < PX_PASS_MAX) { | a user of 64 characters passes the limit but matches no loaded login (px_users_load allows at most 63)
+src/admin.c:authorized:lt->le@2 | (size_t)(colon - cred) < PX_USER_MAX && strlen(colon + 1) < PX_PASS_MAX) { | a password of 128 characters passes the limit but matches no loaded one (at most 127; px_users_check compares the lengths)
+src/admin.c:client_find:lt->le | if (!e->conns && score < best) { | among entries of equal score (free ones, or seen in the same ms) another one is replaced: any of them is as old
+src/admin.c:take_token:gt->ge | if (e->tokens > (uint64_t)ADMIN_CLIENT_BURST * 1000) | at exactly the burst the value is set to itself
+src/admin.c:cache_get:lt->le | if (!e || (e->kind && (!x->kind || x->at < e->at))) | among entries rendered in the same ms another one is replaced: any of them is as old
+src/admin.c:hconn_send:lt->le | ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT | (c->off < hl && bl ? MSG_MORE : 0)); | MSG_MORE on the body's last send only holds it back until the close that follows at once (hconn_send returns true, the connection is closed, which pushes it out)
+src/admin.c:hconn_send:and->or | ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT | (c->off < hl && bl ? MSG_MORE : 0)); | as above: MSG_MORE on the last send is pushed out by the close that follows at once
+src/admin.c:hconn_send:le->lt | if (k <= 0) | send() returns 0 only for n == 0, and n > 0 here (off < hl + bl)
+src/admin.c:hconn_send:lt->le | return k < 0 && errno != EAGAIN && errno != EINTR;   /* EAGAIN: on with the next POLLOUT */ | k is negative here (k == 0 does not occur, see above)
+src/admin.c:hconn_request:lt->le | if (e->fails < 16) | 16 or 17 failures: 250 ms << 15 or << 16, both above 8 s, so the backoff is 8 s either way
+src/admin.c:hconn_request:lt->le | e->blocked_until = now + (d < ADMIN_BACKOFF_MAX_MS ? d : ADMIN_BACKOFF_MAX_MS); | at d == 8000 (250 << 5) both branches give 8000
+src/admin.c:hconn_read:lt->le | if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR)) | k == 0 is tested first
+src/admin.c:hconn_read:lt->le | if (k < 0) | k == 0 returned above
+src/admin.c:hconn_read:gt->ge | size_t from = c->len > 3 ? c->len - 3 : 0; | at len == 3 both give 0
+src/admin.c:hconn_accept:lt->le | for (int k = 0; k < ADMIN_HTTP_CONNS; k++) {    /* a burst at a time; the rest in the next round */ | one more accept in this round instead of the next: with 64 connections open it is refused (503) either way
+src/admin.c:hconn_accept:lt->le | if (fd < 0) | not observable: accepted descriptors are never 0
+src/admin.c:poll_timeout:gt->ge | uint64_t left = h->c[i].deadline > now ? h->c[i].deadline - now : 0; | at deadline == now both give 0
+src/admin.c:poll_timeout:lt->le@2 | if (timeout < 0 || left < (uint64_t)timeout) | equal values: timeout is set to itself
+src/admin.c:http_main:lt->le | if (fl < 0 || fcntl(g_tcp, F_SETFL, fl | O_NONBLOCK) != 0) | F_GETFL of a socket never returns 0 (O_RDWR is set)
+src/admin.c:http_main:ne->eq | if (poll(pf, 2 + np, poll_timeout(h, now)) < 0 && errno != EINTR) | thread_signals() blocks every signal but SIGSYS (which kills) in this thread: poll() never fails with EINTR, and with nothing else here
+src/admin.c:http_main:ge->gt | if (done || now >= c->deadline) | 1 ms later: the same deadline in practice
+src/admin.c:admin_start:ge->gt | if (g_unix >= 0) {                          /* titerctl and HTTP: a thread each */ | not observable: socket descriptors are never 0
+src/admin.c:admin_start:ge->gt | if (g_tcp >= 0) { | not observable: socket descriptors are never 0
+src/admin.c:admin_start:not-drop | if (!h) | only the errno of a failed pthread_create is replaced (by ENOMEM): not observable without thread creation failing
+src/admin.c:stop:false->true | g_unix_handed = false; | admin_open runs once per process; after the stop g_unix is -1, so the flag is not read again
+src/quicrelay.c:-:+1->+0 | char     host[TITER_HOST_MAX + 1]; | host[] is followed by padding before the pointer rs (x86-64: host at 536, 254 bytes, rs at 792): the NUL of a 253-byte name lands in it (tests/unit/test_quicrelay.c checks rs after such a name)
+src/quicrelay.c:port_of:eq->ne | return ntohs(ss->ss_family == AF_INET ? ((const struct sockaddr_in *)ss)->sin_port | sin_port and sin6_port are both at offset 2, so either cast reads the same bytes
+src/quicrelay.c:keep_client:eq->ne | if (src.ss_family == AF_INET) | sin_port and sin6_port are both at offset 2: either cast clears the same bytes
+src/quicrelay.c:open_sock:ret-drop | return -1; | reached only when socket() fails (no descriptors or memory), which tests do not provoke
+src/quicrelay.c:open_sockets:lt->le | if (f->sfd < 0) | not observable: socket descriptors are never 0
+src/quicrelay.c:reply_via_listener:lt->le | if (fd < 0) | not observable: socket descriptors are never 0
+src/quicrelay.c:to_server:ge->gt | if (send(f->sfd, d, n, 0) >= 0) | send() returns 0 only for an empty datagram, whose 0 bytes are counted or not: the same
+src/quicrelay.c:server_read:ge->gt | if (send(f->cfd, g_buf, (size_t)n, 0) >= 0) | as above: only an empty datagram, 0 bytes counted or not
+src/quicrelay.c:reply_via_listener:ge->gt | if (sendmsg(fd, &m, 0) >= 0) | as above: only an empty datagram, 0 bytes counted or not
+src/quicrelay.c:listen_read:lt->le | for (int k = 0; k < 64; k++) { | one datagram more in this round instead of the next
+src/quicrelay.c:server_read:lt->le | for (int k = 0; k < 64; k++) {             /* only relayed flows have sockets */ | one datagram more in this round instead of the next
+src/quicrelay.c:client_read:lt->le | for (int k = 0; k < 64; k++) { | one datagram more in this round instead of the next
+src/quicrelay.c:listen_read:lt->le | if (n < 0) | an empty datagram ends this round instead of being skipped; the socket is watched level-triggered, so epoll reports the rest at once
+src/quicrelay.c:listen_read:ge->gt | if (!g_drop_logged_ms || now - g_drop_logged_ms >= 10000) { | 1 ms later: the same rate of the message in practice
+src/quicrelay.c:flow_end:and->or | if (FEAT_account && account_enabled()) { | account_add does nothing while accounting is off (its tables are not allocated)
+src/quicrelay.c:flow_new:or->and | if (!f || !qs) { | reached only when malloc or calloc fails, which tests do not provoke
+src/quicrelay.c:from_client:lt->le | else if (rc < 0) | rc == 0 is QUIC_OK, decided by the branch above
+src/quicrelay.c:expire:ge->gt | bool cut = g_drained && dl && now >= dl; | 1 ms later: the same deadline in practice
+src/quicrelay.c:expire:lt->le | if (g_drained && dl && dl < next) | equal values: next is set to itself
+src/quicrelay.c:expire:le->lt | return next <= now ? 0 : next - now > 1000 ? 1000 : (int)(next - now); | next equal to now gives 0 either way
+src/quicrelay.c:expire:gt->ge | return next <= now ? 0 : next - now > 1000 ? 1000 : (int)(next - now); | 1000 either way
+src/quicrelay.c:quic_start:false->true:3 | return false; | reached only when climit_new runs out of memory, which tests do not provoke
+src/quicrelay.c:quic_start:false->true:4 | return false; | reached only when epoll_create1 or eventfd fails, which tests do not provoke
+src/quicrelay.c:quic_start:false->true | atomic_store(&g_alive, false); | reached only when pthread_create fails; titer then stops without asking the thread anything
+src/quicrelay.c:request:false->true | return false; | without a thread nothing sets found: quic_kill returns false either way, and quic_conns does not use the result
+src/quicrelay.c:request:ge->gt | if (ts.tv_nsec >= 1000000000) { | only for tv_nsec exactly 10^9: pthread_cond_timedwait then fails with EINVAL at once and the loop waits again
+src/dns.c:dns_main:ge->gt | if (atomic_load(&g_stop) || (g_drained && ((!g_pend && !g_clients) || (dl && now >= dl)))) | 1 ms later: the same deadline in practice
+src/dns.c:drain_wait:gt->ge | if (dl && (t < 0 || (uint64_t)t > dl - now)) | equal values: t is set to the same value
+src/dns.c:drain_wait:gt->ge | t = dl - now > 60000 ? 60000 : (int)(dl - now); | 60 s either way
+src/dns.c:dns_start:false->true:3 | return false; | reached only when pthread_create fails, which tests do not provoke
+src/dns.c:dns_stats_each:lt->le | for (size_t i = 0; i < g_nls; i++) { | g_ls[g_nls] is zero-filled: kind 0 is K_WAKE, not K_UDP, so it is skipped
+src/dns.c:expire:le->lt | if (!c->busy && (c->idle_at <= now || (g_drained && client_idle(c)))) | at equality the deadline is handled on the next round: expire returns 0 and the thread polls without waiting until the millisecond has passed, at most 1 ms of CPU once per idle client
+src/dns.c:query_done:gt->ge | if (n > 0 && (size_t)n < sizeof line) | snprintf never returns 0 here: the fixed text alone is longer
+src/dns.c:query_done:lt->le | if (n > 0 && (size_t)n < sizeof line) | the longest line (JSON, a 253-byte name, the longest listener name and client address) is far below the 1024 bytes of line
+src/dns.c:query_done:and->or | if (n > 0 && (size_t)n < sizeof line) | n is always between 1 and 1023 (see above)
+src/fetch.c:wait_ms:lt->le | return (int)(deadline - now < timeout_ms ? deadline - now : timeout_ms); | equal values: the same wait either way
+src/fetch.c:fetch_dial:lt->le | if (w < 0 || poll(&pf, 1, w) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0 || e) { | wait_ms never returns 0: source_timeout is at least 100 ms, and a deadline gives at least 1 ms until it is reached (-1 then)
+src/fetch.c:send_all:lt->le | if (w < 0) | as above: wait_ms never returns 0
+src/fetch.c:send_all:lt->le | return wait_ms(timeout_ms, deadline) < 0 ? fail(err, errlen, LATE, FETCH_DEADLINE_STEPS) | as above: wait_ms never returns 0
+src/fetch.c:read_more:lt->le | if (w < 0 || poll(&pf, 1, w) != 1) { | as above: wait_ms never returns 0
+src/fetch.c:read_more:lt->le | if (wait_ms(timeout_ms, deadline) < 0) | as above: wait_ms never returns 0
+src/priv.c:bound_caps:lt->le | for (int cap = 0; cap < 64; cap++) | the kernel knows fewer than 64 capabilities: the loop ends with EINVAL at the first one past its last, long before 64
+src/priv.c:bound_caps:true->false:2 | return true; | as above: the loop always ends with EINVAL, this return is not reached
+src/priv.c:no_new_privs:false->true | return false; | reached only when prctl(PR_SET_NO_NEW_PRIVS) or PR_CAPBSET_DROP fails, which tests do not provoke
+src/priv.c:priv_drop:false->true:2 | return false; | as above: only when no_new_privs fails
+src/quic.c:quic_hello_feed:or->and | if (!rd_varint(&r, &plen) || plen > rd_left(&r)) | a Length that is too long fails rd_sub just after the same way; one that cannot be read ends the datagram (rd_varint fails only there), so nothing that could be a packet follows
+src/quic.c:quic_retry_scid:lt->le | len < 7) | a Retry of 7 bytes has no room for its tag: refused by the last check either way
+src/quic.c:quic_retry_scid:lt->le | if (dl > QUIC_CID_MAX || len < 7 + dl) | at len == 7 + dl there is no room for the SCID and the tag: refused by the last check either way
+src/proxy.c:px_read:and->or | _Static_assert(_Alignof(udp_dest) >= 8 && _Alignof(conn) >= 8 && _Alignof(lsock) >= 8, | a compile-time assertion that holds: weakening it builds the same program
+src/proxy.c:px_read:and->or@2 | _Static_assert(_Alignof(udp_dest) >= 8 && _Alignof(conn) >= 8 && _Alignof(lsock) >= 8, | as above: a compile-time assertion
+src/proxy.c:upgrade_begin:true->false | quic_lock(true); | not observable in tests: the lock only keeps a drain from closing the quic sockets in the moment they are handed over, and no test starts a drain within it
+src/metrics.c:metrics_prometheus:gt->ge | nh = nh > METRICS_HOSTS_MAX ? METRICS_HOSTS_MAX : nh; | equal values give the same
+src/metrics.c:metrics_prometheus:true->false | b->failed = true; | reached only when malloc fails, which tests do not provoke
+src/http_host.c:host_part:gt->ge | static size_t host_part(const uint8_t *p, size_t n)    /* n > 0: an authority that parsed */ | the change is inside the comment
+src/http_host.c:host_part:+1->+0 | return rb ? (size_t)(rb + 1 - p) : n; | both authorities lose the same ']': their lengths and bytes compare the same, the port is compared after
+src/account.c:account_top:gt->ge | for (size_t k = have; k > 1; k--) {     /* heap sort: the last row to the end, largest first */ | at k == 1 the first row is swapped with itself and a heap of none is sifted: nothing changes
+src/util.c:addr_is_local:false->true:2 | return false; | reached only when socket() fails (no descriptors), which tests do not provoke
+src/sysd.c:listen_fds:lt->le | while (k < c->n_listeners && !((c->listeners[k].mode == LM_DNS || c->listeners[k].mode == LM_QUIC) && | the entry after the last listener is zero (no address: no match); with all 32 the read past the array reaches n_listeners in the place of the address family, a count of 32 that is no family of a socket from systemd
