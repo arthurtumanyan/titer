@@ -11,12 +11,14 @@
 #   copr-fedora-N                    dnf copr enable, install, debuginfo-install, removal (fedora:N)
 #   copr-el9, copr-el10              the same on almalinux:9 and almalinux:10 (the EPEL chroots)
 #   copr-upgrade                     the RPM of the release page (GitHub, fc45), then dnf upgrade from COPR (fedora:45)
-# With no case named, all of them run (Fedora 43, 44 and 45). Exit 0 when every case passes, 1 otherwise.
+# With no case named, the COPR cases run (Fedora 43, 44 and 45); the PPA cases are named and read their sections from
+# INSTALL_DOC (a docs/INSTALL.md that holds "From the PPA" in full; the current one holds a single line until the first
+# PPA build). Exit 0 when every case passes, 1 otherwise.
 # usage: packaging/test-repos.sh [CASE...]
 # shellcheck disable=SC2016 # the checks are shell text for the container, expanded there
 set -u
 top=$(cd "$(dirname "$0")/.." && pwd)
-doc=$top/docs/INSTALL.md
+doc=${INSTALL_DOC:-$top/docs/INSTALL.md}
 mem=${TEST_MEMORY:-3g}
 tmp=$(mktemp -d "${TMPDIR:-$HOME/.cache}/titer-repos.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
@@ -87,7 +89,7 @@ rpm -q titer | grep -v '^titer-1.0.0-1.fc45'"
 }
 
 [ -f "$doc" ] || { echo "test-repos: no $doc" >&2; exit 2; }
-[ $# -gt 0 ] || set -- ppa-noble ppa-resolute ppa-hand-noble ppa-hand-resolute copr-fedora-43 copr-fedora-44 \
+[ $# -gt 0 ] || set -- copr-fedora-43 copr-fedora-44 \
 	copr-fedora-45 copr-el9 copr-el10 copr-upgrade
 for c in "$@"; do
 	case $c in
