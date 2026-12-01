@@ -12,10 +12,15 @@ taken entirely (sockets of the test bound to every port of it, connected to the 
 to the whole range: every connection through titer still reaches the upstream, and every upstream connection
 comes from the configured range.
 
+Descriptors that run out: with titer's open-file limit lowered to one descriptor more than it holds, every
+connection is accepted and then fails at socket(2) (two more: at pipe2(2)). A client may open such connections at
+any rate, so each failure is written once a second at most per worker, the next line counting the ones in between:
+the lines written plus the counts equal the connections that failed.
+
 usage: tests/integ/test_resources.py [path/to/titer]     (exit 77 = skipped)
 proves: F-RELAY-RESOURCES
 """
-import atexit, os, resource, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import atexit, os, re, resource, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
@@ -182,6 +187,34 @@ bad = [(i, a[:40]) for i, a in enumerate(answers) if a != f"ANSWER:conn{i}.examp
 check("with worker 0's share taken, all 40 connections through titer still reach the upstream (that worker uses "
       "the whole range)", not bad and len(ports_seen) == 40 and all(31024 <= p <= 32047 for p in ports_seen),
       (bad[:3], sorted(ports_seen)[:5]))
+t.terminate()
+t.wait(10)
+for s in held:
+    s.close()
+held = []
+
+# ---- descriptors run out: socket(2), then pipe2(2) fail for every connection; one line a second --------------
+open("/proc/sys/net/ipv4/ip_local_port_range", "w").write("32768 60999")
+t, d = start_titer("", 1)
+for call, spare in (("socket", 1), ("pipe2", 3)):
+    n = len(os.listdir(f"/proc/{t.pid}/fd"))
+    resource.prlimit(t.pid, resource.RLIMIT_NOFILE, (n + spare, hard))
+    t0 = time.monotonic()
+    for i in range(100):                        # a line, then only counts until a second has passed
+        fetch(f"{call}{i}.example")
+    time.sleep(1.1)                             # one more after a second of the limit: a line with the count
+    fetch(f"{call}100.example")
+    secs = time.monotonic() - t0
+    resource.prlimit(t.pid, resource.RLIMIT_NOFILE, (hard, hard))
+    err = open(os.path.join(d, "err")).read()
+    lines = [l for l in err.splitlines() if f"]: {call}: Too many open files" in l]
+    more = sum(int(m) for m in re.findall(rf"]: {call}: Too many open files \(at most one such line a second; "
+                                          r"(\d+) more since the last one\)", err))
+    nfail = len([l for l in open(os.path.join(d, "access.log")).read().splitlines()
+                 if f" {call}" in l and ".example " in l and " error " in l])
+    check(f"101 connections that fail at {call}(2) in {secs:.1f} s: one line a second at most, and the lines written "
+          "plus the counts in them equal the failed connections", 2 <= len(lines) <= int(secs) + 2 and nfail == 101 and
+          len(lines) + more == nfail, (len(lines), more, nfail, lines[:2]))
 t.terminate()
 t.wait(10)
 for s in held:

@@ -568,6 +568,10 @@ the start and at a reload, when the limit stays below the descriptors needed plu
 descriptors run out all the same, a listener that cannot accept is left alone for 100 ms and the new
 clients wait in the kernel's queue meanwhile; one warning a second says so
 .RB ( "accept: Too many open files; new connections wait" ).
+A connection accepted that finds no descriptor left for its upstream socket or its pipes ends with
+.BR error ;
+those failures, too, are written once a second at most per worker, each line with the number since the one before
+.RB ( "socket: Too many open files (at most one such line a second; N more since the last one)" ).
 .TP
 .BI max_connections_per_client " N"
 Connections at the same time from one client address (0 = unlimited, the default). Flows of quic

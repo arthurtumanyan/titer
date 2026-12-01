@@ -3,7 +3,9 @@
 # The titer container image (docs/INSTALL.md "Container image"): one static binary (musl), built on
 # Alpine, in an image with nothing else. Built from the top of the source tree:
 #   docker build -f packaging/container/Dockerfile -t titer .        (make container)
-ARG ALPINE=3.24
+# the base image by tag and digest (a tag a registry replaced is not used; the digest of alpine:3.24 as pulled on
+# 2026-11-05)
+ARG ALPINE=3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 FROM alpine:${ALPINE} AS build
 RUN apk add --no-cache bash build-base linux-headers

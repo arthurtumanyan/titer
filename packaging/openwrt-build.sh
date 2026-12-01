@@ -31,7 +31,7 @@ for tag; do
 	# the SDK runs as uid 1000 (buildbot); the output directory is handed over and taken back
 	chmod 777 "$out" "$out-testroot"
 	# shellcheck disable=SC2086
-	if ! docker run --rm --memory=6g --memory-swap=6g --pids-limit=4096 -v "$PWD/$feed:/feed:ro" -v "$PWD/$tarball:/dl/$(basename "$tarball"):ro" \
+	docker run --rm --name "titer-openwrt-$tag-$$" --memory=6g --memory-swap=6g --pids-limit=4096 -v "$PWD/$feed:/feed:ro" -v "$PWD/$tarball:/dl/$(basename "$tarball"):ro" \
 		-v "$PWD/$out:/out" -v "$PWD/$out-testroot:/testroot" -e JOBS="${OPENWRT_JOBS:-}" $relmat "openwrt/sdk@$digest" sh -ec '
 		echo "src-link titer /feed" > feeds.conf
 		./scripts/feeds update titer >/dev/null
@@ -58,7 +58,9 @@ for tag; do
 		# the musl loader and runtime libraries, to run the binary outside OpenWrt (e.g. on a board)
 		mkdir /out/lib && cp -L staging_dir/toolchain-*/lib/ld-musl-*.so.1 staging_dir/toolchain-*/lib/libgcc_s.so.1 \
 			staging_dir/toolchain-*/lib/libatomic.so.1 /out/lib/ 2>/dev/null || true
-	' > "$out.log" 2>&1; then
+	' > "$out.log" 2>&1 &
+	pid=$!
+	if ! wait "$pid"; then
 		tail -40 "$out.log"
 		echo "openwrt-build: $tag failed (log: $out.log)" >&2
 		exit 1

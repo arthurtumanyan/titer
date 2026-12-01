@@ -56,16 +56,21 @@ for arch; do
 	chmod 777 "$d"
 	# the unit tests of the features built (the Makefile's TESTS, as make test runs them)
 	tests=$(make -s --no-print-directory --eval 'print-tests: ; @echo $(TESTS)' print-tests | tr ' ' '\n' | sed "s,^,$d/test/,")
-	echo "cross $arch: building (openwrt/sdk:$sdk-$release)"
+	# the SDK image by the digest of its tag (packaging/openwrt/sdk.digests): a tag a registry replaced is not used
+	digest=$(awk -v t="$sdk-$release" '$1 == t { print $2 }' packaging/openwrt/sdk.digests)
+	echo "$digest" | grep -q -x 'sha256:[0-9a-f]\{64\}' || { echo "cross: no digest of $sdk-$release in packaging/openwrt/sdk.digests" >&2; exit 1; }
+	echo "cross $arch: building (the OpenWrt SDK $sdk-$release, $digest)"
 	# shellcheck disable=SC2086
-	if ! docker run --rm --memory=6g --memory-swap=6g --pids-limit=4096 -v "$PWD:/src:ro" -v "$d:$d" "openwrt/sdk:$sdk-$release" sh -ec '
-		d=$1 cflags=$2 tests=$3 out=$4 feat=$5 jobs=$6; tc=$(ls -d "$PWD"/staging_dir/toolchain-*)
+	if ! docker run --rm --memory=6g --memory-swap=6g --pids-limit=4096 -v "$PWD:/src:ro" -v "$d:$d" "openwrt/sdk@$digest" sh -ec '
+		# (more: further arguments of the make line, written once, since a marker line inside a continued command
+		# would end it)
+		d=$1 cflags=$2 tests=$3 out=$4 feat=$5 jobs=$6 more=; tc=$(ls -d "$PWD"/staging_dir/toolchain-*)
 		cc=$(ls "$tc"/bin/*-openwrt-linux-musl*-gcc); export STAGING_DIR=$PWD/staging_dir
 		mkdir -p "$d/root/lib"; cp -L "$tc"/lib/ld-musl-*.so.1 "$tc"/lib/libgcc_s.so.1 "$d/root/lib/"
 		[ ! -e "$tc"/lib/libatomic.so.1 ] || cp -L "$tc"/lib/libatomic.so.1 "$d/root/lib/"   # 32-bit mips
 		ld=$(ls "$d"/root/lib/ld-musl-*.so.1)
 		cd /src
-		make -s -j"${jobs:-$(nproc)}" CC="$cc" WERROR=-Werror CFLAGS="-O2 -g $cflags" ${feat:+"FEATURES=$feat"} \
+		make -s -j"${jobs:-$(nproc)}" CC="$cc" WERROR=-Werror CFLAGS="-O2 -g $cflags" ${feat:+"FEATURES=$feat"} $more \
 			HARDEN="-fstack-protector-strong -U_FORTIFY_SOURCE" HARDEN_LD="-static -Wl,-z,relro,-z,now,-z,noexecstack" \
 			TEST_LDFLAGS="-Wl,--dynamic-linker=$ld -Wl,-rpath,$d/root/lib" \
 			OBJDIR="$d/obj" BIN="$d/titer" TESTDIR="$d/test" "$d/titer" $tests

@@ -210,6 +210,11 @@ typedef struct conn {
                                   * success, its first bytes only get that answer */
     int       cerr;               /* the errno of the last failed connection attempt */
 } conn;
+/* A held connection costs little more than this struct (its calloc chunk; the hello buffer is freed once the
+ * relay starts), so a larger one is a decision of its own: the bound moves with the reason in the same change
+ * (docs/DEVELOPER.md, src/proxy.c row). The bound is its size on 64-bit targets rounded up to 16 bytes, the
+ * step of malloc's chunks; 32-bit targets stay below it. */
+_Static_assert(sizeof(conn) <= 2000, "struct conn grew: the memory of every open connection grows with it");
 
 enum early_kind { EK_NONE, EK_HTTP, EK_SOCKS5, EK_SOCKS4 };
 
@@ -247,6 +252,10 @@ typedef struct worker {
     int       pipes[PIPE_POOL][2];/* empty pipes of closed connections, taken before pipe2 makes new ones */
     uint32_t  n_pipes;
     uint32_t  port_range;         /* IP_LOCAL_PORT_RANGE for upstream connects: this worker's share, 0 = none */
+    /* a connection's socket(2) or pipe2(2) that failed (enum fd_err): when its last line was written, and how many
+     * failed since then; one line a second at most for each, as a client's connections may fail at any rate */
+    uint64_t  fd_err_at[2];
+    uint32_t  fd_err_n[2];
     /* the bytes this worker's connections moved (titer_bytes_total): written by the worker alone as the
      * bytes move, read by the metrics; apart from the next worker's fields */
     atomic_uint_fast64_t m_up, m_down;
@@ -1470,6 +1479,25 @@ static void fail_before_relay(worker *w, conn *c, const char *result)
     }
 }
 
+/* socket(2) or pipe2(2) of a connection failed with err: a line at once, then one a second at most, which counts
+ * the failures since the line before (descriptors that ran out fail every connection a client opens) */
+enum fd_err { FE_SOCKET, FE_PIPE };
+static void fd_err(worker *w, enum fd_err k, int err)
+{
+    static const char *const call[] = { "socket", "pipe2" };
+    if (w->fd_err_at[k] && w->now_ms - w->fd_err_at[k] < 1000) {
+        w->fd_err_n[k]++;
+        return;
+    }
+    if (w->fd_err_n[k])
+        log_error("%s: %s (at most one such line a second; %u more since the last one)", call[k], strerror(err),
+                  (unsigned)w->fd_err_n[k]);
+    else
+        log_error("%s: %s (at most one such line a second)", call[k], strerror(err));
+    w->fd_err_at[k] = w->now_ms ? w->now_ms : 1;
+    w->fd_err_n[k] = 0;
+}
+
 /* What a lookup is for: the target the client named (explicit proxy, sni listener), the
  * upstream of the current attempt, or the rule's 'via' proxy. */
 
@@ -1682,7 +1710,7 @@ static const char *attempt(worker *w, conn *c)
     int fam = hop->ss_family;
     c->ufd = socket(fam, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (c->ufd < 0) {
-        log_error("socket: %s", strerror(errno));
+        fd_err(w, FE_SOCKET, errno);
         return "error";
     }
     int one = 1;
@@ -1958,7 +1986,7 @@ static void begin_relay(worker *w, conn *c)
         return;
     }
     if (pipe_get(w, c->pipe_cu) != 0 || pipe_get(w, c->pipe_uc) != 0) {
-        log_error("pipe2: %s", strerror(errno));
+        fd_err(w, FE_PIPE, errno);
         conn_free(w, c, "error", true, true);
         return;
     }
