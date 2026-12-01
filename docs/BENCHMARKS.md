@@ -2,7 +2,7 @@
 
 This document gives measured performance of titer next to nginx (`stream` with `ssl_preread`), sniproxy and a direct connection, the method behind the numbers, and what limits each number.
 
-Contents: [Results](#results) · [What the numbers mean](#what-the-numbers-mean) · [Method](#method) · [Pitfalls found while measuring](#pitfalls-found-while-measuring) · [Real sites through the demo](#real-sites-through-the-demo) · [Changes made from these measurements](#changes-made-from-these-measurements)
+Contents: [Results](#results) · [What the numbers mean](#what-the-numbers-mean) · [Method](#method) · [Pitfalls found while measuring](#pitfalls-found-while-measuring) · [Real sites through a desktop titer](#real-sites-through-a-desktop-titer) · [Changes made from these measurements](#changes-made-from-these-measurements)
 
 ## Results
 
@@ -54,9 +54,9 @@ All of it runs in a user and network namespace of its own (`unshare`), with `ip_
 - **TIME_WAIT table size.** With `tcp_max_tw_buckets` raised to 4 million, every upstream `connect()` searched a long list of TIME_WAIT sockets (`__inet_hash_connect`, 75% of titer's CPU in the profile) and titer reached only 33000 connections a second. With the kernel's default (131072) it reached 140000. A larger TIME_WAIT table does not help a proxy that opens many short connections to few upstreams.
 - **nginx's `worker_connections`** preallocates its connection tables: set to 200000, nginx used 863 MB with 10000 connections open; the benchmark sets 32768, enough for every test.
 
-## Real sites through the demo
+## Real sites through a desktop titer
 
-A script (aiohttp; read timeout 5 s, total 10 s) fetched pages of 406 public HTTPS sites through the demo titer (`make demo-install`: HTTP proxy 127.0.0.1:3910, SOCKS5 127.0.0.1:1080) over one uplink, 1000 requests per level:
+A script (aiohttp; read timeout 5 s, total 10 s) fetched pages of 406 public HTTPS sites through a titer on the same desktop (HTTP proxy 127.0.0.1:3910, SOCKS5 127.0.0.1:1080) over one uplink, 1000 requests per level:
 
 | requests at a time | through titer (SOCKS5 / HTTP) | the same sites without a proxy |
 |---|---|---|
@@ -64,7 +64,7 @@ A script (aiohttp; read timeout 5 s, total 10 s) fetched pages of 406 public HTT
 | 50 | 98.5% / 98.6% answered | 97.5% answered |
 | 200 | 17% / 23% answered | 50% answered |
 
-At 50 at a time titer answers as many requests as a direct connection. At 200 the requests time out with and without titer: the sites and the uplink, not titer, set the limit (titer's access log had only `ok`, `client-reset` (the client gave up), `denied` and `upstream-reset`, and its error log no warning). The direct run used a separate script with the same timeouts, so the 200 row compares orders of magnitude only. After the run titer held 135 connections whose clients had gone and whose servers had not yet closed their side; they end with the demo's `idle_timeout` (15 minutes); memory stayed at 27 MB.
+At 50 at a time titer answers as many requests as a direct connection. At 200 the requests time out with and without titer: the sites and the uplink, not titer, set the limit (titer's access log had only `ok`, `client-reset` (the client gave up), `denied` and `upstream-reset`, and its error log no warning). The direct run used a separate script with the same timeouts, so the 200 row compares orders of magnitude only. After the run titer held 135 connections whose clients had gone and whose servers had not yet closed their side; they end with that titer's `idle_timeout` (15 minutes); memory stayed at 27 MB.
 
 A second run, 1000 requests per level over 522 sites, the same timeouts:
 

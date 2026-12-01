@@ -141,8 +141,6 @@ expect 0 "rule 6 (examples/rules.conf:19): upstream 10.0.0.10:443,10.0.0.11:443 
 expect 0 "configuration examples/gateway.conf is valid: 3 listener(s), 14 rule(s) from 1 file(s), 2 list(s) with 4 name(s)" -- "$T" -t -c examples/gateway.conf
 expect 0 "rule 1 (examples/gateway.rules:4): deny reset" -- "$T" -c examples/gateway.conf -m "host ads.example"
 expect 0 "rule 12 (examples/gateway.rules:28): deny" -- "$T" -c examples/gateway.conf -m "listener guests proto udp host x.example"
-expect 0 "configuration examples/demo/titer.conf is valid: 3 listener(s), 4 rule(s) from 1 file(s)" -- "$T" -t -c examples/demo/titer.conf
-expect 0 "rule 2 (examples/demo/rules.conf:3): deny" -- "$T" -c examples/demo/titer.conf -m "host www.tiktok.com"
 expect 0 "configuration examples/reverse.conf is valid: 5 listener(s), 11 rule(s) from 1 file(s)" -- "$T" -t -c examples/reverse.conf
 expect 0 "rule 2 (examples/reverse.rules:6): upstream 10.0.2.10:443@3,10.0.2.11:443@1 lb weighted" -- "$T" -c examples/reverse.conf -m "listener public host shop.example.com"
 expect 0 "configuration examples/dns.conf is valid: 5 listener(s), 6 rule(s) from 1 file(s), 1 list(s) with 2 name(s)" -- "$T" -t -c examples/dns.conf

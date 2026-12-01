@@ -9,9 +9,8 @@ scrape_configs:
     static_configs:
       - targets: ['127.0.0.1:9180']
         labels:
-          instance: demo
-    # the login of titer's `admin_users` file (make demo-install writes it, make monitoring-up copies the
-    # password into titer.password)
+          instance: local
+    # the login `prometheus` of titer's `admin_users` file; its password is in titer.password (make monitoring-up)
     basic_auth:
       username: prometheus
       password_file: /etc/prometheus/titer.password

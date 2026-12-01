@@ -103,15 +103,16 @@ The admin endpoint speaks plain HTTP: the Basic login, the counters and the host
 
 With the endpoint on loopback (the packaged titer.conf has `admin` and `admin_users` as commented lines), Prometheus runs on the same machine, or a local collector scrapes it and forwards the samples.
 
-**The packaged stack.** packaging/monitoring holds a Prometheus and Grafana setup for Docker Compose: a scrape configuration, the alert rules below and a provisioned dashboard. `make demo-install` (a titer user service with a proxy on 127.0.0.1:3910, SOCKS5 on 127.0.0.1:1080 and the admin endpoint on 127.0.0.1:9180 with a generated `prometheus` login) is its target as installed:
+**The packaged stack.** packaging/monitoring holds a Prometheus and Grafana setup for Docker Compose: a scrape configuration, the alert rules below and a provisioned dashboard. Its target is a titer on the same machine with the admin endpoint on 127.0.0.1:9180 and the login `prometheus` in its `admin_users` file:
 
 ```
-make demo-install
-make monitoring-up      # Prometheus http://127.0.0.1:9090, Grafana http://127.0.0.1:3000
+make monitoring-password     # prints the line for titer's admin_users file
+make monitoring-password TITER_ADMIN_USERS=/etc/titer/admin.users
+make monitoring-up           # Prometheus http://127.0.0.1:9090, Grafana http://127.0.0.1:3000
 make monitoring-down
 ```
 
-`make monitoring-up` copies the demo's `prometheus` password into packaging/monitoring/titer.password (mode 600), generates the Grafana `admin` password once into packaging/monitoring/.env (neither file is committed) and starts both containers on the host's network, listening on 127.0.0.1 only; Prometheus keeps 15 days of data in ~/.local/share/titer-monitoring (`MONITORING_DATA`).
+`make monitoring-password` writes the password of the `prometheus` login into packaging/monitoring/titer.password (mode 600): with `TITER_ADMIN_USERS` set, it is taken from the `prometheus:` line of that file (no such line is an error); otherwise it is generated once and kept on later runs. Either way, the line `prometheus:PASSWORD` that titer's `admin_users` file needs is printed. `make monitoring-up` runs that step first, generates the Grafana `admin` password once into packaging/monitoring/.env (neither file is committed) and starts both containers on the host's network, listening on 127.0.0.1 only; Prometheus keeps 15 days of data in ~/.local/share/titer-monitoring (`MONITORING_DATA`).
 
 | File | Content |
 |---|---|

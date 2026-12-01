@@ -382,52 +382,25 @@ integ-systemd: titer
 integ-headers: check
 	python3 tests/integ/test_headers.py ./titer
 
-# the desktop demo (examples/demo): titer as this user's proxy on 127.0.0.1:3910 / SOCKS5 :1080 with
-# metrics on 127.0.0.1:9180, as the systemd user service titer-demo; DEMO_TITER: the binary it runs, a copy
-# built from the committed tree
-DEMO_TITER ?= $(HOME)/.local/lib/titer-demo/titer
-DEMO_DIR   ?= $(HOME)/.config/titer-demo
-DEMO_SRC   := build/demo-src
-# the build: HEAD, exported with git archive (uncommitted changes never reach it), built with the default
-# features, checked with titer -t against the demo's configuration, installed by rename (the running process keeps
-# its file) and the service restarted
-demo-binary:
-	rm -rf $(DEMO_SRC) && mkdir -p $(DEMO_SRC) && git archive HEAD | tar -x -C $(DEMO_SRC)
-	$(MAKE) --no-print-directory -C $(DEMO_SRC) titer
-	install -d -m 755 $(dir $(DEMO_TITER))
-	install -m 755 $(DEMO_SRC)/titer $(DEMO_TITER).new
-	! test -e $(DEMO_DIR)/titer.conf || $(DEMO_TITER).new -t -c $(DEMO_DIR)/titer.conf
-	mv -f $(DEMO_TITER).new $(DEMO_TITER)
-	@echo "demo binary: $(DEMO_TITER), $$(git log -1 --format='%h %s')"
-demo-update: demo-binary
-	systemctl --user restart titer-demo
-	@systemctl --user is-active titer-demo >/dev/null && echo "titer-demo runs $$($(DEMO_TITER) -V | head -1) ($$(git rev-parse --short HEAD))"
-demo-install: demo-binary
-	install -d -m 700 $(DEMO_DIR) $(HOME)/.config/systemd/user
-	test -e $(DEMO_DIR)/titer.conf || install -m 600 examples/demo/titer.conf $(DEMO_DIR)/titer.conf
-	test -e $(DEMO_DIR)/rules.conf || install -m 600 examples/demo/rules.conf $(DEMO_DIR)/rules.conf
-	test -s $(DEMO_DIR)/admin.users || (umask 077; printf 'prometheus:%s\n' "$$(openssl rand -hex 16)" > $(DEMO_DIR)/admin.users)
-	grep -q '^admin_users' $(DEMO_DIR)/titer.conf || printf 'admin_users admin.users\n' >> $(DEMO_DIR)/titer.conf
-	sed 's,@TITER@,$(DEMO_TITER),g' examples/demo/titer-demo.service > $(HOME)/.config/systemd/user/titer-demo.service
-	systemctl --user daemon-reload
-	systemctl --user enable --now titer-demo
-	systemctl --user restart titer-demo
-	@echo "titer demo: proxy 127.0.0.1:3910, SOCKS5 127.0.0.1:1080, metrics http://127.0.0.1:9180/metrics"
-
-demo-uninstall:
-	-systemctl --user disable --now titer-demo
-	rm -f $(HOME)/.config/systemd/user/titer-demo.service
-	systemctl --user daemon-reload
-	@echo "kept $(DEMO_DIR) (configuration and access log); it is removed by hand"
-
 # Prometheus (127.0.0.1:9090) and Grafana (127.0.0.1:3000) with the titer dashboard, in Docker
-# (packaging/monitoring); the Grafana admin password is generated once into packaging/monitoring/.env,
-# Prometheus logs in to titer with the password of the demo's admin.users (make demo-install)
+# (packaging/monitoring); the Grafana admin password is generated once into packaging/monitoring/.env.
+# Prometheus logs in to titer as `prometheus` with the password in packaging/monitoring/titer.password (mode 600):
+# taken from the `prometheus:` line of TITER_ADMIN_USERS (titer's admin_users file) when that is set, otherwise
+# generated once; the line for titer's admin_users file is printed
 MONITORING_DATA ?= $(HOME)/.local/share/titer-monitoring
 MONITORING = docker compose -f packaging/monitoring/docker-compose.yml --env-file packaging/monitoring/.env
-monitoring-up:
-	test -s $(DEMO_DIR)/admin.users || { echo "monitoring-up: no $(DEMO_DIR)/admin.users (make demo-install writes it)"; exit 1; }
-	(umask 077; sed -n 's/^prometheus://p' $(DEMO_DIR)/admin.users > packaging/monitoring/titer.password)
+MONITORING_PASSWORD = packaging/monitoring/titer.password
+TITER_ADMIN_USERS ?=
+monitoring-password:
+	if [ -n "$(TITER_ADMIN_USERS)" ]; then \
+	    grep -q '^prometheus:.' "$(TITER_ADMIN_USERS)" || { echo "monitoring-password: no prometheus login in $(TITER_ADMIN_USERS)"; exit 1; }; \
+	    (umask 077; sed -n 's/^prometheus://p' "$(TITER_ADMIN_USERS)" | head -n 1 > $(MONITORING_PASSWORD)); \
+	elif [ ! -s $(MONITORING_PASSWORD) ]; then \
+	    (umask 077; openssl rand -hex 16 > $(MONITORING_PASSWORD)); \
+	fi
+	chmod 600 $(MONITORING_PASSWORD)
+	@echo "titer's admin_users file needs the line: prometheus:$$(cat $(MONITORING_PASSWORD))"
+monitoring-up: monitoring-password
 	test -s packaging/monitoring/.env || (umask 077; printf 'GRAFANA_ADMIN_PASSWORD=%s\n' "$$(openssl rand -hex 12)" > packaging/monitoring/.env)
 	grep -q '^MONITORING_UID=' packaging/monitoring/.env || printf 'MONITORING_UID=%s\nMONITORING_GID=%s\n' "$$(id -u)" "$$(id -g)" >> packaging/monitoring/.env
 	grep -q '^MONITORING_DATA=' packaging/monitoring/.env || printf 'MONITORING_DATA=%s\n' "$(MONITORING_DATA)" >> packaging/monitoring/.env
@@ -694,7 +667,7 @@ DOC_FILES := README.md CHANGELOG.md docs/HANDBOOK.md docs/INSTALL.md docs/MONITO
              docs/ADMIN.md docs/DEPLOYMENT.md docs/CONCEPTS.md docs/COOKBOOK.md
 # the examples of the documentation: the files of examples/ itself (those git holds in a checkout, else every
 # file there); its directories lists and pages are installed as directories, the others not at all
-DOC_EXAMPLES_SKIP = -e '^examples/demo/' -e '^examples/lists/' -e '^examples/pages/'
+DOC_EXAMPLES_SKIP = -e '^examples/lists/' -e '^examples/pages/'
 IN_GIT = [ "$$(git rev-parse --show-toplevel 2>/dev/null)" = "$$(pwd -P)" ]
 install-doc:
 	install -d $(DESTDIR)$(DOCDIR)/docs/img $(DESTDIR)$(DOCDIR)/docs/handbook $(DESTDIR)$(DOCDIR)/examples/lists \
@@ -796,4 +769,4 @@ docker-test:
 clean:
 	rm -rf build titer
 
-.PHONY: gate servers-images integ-servers integ-handbook monitoring-tools integ-dashboard integ-cloud integ-kube integ-proxyproto-servers integ-units integ-dhcp integ-messages demo-binary demo-update demo-install demo-uninstall monitoring-up monitoring-down all features-matrix features-labs sizes sizes-measure cross cross-glibc check-min test-bins test check integ integ-quick integ-balance integ-sources integ-main integ-admin integ-headers integ-proxy integ-dns integ-quic integ-faults integ-hardening integ-upgrade integ-systemd asan tsan valgrind test-only clean-test mutate static install install-systemd install-openrc install-monitoring install-monitoring-systemd install-monitoring-openrc install-examples list-examples config-tarball install-config install-doc install-licences install-package dist rpm deb apk container container-test docker-test openwrt openwrt-test clean
+.PHONY: gate servers-images integ-servers integ-handbook monitoring-tools integ-dashboard integ-cloud integ-kube integ-proxyproto-servers integ-units integ-dhcp integ-messages monitoring-password monitoring-up monitoring-down all features-matrix features-labs sizes sizes-measure cross cross-glibc check-min test-bins test check integ integ-quick integ-balance integ-sources integ-main integ-admin integ-headers integ-proxy integ-dns integ-quic integ-faults integ-hardening integ-upgrade integ-systemd asan tsan valgrind test-only clean-test mutate static install install-systemd install-openrc install-monitoring install-monitoring-systemd install-monitoring-openrc install-examples list-examples config-tarball install-config install-doc install-licences install-package dist rpm deb apk container container-test docker-test openwrt openwrt-test clean

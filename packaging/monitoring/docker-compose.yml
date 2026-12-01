@@ -1,4 +1,4 @@
-# Prometheus and Grafana for titer (docs/MONITORING.md "Prometheus and Grafana"): make monitoring-up.
+# Prometheus and Grafana for titer (handbook chapter 17): make monitoring-up.
 # Both use the host's network and listen on 127.0.0.1 only: Prometheus :9090, Grafana :3000.
 # Prometheus reads titer's admin endpoint at 127.0.0.1:9180 with the login in titer.password
 # (prometheus.yml); Grafana asks for the admin login (password in .env).

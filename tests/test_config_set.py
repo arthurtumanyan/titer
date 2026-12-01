@@ -127,8 +127,7 @@ try:
             path = os.path.join(ex, conf) if installed else os.path.join(W, "src", conf)
             if not installed:      # a copy beside its files, so that only the build's refusal can stop it
                 if not os.path.isdir(os.path.join(W, "src")):
-                    shutil.copytree(os.path.join(ROOT, "examples"), os.path.join(W, "src"),
-                                    ignore=shutil.ignore_patterns("demo"))
+                    shutil.copytree(os.path.join(ROOT, "examples"), os.path.join(W, "src"))
                     for dp, ds, fs in os.walk(os.path.join(W, "src")):
                         for x in ds + fs:
                             os.chmod(os.path.join(dp, x), 0o755 if x in ds else 0o644)
@@ -153,7 +152,6 @@ try:
     allset = set(example_set("full"))
     src = []
     for dp, ds, fs in os.walk(os.path.join(ROOT, "examples")):
-        ds[:] = [x for x in ds if x != "demo"]
         src += [os.path.relpath(os.path.join(dp, f), os.path.join(ROOT, "examples")) for f in fs]
     src = sorted(f for f in src if f != "README.md" and not f.startswith("."))
     check("every configuration file of examples/ is in the set of the default build", set(src) <= allset,
