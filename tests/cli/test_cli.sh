@@ -350,7 +350,8 @@ stop_titer "$tp"
 if grep -q "open-file limit 791 is low for max_connections 100" "$tmp/fd4.err"; then pass=$((pass + 1)); else
     fail=$((fail + 1)); echo "FAIL: fd limit one short: no warning"; cat "$tmp/fd4.err"; fi
 # a dns listener adds a descriptor per forwarded query and TCP client (1024 + 256); one short: the warning names it
-printf 'listen 127.0.0.1:%s dns\nmax_connections 100\nworkers 2\n' "$port" > "$tmp/fd5.conf"
+# (dns_upstream is given: a build system without a DNS server in /etc/resolv.conf refuses a dns listener without one)
+printf 'listen 127.0.0.1:%s dns\ndns_upstream 192.0.2.53:53\nmax_connections 100\nworkers 2\n' "$port" > "$tmp/fd5.conf"
 prlimit --nofile=256:4096 "$T" -c "$tmp/fd5.conf" 2> "$tmp/fd5.err" &
 tp=$!
 for _ in $(seq 50); do grep -qs started "$tmp/fd5.err" && break; sleep 0.1; done

@@ -6,7 +6,7 @@
 # names into titer-debugsource, and leaves the installed binary without it.
 Name:           titer
 Version:        1.0.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Hostname-aware traffic router and proxy that never decrypts
 License:        AGPL-3.0-only
 URL:            https://titer.network
@@ -187,5 +187,8 @@ fi
 %dir %attr(0750,titer,titer) %{_localstatedir}/log/titer
 
 %changelog
+* Tue Dec 01 2026 Arthur Tumanyan <arthurtumanyan@gmail.com> - 1.0.0-2
+- Test of the open-file limit with a dns listener independent of the build system's resolver.
+
 * Tue Nov 17 2026 Arthur Tumanyan <arthurtumanyan@gmail.com> - 1.0.0-1
 - First release of titer.
