@@ -9,11 +9,14 @@
 #   apk  packaging/alpine/APKBUILD, pkgver: VERSION_preDATE, with the tarball and directory of VERSION kept
 #        (apk versions hold no letters after a suffix, so the commit is not in them; _pre sorts below the
 #        release, where _git would sort above it)
+#   OpenWrt  packaging/openwrt/net/titer/Makefile, PKG_RELEASE: 0 (VERSION-r0 below the release's VERSION-r1; one
+#        version for every snapshot of VERSION, as neither opkg's nor apk's version holds the commit here in a form
+#        that the other sorts below the release)
 # DATE is the commit's date (YYYYMMDD, UTC), SHA its id (the first seven hex digits are taken). The version
 # files have to agree first (.github/scripts/version.sh); src/titer.h keeps VERSION, so titer -V of a snapshot
 # names the version it precedes. Only the work tree changes; nothing is committed.
-# Exit 0: the three versions on standard output, "deb V", "rpm V-R", "apk V-r0"; 1: the files disagree or an edit
-# did not apply (named); 2: usage.
+# Exit 0: the four versions on standard output, "deb V", "rpm V-R", "apk V-r0", "openwrt V-r0"; 1: the files
+# disagree or an edit did not apply (named); 2: usage.
 # usage: .github/scripts/snapshot.sh DATE SHA     (in the top directory of the tree)
 set -u
 usage() { echo "usage: .github/scripts/snapshot.sh YYYYMMDD SHA  (in the top directory)" >&2; exit 2; }
@@ -46,6 +49,8 @@ edit packaging/alpine/APKBUILD '
         print "source=\"$pkgname-" v ".tar.gz\""; print "builddir=\"$srcdir/$pkgname-" v "\""; s = 1; next }
     { print }
     END { if (!s) n = -9 }'
+edit packaging/openwrt/net/titer/Makefile '/^PKG_RELEASE:=/ && !r { r = 1; print "PKG_RELEASE:=0"; n++; next } { print }'
 echo "deb $deb"
 echo "rpm $v-$rel"
 echo "apk $apk-r0"
+echo "openwrt $v-r0"

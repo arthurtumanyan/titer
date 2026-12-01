@@ -25,6 +25,10 @@ trap 'rm -rf "$T"' EXIT
 chmod 755 "$T"
 cp "$BIN" "$T/titer"
 ln -s titer "$T/titerctl"
+# the shim of the short sysctl write, for a dynamically linked titer
+if command -v "${CC:-cc}" > /dev/null 2>&1 && ! file -L "$BIN" 2> /dev/null | grep -q 'statically linked'; then
+    "${CC:-cc}" -shared -fPIC -o "$T/short.so" "$ROOT/tests/cli/sysctl_short.c" -ldl 2> /dev/null || rm -f "$T/short.so"
+fi
 
 cat > "$T/in.sh" << 'EOF'
 set -u
@@ -113,6 +117,18 @@ echo 0 > /proc/sys/net/ipv4/ip_forward
 check "forwarding ipv4: recorded" sh -c "titer system apply -c $T/fwd.conf && grep -q '\"before\": \"0\"' $J"
 echo 0 > /proc/sys/net/ipv4/ip_forward
 check "set back by someone else: left as it is, the entry dropped" sh -c "titer system undo && test ! -e $J && test \$(cat /proc/sys/net/ipv4/ip_forward) = 0"
+
+# a sysctl handler that takes the number and leaves the newline after it unread (the IPv6 forwarding of Linux 6.12,
+# tests/cli/sysctl_short.c): apply sets the key all the same, undo puts it back
+if [ -e "$T/short.so" ]; then
+    echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+    printf 'listen 127.0.0.1:3910 proxy\nforwarding ipv6\n' > "$T/fwd6.conf"
+    check "forwarding ipv6 through a handler that leaves the newline unread: applied" sh -c \
+        "LD_PRELOAD=$T/short.so titer system apply -c $T/fwd6.conf && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1"
+    check "... and taken back" sh -c "LD_PRELOAD=$T/short.so titer system undo && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 0 && test ! -e $J"
+else
+    echo "skip: the short-write check (no shared shim: no C compiler, or a static titer)"
+fi
 
 # transparent (NAT): a LAN listener on both families, specific addresses, every interface
 cat > "$T/nat.conf" << 'C'

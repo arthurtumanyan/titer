@@ -1,0 +1,9 @@
+# The OpenWrt SDK images (openwrt/sdk on Docker Hub) by the digest of each tag of OPENWRT_SDKS, as pulled on
+# 2026-12-01: packaging/openwrt-build.sh and packaging/openwrt-feed.sh run only these (a tag that a registry
+# replaced is not used); tests/cli/test_ci.sh holds this list to OPENWRT_SDKS. A new SDK release gets its line here.
+x86-64-24.10.8 sha256:b28d5e4087dbd3f815a8bf5440a11e54e6bbd3d7400c3729d872e7940a4a77c1
+x86-64-25.12.6 sha256:a17d6436f7add9207513b6edd0370f5a1aeeceeedf3c9080de8909112892f261
+ramips-mt7621-24.10.8 sha256:40a1aae0021865b2b9d74bcedae17ad84d64760f8a16bbc0e71604002e962120
+ath79-generic-24.10.8 sha256:f74711f80a739b84d3a04fa5b42126d0aed76eba749004abe45852e0d5494e4b
+mediatek-filogic-24.10.8 sha256:4109260d68a593972d0d0408e6e439472cd02df9a29a3a9383fd52bd97707a4a
+armsr-armv7-24.10.8 sha256:82d4098af931c7ac810c73f4aa8db6a996478b7bb6148b2e1f0734a4edb9848b

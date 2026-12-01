@@ -509,6 +509,8 @@ check: titer test-only $(if $(FEAT_OFF),,check-min)
 	  { cat build/test-dist.out; exit 1; }; tail -1 build/test-dist.out
 	@tests/cli/test_ci.sh > build/test-ci.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-ci.out; exit 1; }; tail -1 build/test-ci.out
+	@tests/cli/test_feedsign.sh > build/test-feedsign.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
+	  { cat build/test-feedsign.out; exit 1; }; tail -1 build/test-feedsign.out
 	@tests/cli/test_monitoring_pkg.sh > build/test-monitoring-pkg.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-monitoring-pkg.out; exit 1; }; tail -1 build/test-monitoring-pkg.out
 	@tests/cli/test_cross_binfmt.sh > build/test-cross-binfmt.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \

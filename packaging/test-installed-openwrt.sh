@@ -5,10 +5,10 @@
 # packaging/openwrt-qemu.py:  test-installed-openwrt.sh STEP PKGDIR
 # STEP: install (titer, the full variant), base, redirect-on, redirect-check, rest, variants, stuck (each variant
 # refused beside titer leaving nothing, opkg's stuck state with a package that has no conflicts, the recovery and
-# the switch both ways).
+# the switch both ways), feed (titer from the signed feed: test-installed-openwrt.sh feed PKGDIR ADDRESS).
 # The LAN address is 192.168.1.1 (eth0, br-lan); uhttpd on port 80 is the server behind titer.
 # Output: "ok N - text" or "not ok N - text"; the exit status is the number of failed checks.
-# proves: F-OPENWRT F-CONFIG-SET F-LICENCES
+# proves: F-OPENWRT F-OPENWRT-FEED F-CONFIG-SET F-LICENCES
 
 step=$1
 pkgdir=$2
@@ -133,24 +133,30 @@ base)
 	check "stop: no titer process" wait_for 5 stopped
 	check "start with an error refused" sh -c 'echo "no_such_directive 1" >> /etc/titer/titer.conf; /etc/init.d/titer start; cp /tmp/titer.conf.orig /etc/titer/titer.conf; sleep 1; ! pidof titer'
 	# /var is /tmp, where every user may create names: a link put at a directory the init script makes is
-	# refused, and /var/lib/titer (not used on OpenWrt) is not made, so a link there is never followed
-	mkdir -p /tmp/victim /tmp/lib
+	# refused, /var/run/titer (titer's) as well as /var/lib/titer (root's: the journal of titer system apply)
+	mkdir -p /tmp/victim
 	chmod 0755 /tmp/victim
-	ln -s /tmp/victim /tmp/lib/titer
 	rm -rf /var/run/titer
 	ln -s /tmp/victim /var/run/titer
 	check "start with a link at /var/run/titer refused, with the reason in the log" \
 		sh -c '/etc/init.d/titer start; sleep 1; ! pidof titer && logread -e titer | grep -q "not started: /var/run/titer: /var/run/titer is a link"'
 	check "... the directory it names is unchanged (root's, 0755)" sh -c 'ls -ld /tmp/victim | grep -q "^drwxr-xr-x .* root .*root "'
 	rm /var/run/titer
+	mkdir -p /tmp/lib
+	rm -rf /tmp/lib/titer
+	ln -s /tmp/victim /tmp/lib/titer
+	check "start with a link at /var/lib/titer refused, with the reason in the log" \
+		sh -c '/etc/init.d/titer start; sleep 1; ! pidof titer && logread -e titer | grep -q "not started: /var/lib/titer: /var/lib/titer is a link"'
+	check "... the directory it names is unchanged and empty" sh -c 'ls -ld /tmp/victim | grep -q "^drwxr-xr-x .* root .*root " && [ -z "$(ls -A /tmp/victim)" ]'
+	rm /tmp/lib/titer
 	check "start" /etc/init.d/titer start
 	check "start: running" wait_for 5 running
 	# the control socket made: the redirect step's reload asks titer over it (a reload during the start finds none)
 	check "start: the control socket is there" wait_for 5 test -S /var/run/titer/titer.sock
-	check "start: a link at /var/lib/titer is not followed (the directory it names is unchanged)" \
-		sh -c 'ls -ld /tmp/victim | grep -q "^drwxr-xr-x .* root .*root "'
+	check "start: /var/lib/titer made, root's, mode 0755 (made after every boot: /var is in memory)" \
+		sh -c 'ls -ld /var/lib/titer | grep -q "^drwxr-xr-x .* root .*root "'
 	check "start: /var/run/titer is titer's, mode 0750" sh -c 'ls -ld /var/run/titer | grep -q "^drwxr-x--- .* titer .*titer "'
-	rm -rf /tmp/lib /tmp/victim
+	rm -rf /tmp/victim
 	;;
 redirect-on)
 	uci set titer.main.redirect=1 && uci commit titer
@@ -281,6 +287,61 @@ stuck)
 	check "switch titer-forward -> titer again" sw titer-forward titer
 	check "titer runs" wait_for 5 running
 	[ $fmt = apk ] || check "no titer entry wanted but not installed after the switches" sh -c '! grep -A4 "^Package: titer" /usr/lib/opkg/status | grep -q "^Status: install .* not-installed$"'
+	;;
+feed)
+	# titer from the signed feed (packaging/openwrt-feed.sh) over HTTP, with the commands of docs/INSTALL.md "OpenWrt";
+	# $3 is the address of packaging/openwrt-qemu.py's server: feed/ the feed, redir/ redirections to it (as the
+	# download address of a GitHub release answers), foreign/ the packages signed with another key, tampered/ the
+	# indexes changed after their signature. titer (the full variant) is installed: the stuck step ends with it, and
+	# this step ends with titer installed from the feed. The distribution's own feeds are set aside meanwhile (the
+	# guest may have no internet) and put back at the end.
+	base=${3:-}
+	[ -n "$base" ] || { nok "no address of the feed"; exit 1; }
+	check "titer removed" pkg_del titer
+	if [ $fmt = apk ]; then
+		mv /etc/apk/repositories.d/distfeeds.list /tmp/distfeeds.save
+		feed() { echo "$base/$1/packages.adb" > /etc/apk/repositories.d/customfeeds.list; apk update > /tmp/upd 2>&1; }
+		add() { apk add titer; }
+		refused() { feed "$1"; if apk add titer > /tmp/add 2>&1; then apk del titer > /dev/null 2>&1; cat /tmp/add; return 1; fi; }
+	else
+		mv /etc/opkg/distfeeds.conf /tmp/distfeeds.save
+		cp /etc/opkg/customfeeds.conf /tmp/customfeeds.save
+		feed() { cp /tmp/customfeeds.save /etc/opkg/customfeeds.conf; echo "src/gz titer $base/$1" >> /etc/opkg/customfeeds.conf; opkg update > /tmp/upd 2>&1; }
+		add() { opkg install titer; }
+		refused() { feed "$1"; if opkg install titer > /tmp/add 2>&1; then opkg remove titer > /dev/null 2>&1; cat /tmp/add; return 1; fi; }
+	fi
+	check "without the feed's key, its index is refused" refused redir
+	if [ $fmt = apk ]; then
+		check "the key installed (wget into /etc/apk/keys)" wget -q -O /etc/apk/keys/titer-feed.pem "$base/redir/titer-feed.pem"
+		info "sha256 of the key: $(sha256sum /etc/apk/keys/titer-feed.pem | cut -d' ' -f1)"
+	else
+		check "the key fetched (wget)" wget -q -O /tmp/titer-feed.pub "$base/redir/titer-feed.pub"
+		check "the key installed (opkg-key add)" opkg-key add /tmp/titer-feed.pub
+		fp=$(usign -F -p /tmp/titer-feed.pub)
+		info "fingerprint of the key: $fp"
+		check "the key is /etc/opkg/keys/FINGERPRINT" test -s "/etc/opkg/keys/$fp"
+	fi
+	check "an index signed with another key is refused" refused foreign
+	check "an index changed after its signature is refused" refused tampered
+	check "the feed's index is taken (through a redirection)" feed redir
+	check "titer installs from the feed" add
+	if [ $fmt = apk ]; then
+		check "... the version of the feed" sh -c "apk info -e titer && apk list --installed titer | grep -q '^titer-1'"
+	else
+		check "... the version of the feed" sh -c "opkg list-installed titer | grep -q '^titer - 1'"
+	fi
+	check "... and runs" wait_for 5 running
+	check "... titer -V" titer -V
+	# the distribution's feeds back, the test feed and key out
+	if [ $fmt = apk ]; then
+		mv /tmp/distfeeds.save /etc/apk/repositories.d/distfeeds.list
+		: > /etc/apk/repositories.d/customfeeds.list
+		rm -f /etc/apk/keys/titer-feed.pem
+	else
+		mv /tmp/distfeeds.save /etc/opkg/distfeeds.conf
+		cp /tmp/customfeeds.save /etc/opkg/customfeeds.conf
+		rm -f "/etc/opkg/keys/$fp"
+	fi
 	;;
 *)
 	echo "unknown step $step" >&2

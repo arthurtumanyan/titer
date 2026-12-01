@@ -9,7 +9,16 @@
 # user network; the host's port FWD reaches the guest's 192.168.1.1:80 through br-lan, which is
 # how the redirect check makes a LAN client connection. Every wait is bounded. Exit status: the
 # number of failed checks (or 1 for a boot or console failure). OPENWRT_STEPS picks steps (default: all).
-import os, re, selectors, shutil, socket, subprocess, sys, tarfile, tempfile, time, urllib.request, uuid, zlib
+# OPENWRT_FEED names a signed feed (packaging/openwrt-feed.sh) and OPENWRT_FEED_FOREIGN one of the same packages
+# signed with another key: the step feed (last) then installs titer from the feed over HTTP from this host
+# (192.168.1.2 in the guest), as the release's feed is installed (docs/INSTALL.md "OpenWrt"). The server answers
+#   /feed/FILE       the feed's file
+#   /redir/FILE      a redirection (302) to /feed/FILE, as the download address of a GitHub release answers
+#   /foreign/FILE    the foreign feed's file
+#   /tampered/FILE   the feed's file, but the indexes changed after their signature (opkg: another version of
+#                    titer in Packages and Packages.gz; apk: a byte of the signed block of packages.adb)
+
+import gzip, http.server, os, re, selectors, shutil, socket, subprocess, sys, tarfile, tempfile, threading, time, urllib.request, uuid, zlib
 
 BOOT_TIMEOUT = 600     # seconds; qemu without KVM boots OpenWrt in about a minute
 STEP_TIMEOUT = 300
@@ -59,7 +68,59 @@ class Console:
         text = out.decode(errors='replace').replace('\r', '')
         return status, text[:text.rindex('__RC=')]
 
-    return 0
+def feed_server(feed, foreign, work):
+    """the HTTP server of the step feed on 127.0.0.1 (the guest's 192.168.1.2); returns it and its port"""
+    tampered = os.path.join(work, 'tampered')
+    shutil.copytree(feed, tampered)
+    pk = os.path.join(tampered, 'Packages')
+    if os.path.exists(pk):
+        with open(pk) as f:
+            text = f.read()
+        changed = re.sub(r'(?m)^(Package: titer\nVersion: )\S+', r'\g<1>9.9.9-r9', text, count=1)
+        assert changed != text, 'no titer entry in Packages'
+        with open(pk, 'w') as f:
+            f.write(changed)
+        with open(pk, 'rb') as f, gzip.GzipFile(pk + '.gz', 'wb', mtime=0) as g:
+            g.write(f.read())
+    adb = os.path.join(tampered, 'packages.adb')
+    if os.path.exists(adb):
+        # a byte of the signed ADB block (the first block: after the file header and its own 4-byte header) of an
+        # uncompressed index; of a compressed one, the last byte of the stream (the padding of the signature block
+        # is not signed, so the end of an uncompressed file would prove nothing)
+        with open(adb, 'r+b') as f:
+            data = f.read()
+            at = 16 if data[:4] == b'ADB.' else len(data) - 1
+            f.seek(at)
+            f.write(bytes([data[at] ^ 0xff]))
+    roots = {'feed': feed, 'foreign': foreign, 'tampered': tampered}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            print('# feed server: ' + fmt % args)
+
+        def do_GET(self):
+            parts = self.path.split('?')[0].strip('/').split('/')
+            if len(parts) == 2 and parts[0] == 'redir' and re.fullmatch(r'[A-Za-z0-9._-]+', parts[1]):
+                self.send_response(302)
+                self.send_header('Location', f'http://192.168.1.2:{self.server.server_port}/feed/{parts[1]}')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if len(parts) != 2 or parts[0] not in roots or not re.fullmatch(r'[A-Za-z0-9._-]+', parts[1]) \
+                    or not os.path.isfile(os.path.join(roots[parts[0]], parts[1])):
+                self.send_error(404)
+                return
+            with open(os.path.join(roots[parts[0]], parts[1]), 'rb') as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_port
 
 def main():
     if len(sys.argv) != 3:
@@ -83,6 +144,12 @@ def main():
         with open(data, 'ab') as f:
             f.truncate((os.path.getsize(data) + 1023) // 1024 * 1024 + 1024 * 1024)
         fwd = free_port()
+        feed, foreign = os.environ.get('OPENWRT_FEED'), os.environ.get('OPENWRT_FEED_FOREIGN')
+        srv = None
+        if feed:
+            if not foreign:
+                sys.exit('openwrt-qemu.py: OPENWRT_FEED needs OPENWRT_FEED_FOREIGN')
+            srv, feed_port = feed_server(feed, foreign, work)
         # SMBIOS type 1 (a UUID and a serial number) as on x86 hardware
         qemu = ['qemu-system-x86_64', '-m', '256', '-smp', '2', '-display', 'none', '-monitor', 'none',
                 '-smbios', f'type=1,uuid={uuid.uuid4()},serial=QEMU-{os.getpid()}',
@@ -124,7 +191,7 @@ def main():
                 raise RuntimeError('the package disk could not be read')
             # OPENWRT_STEPS (space-separated) runs only those steps, in that order (install first: it adds titer)
             steps = os.environ.get('OPENWRT_STEPS', '').split() or \
-                ['install', 'base', 'redirect-on', 'redirect-check', 'rest', 'variants', 'stuck']
+                ['install', 'base', 'redirect-on', 'redirect-check', 'rest', 'variants', 'stuck'] + (['feed'] if feed else [])
             for step in steps:
                 if step == 'redirect-check':
                     # a LAN client: the host's connection arrives on br-lan with destination 192.168.1.1:80
@@ -134,7 +201,8 @@ def main():
                             print(f'# LAN client fetch through the redirect: HTTP {r.status}')
                     except Exception as e:
                         print(f'# LAN client fetch through the redirect failed: {e}')
-                st, out = con.run(f'sh /tmp/p/test-installed-openwrt.sh {step} /tmp/p 2>&1')
+                extra = f' http://192.168.1.2:{feed_port}' if step == 'feed' and srv else ''
+                st, out = con.run(f'sh /tmp/p/test-installed-openwrt.sh {step} /tmp/p{extra} 2>&1')
                 sys.stdout.write(out)
                 sys.stdout.flush()
                 failed += st
@@ -150,6 +218,8 @@ def main():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if srv:
+                srv.shutdown()
             log.close()
         print(f'# {os.path.basename(image)}: {"all checks passed" if not failed else f"{failed} failed"}')
         return min(failed, 125)

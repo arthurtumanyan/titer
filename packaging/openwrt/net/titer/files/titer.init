@@ -58,6 +58,34 @@ dirs() {
 	done
 }
 
+# The directories of the journal of titer system apply (/var/lib/titer/changes.json, titer(8) "SYSTEM CHANGES"):
+# /var is /tmp in memory on OpenWrt, so /var/lib and /var/lib/titer are made after every boot, by mkdir as root,
+# mode 0755. One that is there already has to be a directory of root's that is no link and not writable by group or
+# others (/tmp is sticky: a name made there by another user stays that user's and is refused), else titer is not
+# started.
+root_dir() {
+	[ -L "$1" ] && { echo "$1 is a link"; return 1; }
+	[ -e "$1" ] || mkdir -m 0755 "$1" || { echo "$1 could not be made"; return 1; }
+	[ -L "$1" ] && { echo "$1 is a link"; return 1; }
+	set -- "$1" $(ls -ld "$1")
+	case $4:$2 in
+	root:d????w* | root:d???????w*) echo "$1 is writable by group or others"; return 1 ;;
+	root:d*) ;;
+	*) echo "$1 is not a directory of root's"; return 1 ;;
+	esac
+}
+
+journal_dirs() {
+	local d why
+	for d in /var/lib /var/lib/titer; do
+		why=$(root_dir "$d") || {
+			logger -t titer -p daemon.err "not started: $d: $why"
+			echo "titer: not started: $d: $why" >&2
+			return 1
+		}
+	done
+}
+
 check() {
 	"$PROG" -t -c "$1" > /dev/null || {
 		logger -t titer -p daemon.err "$1 has errors (titer -t -c $1)"
@@ -112,6 +140,7 @@ start_service() {
 		echo "titer: not started: redirect '1' and 'firewall yes' in $conf both set up table inet titer" >&2
 		return 1
 	fi
+	journal_dirs || return 1
 	"$PROG" system apply -c "$conf" || return 1
 	redirect_up "$conf" || return 1
 
@@ -151,6 +180,7 @@ reload_service() {
 	config_get conf main conf /etc/titer/titer.conf
 	[ "$enabled" = 1 ] || { stop; return 0; }
 	check "$conf" || return 1
+	journal_dirs || return 1
 	"$PROG" system apply -c "$conf" || return 1
 	redirect_up "$conf" || return 1
 	if [ "$(ubus call service list "{\"name\":\"titer\"}" 2> /dev/null | jsonfilter -e '@.titer.instances.main.running')" = true ]; then

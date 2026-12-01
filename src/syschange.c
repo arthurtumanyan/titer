@@ -702,12 +702,22 @@ static bool sysctl_write(const char *key, const char *val, char *err, size_t err
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return fail(err, errlen, "sysctl %s: %s", key, strerror(errno));
-    int n = snprintf(line, sizeof line, "%s\n", val);
-    bool ok = write(fd, line, (size_t)n) == n;
+    /* the number alone, in one write: a handler may take the number and leave a newline after it unread (the
+     * IPv6 forwarding handler of Linux 6.12 returned 1 for "1\n"), and a second write at a non-zero position is
+     * ignored by the kernel; what the key holds afterwards is read back */
+    int n = snprintf(line, sizeof line, "%s", val);
+    errno = 0;
+    ssize_t k = write(fd, line, (size_t)n);
     int e = errno;
     close(fd);
-    if (!ok)
+    if (k < 0)
         return fail(err, errlen, "sysctl %s=%s: %s", key, val, strerror(e));
+    char now[32];
+    if (!sysctl_read(key, now, sizeof now, err, errlen))
+        return false;
+    if (strcmp(now, val) != 0)
+        return fail(err, errlen, "sysctl %s=%s: the key holds %s after the write (%zd of %d bytes taken)", key, val, now,
+                    k, n);
     return true;
 }
 

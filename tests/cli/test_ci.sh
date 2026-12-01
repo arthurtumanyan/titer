@@ -7,8 +7,8 @@
 #   pull_request_target, an expression inside a script, a secret outside the environment "release", a job without
 #   a time limit;
 # - version.sh prints the version of a tree whose files agree and takes its tag vVERSION; a tag of another
-#   version, a tag without the v, a spec, an APKBUILD or a debian/changelog of another version and a changelog
-#   without the version's section are refused, each named; the version files of this tree agree;
+#   version, a tag without the v, a spec, an APKBUILD, an OpenWrt Makefile or a debian/changelog of another version
+#   and a changelog without the version's section are refused, each named; the version files of this tree agree;
 # - notes.sh prints the section of one version without its neighbours, and refuses a version without a section;
 # - pick.sh takes the packages of the architecture asked for, the packages without an architecture only with
 #   keep, names the apk files by their architecture and leaves out the second release and the key of the build;
@@ -16,10 +16,15 @@
 # - assets.sh gathers the files of several jobs once each, writes SHA256SUMS that sha256sum -c accepts, refuses two
 #   different files of one name, and with --sums writes the list again with a file added later, itself apart; the
 #   ~ of a snapshot version is published as -, a name with another character is refused;
-# - snapshot.sh gives debian/changelog, the spec and the APKBUILD of this tree's version files the snapshot
-#   version of a commit and keeps src/titer.h; each version sorts below the release (dpkg, rpm, apk where they are
-#   installed); a tree that has one already, an APKBUILD without the line it rewrites, a date or an id of another
+# - snapshot.sh gives debian/changelog, the spec, the APKBUILD and the OpenWrt Makefile of this tree's version files
+#   the snapshot version of a commit and keeps src/titer.h; each version sorts below the release (dpkg, rpm, apk
+#   where they are installed; the OpenWrt package by its PKG_RELEASE 0 below the tree's); a tree that has one already, an APKBUILD without the line it rewrites, a date or an id of another
 #   form are refused;
+# - the OpenWrt SDKs of the matrix of packages.yml are the Makefile's OPENWRT_SDKS; each has its image digest in
+#   packaging/openwrt/sdk.digests, packaging/openwrt-build.sh and openwrt-feed.sh run images by digest only (the feed's
+#   image with a scratch directory, never OUT), and the feed's secret keys are read by feedsign.py on the host only
+#   (no container run sees them, in the script or in the step of release.yml that holds the secrets); each of six
+#   planted breaches is found;
 # - the table "Getting the packages" of docs/INSTALL.md names the kinds, images and architectures of the matrix of
 #   packages.yml, and for each kind the files pick.sh takes from what a build of each architecture leaves, no more;
 # - sbom.py writes an SPDX 2.3 document with the version, the licence, the components of the notices that titer
@@ -63,10 +68,11 @@ plant "a job without a time limit" latest.yml '/^    timeout-minutes:/d' "no tim
 
 # ---- version.sh
 tree() {    # a tree of version $1 in $tmp/v
-    rm -rf "$tmp/v" && mkdir -p "$tmp/v/src" "$tmp/v/packaging/alpine" "$tmp/v/debian" || exit 1
+    rm -rf "$tmp/v" && mkdir -p "$tmp/v/src" "$tmp/v/packaging/alpine" "$tmp/v/packaging/openwrt/net/titer" "$tmp/v/debian" || exit 1
     echo "#define TITER_VERSION \"$1\"" > "$tmp/v/src/titer.h"
     printf 'Name: titer\nVersion:        %s\nRelease: 1\n' "$1" > "$tmp/v/packaging/titer.spec"
     printf 'pkgname=titer\npkgver=%s\npkgrel=0\n' "$1" > "$tmp/v/packaging/alpine/APKBUILD"
+    printf 'PKG_NAME:=titer\nPKG_VERSION:=%s\nPKG_RELEASE:=1\n' "$1" > "$tmp/v/packaging/openwrt/net/titer/Makefile"
     printf 'titer (%s) unstable; urgency=medium\n\n  * x\n\n -- A B <a@b.example>  Tue, 17 Nov 2026 10:00:00 +0400\n' "$1" > "$tmp/v/debian/changelog"
     printf '# Changelog\n\n## %s\n\n- second\n\n## 2.3.3\n\n- first\n' "$1" > "$tmp/v/CHANGELOG.md"
 }
@@ -83,12 +89,14 @@ refused "a tag without the v" "not vX.Y.Z" 2.3.4
 refused "a tag with a suffix" "not vX.Y.Z" v2.3.4-rc1
 sed -i 's/^Version:.*/Version: 2.3.5/' "$tmp/v/packaging/titer.spec"; refused "a spec of another version" "titer.spec has Version 2.3.5"
 tree 2.3.4; sed -i 's/^pkgver=.*/pkgver=2.3/' "$tmp/v/packaging/alpine/APKBUILD"; refused "an APKBUILD of another version" "APKBUILD has pkgver 2.3"
+tree 2.3.4; sed -i 's/^PKG_VERSION:=.*/PKG_VERSION:=2.3.5/' "$tmp/v/packaging/openwrt/net/titer/Makefile"
+refused "an OpenWrt Makefile of another version" "Makefile has PKG_VERSION 2.3.5"
 tree 2.3.4; sed -i '1s/2.3.4/2.3.40/' "$tmp/v/debian/changelog"; refused "a debian/changelog of another version" "debian/changelog starts with 2.3.40"
 tree 2.3.4; sed -i '1s/2.3.4/2.3.4-2/' "$tmp/v/debian/changelog"
 [ "$(ver)" = 2.3.4 ] && ok "version: a package revision in debian/changelog is taken" || no "version with a package revision: $(cat "$tmp/err")"
 tree 2.3.4; sed -i 's/^## 2.3.4$/## Unreleased/' "$tmp/v/CHANGELOG.md"; refused "a changelog without the section" 'no section "## 2.3.4"'
 # the version files of this tree (its changelog apart: a scratch one with the section)
-tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
+tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD packaging/openwrt/net/titer/Makefile debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
 real=$(sed -n 's/.*TITER_VERSION "\(.*\)"/\1/p' "$top/src/titer.h")
 printf '## %s\n\n- x\n' "$real" > "$tmp/v/CHANGELOG.md"
 [ -n "$real" ] && [ "$(ver)" = "$real" ] && ok "version: the version files of this tree agree ($real)" || no "version files of this tree: $(cat "$tmp/err")"
@@ -151,11 +159,11 @@ sh "$sc/assets.sh" "$a" "$tmp/rel4" > /dev/null 2> "$tmp/err"
 rm -rf "$a/odd"
 
 # ---- snapshot.sh
-tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
+tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD packaging/openwrt/net/titer/Makefile debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
 printf '## %s\n\n- x\n' "$real" > "$tmp/v/CHANGELOG.md"; mkdir -p "$tmp/v/.github"; cp -r "$sc" "$tmp/v/.github/"
 snap() { (cd "$tmp/v" && sh .github/scripts/snapshot.sh "$@" 2> "$tmp/err"); }
 out=$(snap 20261201 0123456789abcdef0123456789abcdef01234567)
-want=$(printf 'deb %s~git20261201.0123456\nrpm %s-0.20261201git0123456\napk %s_pre20261201-r0' "$real" "$real" "$real")
+want=$(printf 'deb %s~git20261201.0123456\nrpm %s-0.20261201git0123456\napk %s_pre20261201-r0\nopenwrt %s-r0' "$real" "$real" "$real" "$real")
 [ "$out" = "$want" ] \
     && [ "$(sed -n '1s/^titer (\([^)]*\)).*/\1/p' "$tmp/v/debian/changelog")" = "$real~git20261201.0123456" ] \
     && grep -q -x 'Release:[[:space:]]*0\.20261201git0123456%{?dist}' "$tmp/v/packaging/titer.spec" \
@@ -164,7 +172,9 @@ want=$(printf 'deb %s~git20261201.0123456\nrpm %s-0.20261201git0123456\napk %s_p
     && grep -q -x "source=\"\$pkgname-$real.tar.gz\"" "$tmp/v/packaging/alpine/APKBUILD" \
     && grep -q -x "builddir=\"\$srcdir/\$pkgname-$real\"" "$tmp/v/packaging/alpine/APKBUILD" \
     && grep -q "TITER_VERSION \"$real\"" "$tmp/v/src/titer.h" \
-    && ok "snapshot: the versions of the commit in debian/changelog, the spec and the APKBUILD, titer.h kept" \
+    && grep -q -x 'PKG_RELEASE:=0' "$tmp/v/packaging/openwrt/net/titer/Makefile" \
+    && grep -q -x "PKG_VERSION:=$real" "$tmp/v/packaging/openwrt/net/titer/Makefile" \
+    && ok "snapshot: the versions of the commit in debian/changelog, the spec, the APKBUILD and the OpenWrt Makefile, titer.h kept" \
     || no "snapshot: $out $(cat "$tmp/err")"
 # each snapshot version sorts below the release, where the tools are there
 if command -v dpkg > /dev/null 2>&1; then
@@ -180,10 +190,12 @@ if command -v apk > /dev/null 2>&1; then
     [ "$(apk version -t "${real}_pre20261201-r0" "$real-r0")" = "<" ] && ok "snapshot: the apk version sorts below the release (apk)" \
         || no "snapshot: the apk version does not sort below $real-r0"
 else echo "skip snapshot apk order: no apk"; fi
+[ "$(grep -c '^PKG_RELEASE:=' "$top/packaging/openwrt/net/titer/Makefile")" = 1 ] && grep -q -x 'PKG_RELEASE:=[1-9][0-9]*' "$top/packaging/openwrt/net/titer/Makefile" \
+    && ok "snapshot: the OpenWrt package of a release has a PKG_RELEASE above the snapshot's 0" || no "snapshot: the tree's PKG_RELEASE is not above 0"
 out=$(snap 20261201 0123456); r=$?
 [ $r = 1 ] && [ -z "$out" ] && grep -q "APKBUILD has pkgver" "$tmp/err" && ok "snapshot: a tree that has a snapshot version already is refused" \
     || no "snapshot a second time: status $r $(cat "$tmp/err")"
-tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
+tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD packaging/openwrt/net/titer/Makefile debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
 printf '## %s\n\n- x\n' "$real" > "$tmp/v/CHANGELOG.md"; mkdir -p "$tmp/v/.github"; cp -r "$sc" "$tmp/v/.github/"
 sed -i 's/^source="\$pkgname-\$pkgver.tar.gz"$/source="titer.tar.gz"/' "$tmp/v/packaging/alpine/APKBUILD"
 out=$(snap 20261201 0123456); r=$?
@@ -196,6 +208,54 @@ for bad in "2026121 0123456" "20261301 0123456" "20261201 012345" "20261201 0123
     [ $r = 2 ] || taken="$taken $bad:$r"
 done
 [ -z "$taken" ] && ok "snapshot: a date or an id of another form is refused" || no "snapshot: taken:$taken"
+
+# ---- the OpenWrt SDKs of packages.yml are those of the Makefile's OPENWRT_SDKS
+mk=$(sed -n 's/^OPENWRT_SDKS ?= //p' "$top/Makefile" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
+wf=$(python3 -c 'import sys, yaml; print(" ".join(sorted(yaml.safe_load(open(sys.argv[1]))["jobs"]["openwrt"]["strategy"]["matrix"]["sdk"])))' \
+    "$top/.github/workflows/packages.yml" 2> "$tmp/err")
+[ -n "$mk" ] && [ "$mk" = "$wf " ] && ok "openwrt: the SDKs of packages.yml are the Makefile's OPENWRT_SDKS" \
+    || no "openwrt SDKs: Makefile [$mk], packages.yml [$wf] $(cat "$tmp/err")"
+
+# ---- the OpenWrt SDK images by digest, and the feed's secret keys never in a container
+# pins DIR: the scripts of DIR keep the rules; prints each breach
+pins() {
+    d=$1 bad=
+    for t in $(sed -n 's/^OPENWRT_SDKS ?= //p' "$top/Makefile"); do
+        grep -q -x "$t sha256:[0-9a-f]\{64\}" "$d/packaging/openwrt/sdk.digests" || bad="$bad no-digest:$t"
+    done
+    for f in openwrt-build.sh openwrt-feed.sh; do
+        grep -n 'openwrt/sdk:' "$d/packaging/$f" | grep -v '^[0-9]*:[[:space:]]*#' | grep -q . && bad="$bad tag-image:$f"
+        grep -q 'openwrt/sdk@' "$d/packaging/$f" || bad="$bad no-digest-image:$f"
+    done
+    # the key variables: on no line that runs a container, and only read by feedsign.py or tested for a file
+    grep -n 'OPENWRT_USIGN_KEY\|OPENWRT_APK_KEY' "$d/packaging/openwrt-feed.sh" | grep -v '^[0-9]*:#' \
+        | grep -v 'feedsign\.py \(usign-sign\|apk-sign\) "\$OPENWRT_\(USIGN\|APK\)_KEY"' \
+        | grep -v '\[ -n "\${OPENWRT_\(USIGN\|APK\)_KEY:-}" \] && \[ -f "\$OPENWRT_\(USIGN\|APK\)_KEY" \]' | grep -q . && bad="$bad key-use:openwrt-feed.sh"
+    grep -n 'docker' "$d/packaging/openwrt-feed.sh" | grep -i 'key' | grep -v 'keys-dir\|/tmp/keys\|^[0-9]*:#' | grep -q . && bad="$bad key-in-docker:openwrt-feed.sh"
+    # the image never gets OUT, which the host signer reads and writes: its only mount is a scratch directory
+    grep -n 'docker run' "$d/packaging/openwrt-feed.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -- '-v "$w:/feed:$m" "$img"' \
+        | grep -q . && bad="$bad out-in-docker:openwrt-feed.sh"
+    python3 -c 'import sys, yaml; j = yaml.safe_load(open(sys.argv[1]))["jobs"]["release"]
+for st in j["steps"]:
+    if "OPENWRT_USIGN_KEY" in str(st.get("env", "")) and "docker" in st.get("run", ""): sys.exit(1)' \
+        "$d/.github/workflows/release.yml" || bad="$bad docker-with-secret:release.yml"
+    echo "$bad"
+}
+r=$(pins "$top"); [ -z "$r" ] && ok "openwrt: the SDK images by digest, the feed's keys read on the host only" || no "openwrt pins:$r"
+plantpin() {    # plantpin NAME FILE SED-EXPRESSION WORD
+    rm -rf "$tmp/pin" && mkdir -p "$tmp/pin/packaging/openwrt" "$tmp/pin/.github/workflows" || exit 1
+    cp "$top/packaging/openwrt-build.sh" "$top/packaging/openwrt-feed.sh" "$tmp/pin/packaging/"
+    cp "$top/packaging/openwrt/sdk.digests" "$tmp/pin/packaging/openwrt/"; cp "$top/.github/workflows/release.yml" "$tmp/pin/.github/workflows/"
+    sed -i "$3" "$tmp/pin/$2"
+    if cmp -s "$tmp/pin/$2" "$top/$2"; then no "openwrt pins: $1 was not planted"; return; fi
+    case $(pins "$tmp/pin") in *"$4"*) ok "openwrt pins: $1 is found" ;; *) no "openwrt pins: $1 not found" ;; esac
+}
+plantpin "an SDK image by its tag (build)" packaging/openwrt-build.sh 's|"openwrt/sdk@$digest"|"openwrt/sdk:$tag"|' "tag-image:openwrt-build.sh"
+plantpin "an SDK image by its tag (feed)" packaging/openwrt-feed.sh 's|^img=openwrt/sdk@$digest|img=openwrt/sdk:$tag|' "tag-image:openwrt-feed.sh"
+plantpin "an SDK without its digest" packaging/openwrt/sdk.digests '/^x86-64-25.12.6 /d' "no-digest:x86-64-25.12.6"
+plantpin "the usign key mounted into the SDK container" packaging/openwrt-feed.sh 's|--network none -v "$w:/feed:$m" "$img"|--network none -v "$w:/feed:$m" -v "$OPENWRT_USIGN_KEY:/key:ro" "$img"|' "key-use:openwrt-feed.sh"
+plantpin "OUT mounted into the SDK container" packaging/openwrt-feed.sh 's|--network none -v "$w:/feed:$m" "$img"|--network none -v "$out:/feed" "$img"|' "out-in-docker:openwrt-feed.sh"
+plantpin "a container run in the step that holds the secrets" .github/workflows/release.yml 's|OPENWRT_USIGN_KEY=$k/usign.key OPENWRT_APK_KEY=$k/apk.key packaging/openwrt-feed.sh|docker run --rm -v "$k:/k" debian:13 true; OPENWRT_USIGN_KEY=$k/usign.key OPENWRT_APK_KEY=$k/apk.key packaging/openwrt-feed.sh|' "docker-with-secret:release.yml"
 
 # ---- the files of a release in docs/INSTALL.md against the workflows and pick.sh
 python3 - "$top" "$sc/pick.sh" "$tmp/inst" > "$tmp/out" 2>&1 <<'PY' && ok "install: the release table of docs/INSTALL.md is what packages.yml and pick.sh publish" || no "install table: $(cat "$tmp/out")"

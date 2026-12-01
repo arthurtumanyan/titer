@@ -56,6 +56,17 @@ rc-service titer start
 opkg install ./titer_1.0.0-r1_mipsel_24kc.ipk
 apk add --allow-untrusted ./titer-1.0.0-r1.apk
 ```
+An OpenWrt router can take the packages from the feed of the releases instead, after the feed's key is installed (docs/INSTALL.md "OpenWrt", "The package feed": the key's fingerprint `a4124b01132a836d`):
+
+```sh
+# OpenWrt 24.10: the key, the feed line, then opkg
+wget -O /tmp/titer-feed.pub https://github.com/arthurtumanyan/titer/releases/latest/download/titer-feed.pub
+opkg-key add /tmp/titer-feed.pub
+echo 'src/gz titer https://github.com/arthurtumanyan/titer/releases/latest/download' >> /etc/opkg/customfeeds.conf
+opkg update && opkg install titer
+```
+
+A Raspberry Pi or another ARM board with a 64-bit Debian 13 or Ubuntu 24.04 system takes `titer_1.0.0_arm64.deb` (docs/INSTALL.md "Raspberry Pi and other ARM boards").
 
 (`--allow-untrusted` because a locally built package is signed with a key of the build, not of the distribution.) Prometheus and Grafana for the installed titer come as the package `titer-monitoring`, which starts nothing until `titer-monitoring enable`; on Debian and Ubuntu `titer-monitoring setup-repo` adds Grafana's APT repository and installs Prometheus and Grafana (chapter 17, "Files"; docs/INSTALL.md "titer-monitoring"). Each package and its service are tested in a clean container of its distribution, and the OpenWrt packages in OpenWrt booted in qemu (`make docker-test`, `make openwrt-test`; docs/INSTALL.md "Package tests").
 

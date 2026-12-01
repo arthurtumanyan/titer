@@ -694,9 +694,11 @@ titer: configuration titer.conf is valid: 3 listener(s), 1 rule(s) from 1 file(s
 titer: configuration titer.conf is valid: 2 listener(s), 1 rule(s) from 1 file(s)
 ```
 
-`make openwrt-test` installs the packages in OpenWrt 24.10 and 25.12 booted in qemu (docs/INSTALL.md "Package tests").
+`make openwrt-test` installs the packages in OpenWrt 24.10 and 25.12 booted in qemu (docs/INSTALL.md "Package tests"), the last time from a signed feed of them (packaging/openwrt-feed.sh: the opkg index signed with usign, the apk index signed, each signature checked against the public keys of packaging/openwrt).
 
-IDs: F-OPENWRT. More: docs/INSTALL.md "OpenWrt".
+The releases of the public repository carry the packages of every SDK with that signed feed, so a router installs titer with opkg or apk from the download address of a release after installing the feed's key (docs/INSTALL.md "OpenWrt", "The package feed").
+
+IDs: F-OPENWRT, F-OPENWRT-FEED. More: docs/INSTALL.md "OpenWrt".
 
 ### Licence
 

@@ -8,6 +8,9 @@
 #                   architecture, built, tested and linted in a clean container by packaging/container-build.sh;
 #                   the deb and the rpm come with their debug packages (titer-dbgsym, titer-debuginfo,
 #                   titer-debugsource), which that script checks against the packaged binary
+#   openwrt         the OpenWrt packages (titer, titer-forward, titer-mini) of each SDK of the Makefile's OPENWRT_SDKS
+#                   (packaging/openwrt-build.sh: .ipk for 24.10, .apk for 25.12), the binaries checked stripped;
+#                   release.yml makes the signed feed of them (packaging/openwrt-feed.sh)
 # With the input snapshot (latest.yml), the packaging files are first given the snapshot version of the commit
 # (.github/scripts/snapshot.sh: below the release of the tree's version, other file names) and the tarball is
 # named by it as well; a release (release.yml) builds the version of the tree.
@@ -111,6 +114,43 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.kind }}-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  openwrt:
+    if: github.server_url == 'https://github.com'
+    name: openwrt ${{ matrix.sdk }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # the SDKs of OPENWRT_SDKS in the Makefile (tests/cli/test_ci.sh compares the two)
+        sdk: [x86-64-24.10.8, x86-64-25.12.6, ramips-mt7621-24.10.8, ath79-generic-24.10.8, mediatek-filogic-24.10.8,
+              armsr-armv7-24.10.8]
+    env:
+      SDK: ${{ matrix.sdk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Snapshot version
+        if: inputs.snapshot
+        run: sh .github/scripts/snapshot.sh "$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d)" "$GITHUB_SHA"
+      - name: Packages (packaging/openwrt-build.sh)
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          make dist
+          packaging/openwrt-build.sh "$SDK"
+          mkdir -p out
+          find "build/openwrt/$SDK" -maxdepth 1 \( -name '*.ipk' -o -name '*.apk' \) -exec cp -t out {} +
+          ls -l out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openwrt-${{ matrix.sdk }}
           path: out/
           if-no-files-found: error
           retention-days: 14

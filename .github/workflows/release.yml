@@ -5,14 +5,22 @@
 #              debian/changelog, a section of CHANGELOG.md) and its commit is on main; a tag that fails here builds
 #              nothing
 #   packages   the source tarball, the source RPM and the packages (packages.yml)
-#   release    SHA256SUMS over every file, signed with the OpenPGP release key (SHA256SUMS.asc), the SPDX document
+#   release    the OpenWrt packages as a signed feed, when the secrets OPENWRT_USIGN_KEY and OPENWRT_APK_KEY are
+#              set (packaging/openwrt-feed.sh: Packages, Packages.gz, Packages.sig signed with usign, packages.adb
+#              signed for apk, the public keys titer-feed.pub and titer-feed.pem, checked against those of
+#              packaging/openwrt; the secret keys are read on the runner by packaging/feedsign.py only, no container
+#              gets them; the SDK image, by digest, works on scratch copies), published with the other files so that
+#              the download address of a release (and releases/latest/download) is the feed; without the secrets the
+#              release holds the packages and no index; then
+#              SHA256SUMS over every file, signed with the OpenPGP release key (SHA256SUMS.asc), the SPDX document
 #              of the release, the build provenance and the SPDX attestations of every file, the GitHub release
 #              with the notes of the version's section of CHANGELOG.md, then the uploads: the signed source
 #              packages of the Ubuntu series to the Launchpad PPA (which builds them; only when the repository
 #              variable PPA_TARGET names the PPA) and a build of the source RPM in the Fedora COPR project (only
 #              when the secret COPR_CONFIG is set)
-# The secrets (RELEASE_SIGNING_KEY, COPR_CONFIG) are read by the job "release" alone, the one job of the
-# environment "release": one approval of its reviewers covers the signature, the GitHub release and both uploads.
+# The secrets (RELEASE_SIGNING_KEY, OPENWRT_USIGN_KEY, OPENWRT_APK_KEY, COPR_CONFIG) are read by the job "release"
+# alone, the one job of the environment "release": one approval of its reviewers covers the feed, the signature, the
+# GitHub release and both uploads.
 # The workflow runs on a pushed tag only, never on a pull request.
 name: release
 
@@ -76,6 +84,21 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+      - name: Signed feed (packaging/openwrt-feed.sh)
+        env:
+          OPENWRT_USIGN_KEY_TEXT: ${{ secrets.OPENWRT_USIGN_KEY }}
+          OPENWRT_APK_KEY_TEXT: ${{ secrets.OPENWRT_APK_KEY }}
+        run: |
+          set -eu
+          if [ -z "$OPENWRT_USIGN_KEY_TEXT" ] || [ -z "$OPENWRT_APK_KEY_TEXT" ]; then
+              echo "the secrets OPENWRT_USIGN_KEY and OPENWRT_APK_KEY are not both set: no OpenWrt feed"
+              exit 0
+          fi
+          k=$RUNNER_TEMP/feed-keys
+          (umask 077 && mkdir -p "$k")
+          trap 'rm -rf "$k"' EXIT
+          (umask 077 && printf '%s\n' "$OPENWRT_USIGN_KEY_TEXT" > "$k/usign.key" && printf '%s\n' "$OPENWRT_APK_KEY_TEXT" > "$k/apk.key")
+          OPENWRT_USIGN_KEY=$k/usign.key OPENWRT_APK_KEY=$k/apk.key packaging/openwrt-feed.sh artifacts/openwrt-feed artifacts/openwrt-*/
       - name: Files, SPDX document and SHA256SUMS
         run: |
           set -eu

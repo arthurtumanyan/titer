@@ -8,6 +8,8 @@
 # of the feed, so the SDK verifies the file it builds. Packages land in build/openwrt/SDK_TAG/
 # (.ipk for 24.10, .apk for 25.12 and later), the build log in build/openwrt/SDK_TAG.log.
 # OPENWRT_JOBS bounds the parallel jobs of the build (default: the processors the container sees).
+# Each SDK image is run by the digest of its tag in packaging/openwrt/sdk.digests (a tag without one is refused), so
+# that a tag a registry replaced is not used.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/.*TITER_VERSION "\(.*\)"/\1/p' src/titer.h)
@@ -17,6 +19,8 @@ tarball=build/titer-$version.tar.gz
 hash=$(sha256sum "$tarball" | cut -d' ' -f1)
 
 for tag; do
+	digest=$(awk -v t="$tag" '$1 == t { print $2 }' packaging/openwrt/sdk.digests)
+	echo "$digest" | grep -q -x 'sha256:[0-9a-f]\{64\}' || { echo "openwrt-build: no digest of $tag in packaging/openwrt/sdk.digests" >&2; exit 1; }
 	out=build/openwrt/$tag
 	rm -rf "$out" "$out-testroot" && mkdir -p "$out" "$out-testroot"
 	feed=build/openwrt/feed-$tag
@@ -28,7 +32,7 @@ for tag; do
 	chmod 777 "$out" "$out-testroot"
 	# shellcheck disable=SC2086
 	if ! docker run --rm --memory=6g --memory-swap=6g --pids-limit=4096 -v "$PWD/$feed:/feed:ro" -v "$PWD/$tarball:/dl/$(basename "$tarball"):ro" \
-		-v "$PWD/$out:/out" -v "$PWD/$out-testroot:/testroot" -e JOBS="${OPENWRT_JOBS:-}" $relmat "openwrt/sdk:$tag" sh -ec '
+		-v "$PWD/$out:/out" -v "$PWD/$out-testroot:/testroot" -e JOBS="${OPENWRT_JOBS:-}" $relmat "openwrt/sdk@$digest" sh -ec '
 		echo "src-link titer /feed" > feeds.conf
 		./scripts/feeds update titer >/dev/null
 		./scripts/feeds install -a -p titer >/dev/null
