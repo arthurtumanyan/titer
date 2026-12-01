@@ -22,7 +22,8 @@ info string:
                      block is a plain ``` block, it must equal the command's stdout.
   ```sh doctest needs=PROG
                      the same, skipped (and counted as skipped) where PROG is not installed
-                     (systemd-analyze on Alpine).
+                     (systemd-analyze on Alpine) or cannot run (systemd-analyze in a package build root
+                     whose build user cannot create /run/systemd: a minimal valid unit is verified first).
   ```titer-check     lines "FACTS => N" (or "=> default", or "=> forwarded" for a dns listener of the
                      latest titer-conf block, which the check's configuration has too): with the latest titer-rules
                      block, `titer --match FACTS` must report rule N of that block.
@@ -54,6 +55,26 @@ built = subprocess.run([titer, "-V"], capture_output=True, text=True).stdout.spl
 features = set()                                    # every build feature the Makefile knows
 for m in re.finditer(r"^FULL_FEATURES := ((?:.*\\\n)*.*)$", open(os.path.join(root, "Makefile")).read(), re.M):
     features |= set(m.group(1).replace("\\", " ").split())
+
+probed = {}
+
+
+def can_run(prog):
+    """whether PROG works in this environment: systemd-analyze is installed in package build roots whose build
+    user cannot create /run/systemd, so it verifies a minimal valid unit first; other programs are only looked up"""
+    if prog not in probed:
+        probed[prog] = True
+        if prog == "systemd-analyze":
+            with tempfile.TemporaryDirectory(prefix="titer-probe-") as d:
+                unit = os.path.join(d, "titer-probe.service")
+                open(unit, "w").write("[Unit]\nDescription=probe\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n")
+                try:
+                    r = subprocess.run([prog, "verify", "--man=no", unit], capture_output=True, text=True, timeout=60)
+                    probed[prog] = r.returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    probed[prog] = False
+    return probed[prog]
+
 
 def list_lines(d, rules_text, lists):
     """Write the host lists the rules use into d; return the titer.conf lines for them."""
@@ -182,6 +203,10 @@ for path in files:
                 if need and not shutil.which(need):
                     skipped += 1
                     print(f"skip {where}: {need} is not installed")
+                    continue
+                if need and not can_run(need):
+                    skipped += 1
+                    print(f"skip {where}: {need} is installed but cannot run here")
                     continue
                 env = dict(os.environ, PATH=os.path.dirname(titer) + os.pathsep + os.environ["PATH"])
                 r = run(["bash", "-e", "-c", body], root, env)

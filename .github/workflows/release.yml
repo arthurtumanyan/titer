@@ -6,12 +6,14 @@
 #              nothing
 #   packages   the source tarball, the source RPM and the packages (packages.yml)
 #   release    SHA256SUMS over every file, signed with the OpenPGP release key (SHA256SUMS.asc), the SPDX document
-#              of the release, the build provenance and the SPDX attestations of every file, and the GitHub
-#              release with the notes of the version's section of CHANGELOG.md
-#   ppa        the signed source packages of the Ubuntu series, uploaded to the Launchpad PPA (which builds them);
-#              only when the repository variable PPA_TARGET names the PPA
-#   copr       a build of the source RPM in the Fedora COPR project; only when the secret COPR_CONFIG is set
-# The secrets (RELEASE_SIGNING_KEY, COPR_CONFIG) are read by the jobs of the environment "release" only.
+#              of the release, the build provenance and the SPDX attestations of every file, the GitHub release
+#              with the notes of the version's section of CHANGELOG.md, then the uploads: the signed source
+#              packages of the Ubuntu series to the Launchpad PPA (which builds them; only when the repository
+#              variable PPA_TARGET names the PPA) and a build of the source RPM in the Fedora COPR project (only
+#              when the secret COPR_CONFIG is set)
+# The secrets (RELEASE_SIGNING_KEY, COPR_CONFIG) are read by the job "release" alone, the one job of the
+# environment "release": one approval of its reviewers covers the signature, the GitHub release and both uploads.
+# The workflow runs on a pushed tag only, never on a pull request.
 name: release
 
 on:
@@ -55,7 +57,7 @@ jobs:
     if: github.server_url == 'https://github.com'
     needs: [version, packages]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 120
     environment: release
     permissions:
       contents: write
@@ -63,6 +65,10 @@ jobs:
       attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      PPA_TARGET: ${{ vars.PPA_TARGET }}
+      PPA_SERIES: ${{ vars.PPA_SERIES || 'noble resolute' }}
+      PPA_REVISION: ${{ vars.PPA_REVISION || '1' }}
+      COPR_PROJECT: ${{ vars.COPR_PROJECT || 'atumanyan/titer' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,37 +114,21 @@ jobs:
           set -eu
           sh .github/scripts/notes.sh "$VERSION" > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "titer $VERSION" --notes-file notes.md release/*
-
-  ppa:
-    if: github.server_url == 'https://github.com' && vars.PPA_TARGET != ''
-    needs: [version, release]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: release
-    env:
-      PPA_TARGET: ${{ vars.PPA_TARGET }}
-      PPA_SERIES: ${{ vars.PPA_SERIES || 'noble resolute' }}
-      PPA_REVISION: ${{ vars.PPA_REVISION || '1' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: source
-          path: source
-      - name: Tools of the source package
+      - name: Tools of the source packages
+        if: env.PPA_TARGET != ''
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq -y install --no-install-recommends devscripts debhelper dput gnupg > /dev/null
-      - name: Source packages of the series
+      - name: Source packages of the Ubuntu series
+        if: env.PPA_TARGET != ''
         run: |
           set -eu
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export SOURCE_DATE_EPOCH
           # shellcheck disable=SC2086
-          sh .github/scripts/ppa.sh source/titer-*.tar.gz ppa $PPA_SERIES
-      - name: Signature and upload
+          sh .github/scripts/ppa.sh artifacts/source/titer-*.tar.gz ppa $PPA_SERIES
+      - name: Signature and upload to the PPA
+        if: env.PPA_TARGET != ''
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -155,43 +145,21 @@ jobs:
               debsign --no-re-sign -k"$key" "$changes"
               dput "$PPA_TARGET" "$changes"
           done
-
-  copr:
-    if: github.server_url == 'https://github.com'
-    needs: [version, release]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    environment: release
-    env:
-      COPR_PROJECT: ${{ vars.COPR_PROJECT || 'atumanyan/titer' }}
-    steps:
-      - name: COPR access
-        id: access
+      - name: COPR build of the source RPM
         env:
           COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
         run: |
           set -eu
           if [ -z "$COPR_CONFIG" ]; then
               echo "the secret COPR_CONFIG is not set: no COPR build"
-              echo "have=false" >> "$GITHUB_OUTPUT"
               exit 0
           fi
           umask 077
           mkdir -p "$RUNNER_TEMP/copr"
-          printf '%s\n' "$COPR_CONFIG" > "$RUNNER_TEMP/copr/copr"
-          echo "have=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.access.outputs.have == 'true'
-        with:
-          name: source
-          path: source
-      - name: COPR build of the source RPM
-        if: steps.access.outputs.have == 'true'
-        run: |
-          set -eu
           trap 'rm -rf "$RUNNER_TEMP/copr"' EXIT
-          docker run --rm -e COPR_PROJECT -v "$RUNNER_TEMP/copr":/root/.config:ro -v "$PWD/source":/source:ro \
-              fedora:latest sh -c '
+          printf '%s\n' "$COPR_CONFIG" > "$RUNNER_TEMP/copr/copr"
+          docker run --rm -e COPR_PROJECT -v "$RUNNER_TEMP/copr":/root/.config:ro \
+              -v "$PWD/artifacts/source":/source:ro fedora:latest sh -c '
               set -eu
               dnf -y -q install copr-cli > /dev/null
               copr-cli build "$COPR_PROJECT" /source/titer-*.src.rpm'

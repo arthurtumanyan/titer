@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The packages are published in an apt repository, the Launchpad PPA `ppa:tumanyan/titer` (Ubuntu 24.04 and 26.04; amd64, arm64, armhf), and in a dnf repository, the Fedora COPR project `atumanyan/titer` (Fedora, EPEL 9 and 10; x86_64, aarch64), each with its debug packages; docs/INSTALL.md "From the PPA" and "From COPR". packaging/test-repos.sh installs from both as the document says, in clean containers.
+- A documentation example that needs `systemd-analyze` is skipped where the program is installed but cannot run, as in the package build roots of COPR and Launchpad (RPM release 1.0.0-3).
+- One approval of the environment `release` covers a whole release: the PPA and COPR uploads are steps of the job `release`.
+
 ## 1.0.0
 
 - First public release of titer under the GNU Affero General Public License, version 3 only.

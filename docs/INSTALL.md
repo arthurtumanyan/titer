@@ -21,7 +21,7 @@ The packages of a release are files of its page under the releases of the projec
 | apk | Alpine (`alpine:latest`) | x86_64, aarch64 | `titer-VERSION-r0.ARCH.apk`, `titer-doc-VERSION-r0.ARCH.apk`, `titer-openrc-VERSION-r0.ARCH.apk`, `titer-monitoring-VERSION-r0.noarch.apk` |
 | source | | | `titer-VERSION.tar.gz`, `titer-VERSION-1.fcN.src.rpm` |
 
-The deb needs libc6 2.38 or later: it installs on Debian 13 and on Ubuntu 24.04 and later, not on Debian 12. The RPM is that of the Fedora release current at the build (`fcN`). The apk files carry the architecture in their names (an apk file has none) and are signed with a key that exists for one build only, so they are installed with `apk add --allow-untrusted`. The other systems of the table above, the container image, the static binaries and the OpenWrt packages are built from the tree (section "Building the packages"). Repositories for apt (a Launchpad PPA) and dnf (a Fedora COPR project) are not published yet; the release notes name them once they are.
+The deb needs libc6 2.38 or later: it installs on Debian 13 and on Ubuntu 24.04 and later, not on Debian 12. The RPM is that of the Fedora release current at the build (`fcN`). The apk files carry the architecture in their names (an apk file has none) and are signed with a key that exists for one build only, so they are installed with `apk add --allow-untrusted`. The other systems of the table above, the container image, the static binaries and the OpenWrt packages are built from the tree (section "Building the packages"). The repositories for apt (the Launchpad PPA, Ubuntu) and dnf (the Fedora COPR project, Fedora and EPEL) are in the sections "From the PPA" and "From COPR".
 
 Each release also holds `SHA256SUMS` (the SHA-256 of every other file), `SHA256SUMS.asc` (its detached OpenPGP signature, made with the signing subkey of the release key `162CB4139CC7C77F0130CA89A29435275BEECF2B`) and `titer-VERSION.spdx.json` (the SPDX document of the release). The downloaded files are checked in the directory that holds them:
 
@@ -31,6 +31,112 @@ Each release also holds `SHA256SUMS` (the SHA-256 of every other file), `SHA256S
 4. `gh attestation verify FILE --repo arthurtumanyan/titer` proves that FILE was built by the workflow of the repository from the tagged commit.
 
 The pre-release "latest build" (tag `latest`) holds the packages of the newest commit of the branch `main`, replaced by every push. Their version sorts below the release they precede, so that the release of that version replaces them as an upgrade: the deb `VERSION~gitDATE.SHA` (its file name has `-` in place of `~`), the RPM `VERSION-0.DATEgitSHA`, the apk `VERSION_preDATE`, with DATE the day of the commit and SHA its abbreviated id. They are not signed; `SHA256SUMS` lists their checksums.
+
+## From the PPA
+
+The Launchpad PPA `ppa:tumanyan/titer` holds `titer`, `titer-doc`, `titer-monitoring` and the debug package `titer-dbgsym` for Ubuntu 24.04 (noble) and 26.04 (resolute), for amd64, arm64 and armhf. Launchpad builds them from the source package of a release, with the package's tests, and signs the repository with the PPA's key, fingerprint `3EB1819F172B17BB68858200E87CD29D105F1C53`. The version is that of the release with the series appended (`1.0.0~noble2`). The commands run as root.
+
+### Adding the PPA
+
+```sh
+apt-get update
+apt-get install -y software-properties-common
+add-apt-repository -y ppa:tumanyan/titer
+```
+
+### Adding the PPA by hand
+
+The same repository without `add-apt-repository`: the key is fetched by its fingerprint from the Ubuntu key server and named in a deb822 source file (`noble` on 24.04, `resolute` on 26.04, as `VERSION_CODENAME` of /etc/os-release says).
+
+```sh
+apt-get update
+apt-get install -y ca-certificates curl gpg
+install -d -m 0755 /etc/apt/keyrings
+curl -fsS 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x3EB1819F172B17BB68858200E87CD29D105F1C53' | gpg --dearmor -o /etc/apt/keyrings/titer-ppa.gpg
+gpg --show-keys --with-colons /etc/apt/keyrings/titer-ppa.gpg | grep -q '^fpr:::::::::3EB1819F172B17BB68858200E87CD29D105F1C53:$'
+. /etc/os-release
+printf 'Types: deb\nURIs: https://ppa.launchpadcontent.net/tumanyan/titer/ubuntu\nSuites: %s\nComponents: main\nSigned-By: /etc/apt/keyrings/titer-ppa.gpg\n' "$VERSION_CODENAME" > /etc/apt/sources.list.d/titer-ppa.sources
+```
+
+The `grep` line ends with status 1 when the key fetched is not the PPA's.
+
+### Installing from the PPA
+
+```sh
+apt-get update
+apt-get install -y titer titer-monitoring
+titer -V
+titer -t -c /etc/titer/titer.conf
+```
+
+The service is enabled and started on installation, as with the deb of a release (section "Debian, Ubuntu"); `titer-monitoring` starts nothing until `titer-monitoring enable`, and its recommended `prometheus` comes from Ubuntu (Grafana from Grafana's repository, `titer-monitoring setup-repo`).
+
+### Debug packages from the PPA
+
+Launchpad keeps the debug packages in the component `main/debug` of the same repository; the source file gets that component, then `titer-dbgsym` is installed beside `titer` (section "Debug packages"):
+
+```sh
+sed -i 's#^Components: main$#Components: main main/debug#' /etc/apt/sources.list.d/*titer*.sources
+apt-get update
+apt-get install -y titer-dbgsym
+```
+
+### Upgrades from the PPA
+
+`apt-get upgrade` takes the next version of the PPA like any other package and hands the running service over to the new binary (section "Upgrades"). The version of the PPA sorts below that of the release it is built from (`1.0.0~noble2` below `1.0.0`): a deb of the release page installed before stays until the next version, unless `apt-get install --allow-downgrades titer=1.0.0~noble2` replaces it now. It sorts above the rolling packages of `main` (`1.0.0~git...`), which it replaces.
+
+### Removal of the PPA packages
+
+```sh
+apt-get remove -y titer-dbgsym titer-monitoring titer
+add-apt-repository -y --remove ppa:tumanyan/titer
+```
+
+(after the form by hand: `rm /etc/apt/sources.list.d/titer-ppa.sources /etc/apt/keyrings/titer-ppa.gpg` in place of the second line). Section "Removal" says what stays.
+
+## From COPR
+
+The Fedora COPR project `atumanyan/titer` holds `titer`, `titer-monitoring`, `titer-debuginfo` and `titer-debugsource` for the current Fedora releases (43, 44, 45 and rawhide) and for EPEL 9 and 10 (RHEL, CentOS Stream, AlmaLinux, Rocky Linux), for x86_64 and aarch64. COPR builds them from the source RPM of a release, with the package's tests, and signs them with the project's key, fingerprint `8D4BE92BB9FA56853038B208B1B0F3FCD4F7B6FA`, which dnf imports from https://download.copr.fedorainfracloud.org/results/atumanyan/titer/pubkey.gpg on the first installation and shows with that fingerprint. The commands run as root.
+
+### Enabling the project
+
+The same on Fedora and on EL 9 and EL 10; `dnf copr enable` picks the chroot of the system (`fedora-44-x86_64`, `epel-9-aarch64` ...).
+
+```sh
+dnf -y install dnf-plugins-core
+dnf -y copr enable atumanyan/titer
+```
+
+### Installing from COPR
+
+```sh
+dnf -y install titer titer-monitoring
+titer -V
+titer -t -c /etc/titer/titer.conf
+```
+
+As Fedora's presets require, the package does not start the service; `systemctl enable --now titer` does (section "Fedora, RHEL, CentOS Stream").
+
+### Debug packages from COPR
+
+```sh
+dnf -y debuginfo-install titer
+```
+
+installs `titer-debuginfo` and `titer-debugsource` of the installed build (section "Debug packages").
+
+### Upgrades from COPR
+
+`dnf upgrade` takes the next build of the project and hands the running service over to the new binary (section "Upgrades"). The release of the COPR build counts up from that of the release page (`1.0.0-3` after `1.0.0-1`), so `dnf upgrade` replaces an RPM of the release page installed before by the build of the project.
+
+### Removal of the COPR packages
+
+```sh
+dnf -y remove titer-debugsource titer-debuginfo titer-monitoring titer
+dnf -y copr remove atumanyan/titer
+```
+
+Section "Removal" says what stays.
 
 ## What the package installs
 

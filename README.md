@@ -18,11 +18,11 @@ titer links only libc in its default build and runs on Linux.
 ## What it does not do
 
 - With Encrypted Client Hello only the outer, public name is visible. titer detects ECH (`ech yes` in a rule) and can apply a policy to it, such as a deny.
-- titer is Linux only: transparent mode depends on nftables or iptables, `SO_ORIGINAL_DST`, TPROXY and `splice()`.
+- Builds, packages and tests exist for Linux so far. The Linux-specific parts are transparent mode (nftables or iptables, `SO_ORIGINAL_DST`, TPROXY) and the zero-copy relay (`splice()`).
 
 ## Quick start
 
-Packages for Fedora, RHEL, CentOS Stream, Debian, Ubuntu and Alpine install titer as a service that is an HTTP and SOCKS proxy for the machine itself (`titer-monitoring` adds Prometheus and Grafana with the titer dashboard, started on request), OpenWrt packages (104 to 217 KiB) put it on the router, a container image of under 1 MB runs it in Docker, and static binaries (580 to 760 KB, `make cross`) run on any Linux on x86_64, aarch64, armv7, mipsel and mips (docs/INSTALL.md; its section "Getting the packages" names the files of a release, where they are downloaded and how their signature and checksums are checked). From the source tree titer is built with `make`; the default build needs gcc or clang and libc. `make FEATURES=minimal` builds the smallest titer, and `titer -V` lists the features a binary has (handbook chapter 2).
+Packages for Fedora, RHEL, CentOS Stream, Debian, Ubuntu and Alpine install titer as a service that is an HTTP and SOCKS proxy for the machine itself (`titer-monitoring` adds Prometheus and Grafana with the titer dashboard, started on request), OpenWrt packages (104 to 217 KiB) put it on the router, a container image of under 1 MB runs it in Docker, and static binaries (580 to 760 KB, `make cross`) run on any Linux on x86_64, aarch64, armv7, mipsel and mips (docs/INSTALL.md; its section "Getting the packages" names the files of a release, where they are downloaded and how their signature and checksums are checked). On Ubuntu 24.04 and 26.04 titer comes from the PPA (`add-apt-repository ppa:tumanyan/titer`, then `apt install titer`), on Fedora and on EL 9 and 10 from COPR (`dnf copr enable atumanyan/titer`, then `dnf install titer`), for x86-64 and arm64 (docs/INSTALL.md "From the PPA" and "From COPR"). From the source tree titer is built with `make`; the default build needs gcc or clang and libc. `make FEATURES=minimal` builds the smallest titer, and `titer -V` lists the features a binary has (handbook chapter 2).
 
 ```sh doctest
 titer -V | head -1

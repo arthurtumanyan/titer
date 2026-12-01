@@ -12,7 +12,8 @@
 - every checkout leaves no credentials in the work tree (persist-credentials: false);
 - no expression in a script: a value reaches a run step through the environment, never as text of the script
   (the title of a pull request or the name of a branch would be run as shell text);
-- a secret is read only by a job of the environment "release";
+- a secret is read only by a job of the environment "release", and a workflow has at most one such job (one
+  approval of the environment's reviewers covers a whole release);
 - every job with steps has a time limit, and runs on github.com only (a copy of the repository on another forge
   that reads the same files does not run them).
 
@@ -48,6 +49,9 @@ def check(path):
     for e in ("pull_request_target", "workflow_run"):
         if e in events:
             fault("-", f"the trigger {e}")
+    gated = [jid for jid, job in doc["jobs"].items() if job.get("environment") == "release"]
+    if len(gated) > 1:
+        fault(",".join(gated), "more than one job of the environment \"release\" (one approval each)")
     for jid, job in doc["jobs"].items():
         perms = job.get("permissions", {})
         if not isinstance(perms, dict):

@@ -30,7 +30,20 @@ titer is one program, `titer`, with `titerctl` as a second name of the same file
 
 ## Files
 
-The packages are built from the source tree (`make rpm`, `make deb`, `make apk`, `make openwrt`, `make container`, `make cross`; docs/INSTALL.md "Building the packages"). Installing them, as root:
+**From the repositories.** On Ubuntu 24.04 and 26.04 the Launchpad PPA `ppa:tumanyan/titer` (key `3EB1819F172B17BB68858200E87CD29D105F1C53`), on Fedora and on EL 9 and 10 the COPR project `atumanyan/titer`, for x86-64 and arm64 (armhf too in the PPA), carry `titer`, `titer-monitoring` and the debug packages; an upgrade comes with the system's other updates. As root (docs/INSTALL.md "From the PPA" and "From COPR" have the form by hand, the debug packages and the removal):
+
+```sh
+# Ubuntu
+add-apt-repository -y ppa:tumanyan/titer
+apt-get install -y titer
+# Fedora, RHEL, CentOS Stream, AlmaLinux, Rocky Linux
+dnf -y install dnf-plugins-core
+dnf -y copr enable atumanyan/titer
+dnf -y install titer
+systemctl enable --now titer
+```
+
+The files of a release (docs/INSTALL.md "Getting the packages") or a build from the source tree (`make rpm`, `make deb`, `make apk`, `make openwrt`, `make container`, `make cross`; docs/INSTALL.md "Building the packages") are installed, as root:
 
 ```sh
 # Debian, Ubuntu: enabled and started at once, as Debian packages do; titer-doc (optional) holds the guides

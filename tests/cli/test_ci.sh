@@ -58,6 +58,7 @@ plant "a workflow whose token writes" ci.yml 's/^  contents: read$/  contents: w
 plant "the trigger pull_request_target" ci.yml 's/^  pull_request:$/  pull_request_target:/' "pull_request_target"
 plant "an expression inside a script" ci.yml 's|^          "\$CC" --version$|          echo "${{ github.head_ref }}"|' "expression inside the script"
 plant "a secret outside the environment" release.yml '/^    environment: release$/d' "secret is read outside"
+plant "a second job of the environment release" release.yml '/^  version:$/a\    environment: release' "more than one job of the environment"
 plant "a job without a time limit" latest.yml '/^    timeout-minutes:/d' "no timeout-minutes"
 
 # ---- version.sh
