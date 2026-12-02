@@ -42,6 +42,9 @@ int proxy_run(const config *c);
 
 /* Async-signal-safe. proxy_upgrade: start a binary upgrade (upgrade.h) from the main thread. */
 void proxy_stop(void);
+/* The sender of a SIGTERM or SIGINT (siginfo si_code, si_pid, si_uid), logged by the main thread when titer stops
+ * or the signal lets a drain go on. Called by the handler before proxy_term/proxy_stop. Async-signal-safe. */
+void proxy_signal_from(int sig, int code, int pid, unsigned uid);
 void proxy_upgrade(void);
 
 /* How a denial was answered: the 403 page of plain HTTP (also the 403 of a CONNECT), the TLS alert, a close, a

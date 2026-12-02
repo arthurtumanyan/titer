@@ -22,9 +22,28 @@ static void run(res_job *j)
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_ADDRCONFIG }, *res;
     snprintf(port, sizeof port, "%u", j->port);
     j->n = 0;
+    j->found = false;
+    if (j->match)
+        hints.ai_flags = 0;                     /* the client's address families, not titer's own */
     j->err = getaddrinfo(j->host, port, &hints, &res);
     if (j->err)
         return;
+    if (j->match) {
+        for (struct addrinfo *a = res; a; a = a->ai_next)
+            if (a->ai_addrlen <= sizeof j->addr[0] && (a->ai_family == AF_INET || a->ai_family == AF_INET6)) {
+                struct sockaddr_storage ss;
+                uint8_t b[16];
+                memset(&ss, 0, sizeof ss);
+                memcpy(&ss, a->ai_addr, a->ai_addrlen);
+                sockaddr_to16(&ss, b);
+                j->found |= !memcmp(b, j->want, 16);
+                j->n += j->n < RES_ADDRS;
+            }
+        freeaddrinfo(res);
+        if (!j->n)
+            j->err = EAI_NONAME;
+        return;
+    }
     for (struct addrinfo *a = res; a && j->n < RES_ADDRS; a = a->ai_next)
         if (a->ai_addrlen <= sizeof j->addr[0] && (a->ai_family == AF_INET || a->ai_family == AF_INET6)) {
             memset(&j->addr[j->n], 0, sizeof j->addr[0]);

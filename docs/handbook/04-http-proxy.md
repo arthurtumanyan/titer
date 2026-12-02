@@ -100,7 +100,7 @@ systemctl enable --now titer-pac
 |---|---|---|
 | `192.168.1.1:3910` | the proxy's address and port, in titer.conf and in the PAC file | |
 | `127.0.0.0/8,...`, `10.0.0.0/8,...` | destinations no client may reach through the proxy; the second line goes where internal services must be reachable through it | |
-| `connect_mismatch yes` | a CONNECT tunnel whose TLS name is not the host it asked for | |
+| `connect_mismatch yes` | a CONNECT tunnel whose TLS name is not the host it asked for; for a CONNECT to an address, an address that is none of the TLS name's (titer looks the name up; [chapter 11](11-rule-model.md)) | |
 | `proxy_name office-proxy` | titer's name in the `Via` field it adds to plain HTTP (default: `titer-` and 8 random hex digits, new at each start; chapter 10) | |
 | `*.lan`, `10.*`, `192.168.*` | what the browsers reach directly, as written in the address bar | the LAN's names and networks |
 | `http://192.168.1.1:8081/proxy.pac` | where the PAC file is served | |

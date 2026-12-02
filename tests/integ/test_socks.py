@@ -244,7 +244,7 @@ check("greeting, login, request and the first bytes in one write", got.startswit
       b"hello 10.2.0.2" in got, (got[:40], err))
 got, err = raw(("send", GREET[:2]), ("sleep", 0.2), ("send", GREET[2:] + LOGIN[:4]), ("sleep", 0.2),
                ("send", LOGIN[4:] + req(b"\x01" + bytes([10, 2, 0, 3]), 80)[:5]), ("sleep", 0.2),
-               ("send", req(b"\x01" + bytes([10, 2, 0, 3]), 80)[5:] + b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"),
+               ("send", req(b"\x01" + bytes([10, 2, 0, 3]), 80)[5:] + b"GET /hello HTTP/1.1\r\nHost: 10.2.0.3\r\n\r\n"),
                ("read", 2))
 check("every message split across reads is waited for", got.startswith(b"\x05\x02\x01\x00" + OK) and
       b"hello 10.2.0.3" in got, (got[:40], err))
@@ -449,7 +449,7 @@ got, err = raw(("send", b"\x05\x01\x00" + req(name(b"0.0.0.0"), 80)), ("read", 3
 check("SOCKS5 to the name 0.0.0.0: reply 2 before any success, closed as no-destination",
       got == b"\x05\x00\x05\x02\x00\x01" + bytes(6) and
       access(r" no-destination .* socks=5$"), (got, err, logged("no-destination")))
-got, err = raw(("send", b"\x04\x01\x00\x50\x0a\x02\x00\x02" + b"u" * 255 + b"\x00GET /hello HTTP/1.1\r\nHost: a\r\n\r\n"),
+got, err = raw(("send", b"\x04\x01\x00\x50\x0a\x02\x00\x02" + b"u" * 255 + b"\x00GET /hello HTTP/1.1\r\nHost: 10.2.0.2\r\n\r\n"),
                ("read", 2))
 check("SOCKS 4 with the longest user-id (255 bytes): served", got.startswith(b"\x00\x5a") and b"hello 10.2.0.2" in got,
       (got[:40], err))

@@ -53,6 +53,7 @@ struct ruleset {
     hostset  *list_set[RULES_MAX_HOSTLISTS];
     uint32_t  n_lists;
     uint32_t  n_dst_rules;      /* connection rules with a 'dst' condition */
+    uint32_t  n_cm_rules;       /* connection rules with a connect_mismatch condition */
     uint32_t  first_host_allow; /* the first connection rule with a host condition that may allow; n: none
                                  * (rules_match_early without a host) */
 };
@@ -360,7 +361,7 @@ static const char *absent(const char *k)
     static const struct { const char *word; bool built; const char *feature; } W[] = {
         { "hostlist", FEAT_lists, "lists" }, { "ja4", FEAT_ja4, "ja4" }, { "via", FEAT_via, "via" },
         { "ratelimit", FEAT_ratelimit, "ratelimit" }, { "proxy_protocol", FEAT_proxyproto, "proxyproto" },
-        { "lb", FEAT_balance, "balance" }, { "connect_mismatch", FEAT_explicit, "httpproxy and socks" },
+        { "lb", FEAT_balance, "balance" },
         { "header", FEAT_headers, "headers" }, { "response", FEAT_headers, "headers" },
     };
     for (size_t i = 0; i < sizeof W / sizeof W[0]; i++)
@@ -895,6 +896,7 @@ bool rules_finish(ruleset *rs, char *err, size_t errlen)
         return fail(err, errlen, "out of memory while indexing rules");
     uint32_t k = 0;
     rs->n_dst_rules = 0;
+    rs->n_cm_rules = 0;
     rs->first_host_allow = rs->n;
     for (uint32_t i = 0; i < rs->n; i++) {
         const rule_t *r = &rs->rules[i];
@@ -902,6 +904,7 @@ bool rules_finish(ruleset *rs, char *err, size_t errlen)
             rs->first_host_allow = i;
         k += needs_rt(&rs->rules[i]);
         rs->n_dst_rules += rs->rules[i].n_dsts > 0;
+        rs->n_cm_rules += rs->rules[i].cmismatch >= 0;
     }
     if (k) {
         if (!(rs->rt = calloc(k, sizeof *rs->rt)))
@@ -952,11 +955,13 @@ static bool alpn_offered(const conn_facts *f, const char *p)
     return false;
 }
 
-/* 1: matches, 0: does not, -1: would match if the destination address held (it is not known), -2 (only with
+/* 1: matches, 0: does not, -1: would match if the destination address held (it is not known) or by
+ * connect_mismatch, which needs a lookup (cm_unknown), -2 (only with
  * f->early): would match or not by the facts of the first bytes, which are not known yet */
 static int rest_matches(const rule_t *r, const conn_facts *f)
 {
     bool later = false;                                 /* a condition on facts not known yet (f->early) */
+    bool check = false;                                 /* connect_mismatch needs a lookup (f->cm_unknown) */
     if (r->nohost && f->host)
         return false;
     if (r->nohost && f->early)
@@ -1005,7 +1010,9 @@ static int rest_matches(const rule_t *r, const conn_facts *f)
         }
         if (r->ja4 && (!f->ja4 || fnmatch(r->ja4, f->ja4, 0) != 0))
             return false;
-        if (r->cmismatch >= 0 && (bool)r->cmismatch != f->connect_mismatch)
+        if (r->cmismatch >= 0 && f->cm_unknown)
+            check = true;                               /* the destination address against host's: a lookup */
+        else if (r->cmismatch >= 0 && (bool)r->cmismatch != f->connect_mismatch)
             return false;
         if (r->ech >= 0 && (bool)r->ech != f->ech)
             return false;
@@ -1027,7 +1034,7 @@ static int rest_matches(const rule_t *r, const conn_facts *f)
         if (!ok)
             return false;
     }
-    return later ? -2 : true;
+    return later ? -2 : check ? -1 : true;
 }
 
 #define MAX_CAND_LISTS (2 * 128 + 4)
@@ -1040,6 +1047,11 @@ const rule_t *rules_match(const ruleset *rs, const conn_facts *f)
 bool rules_have_dst(const ruleset *rs)
 {
     return rs && rs->n_dst_rules;
+}
+
+bool rules_have_cmismatch(const ruleset *rs)
+{
+    return rs && rs->n_cm_rules;
 }
 
 void facts_set_dst(conn_facts *f, const struct sockaddr_storage *ss)

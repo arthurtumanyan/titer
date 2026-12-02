@@ -73,7 +73,7 @@ The exception works only with `host www.example.com -> allow` written first. A r
 | `ja4 PATTERN` | the JA4 fingerprint matches a shell pattern (`*`, `?`, `[...]`) | `ja4 t13d190900_*` |
 | `ech yes\|no` | the ClientHello carries an Encrypted Client Hello extension, or not (browsers send one also when they do not use ECH) | `ech yes` |
 | `tls_min V`, `tls_max V` | the highest TLS version offered is at least, at most V (1.0 to 1.3); never holds for a connection that is no TLS | `tls_max 1.1` |
-| `connect_mismatch yes\|no` | a proxy or socks client asked for one name and the TLS hello in the tunnel names another (domain fronting) | `connect_mismatch yes` |
+| `connect_mismatch yes\|no` | the name the client sent does not belong to where it connects (domain fronting): a proxy or socks client asked for one name and the TLS hello in the tunnel names another; or the destination is an address the client chose (a CONNECT to an address, a transparent, tproxy or quic listener) and it is none of the addresses of the TLS name or Host, looked up by titer | `connect_mismatch yes` |
 | `time DAYS HH:MM-HH:MM` | local time is in the window on one of the days (`*`, `mon`, `mon-fri`, `sat-mon`, `tue,thu`); the start included, the end not; a window that passes midnight belongs to the day it starts on | `time mon-fri 22:00-06:00` |
 
 Each condition of the table, in one rule set:
@@ -142,6 +142,20 @@ host api.partner.example connect_mismatch no => 4
 host api.partner.example connect_mismatch yes => 6
 host api.pay.example tls 1.3 => 5
 host api.pay.example tls 1.2 => 6
+```
+
+**`connect_mismatch` on connections to an address.** A client that resolves names itself (every client of a transparent, tproxy or quic listener, a proxy or socks client that asks for an address) connects to an address of its own choice and sends the name in its TLS hello or Host header. Under an allow-list, the allowed name alone says nothing about where the connection goes: `CONNECT 203.0.113.9:443` with the TLS name of an allowed host would reach any server. When the matching reaches a rule with `connect_mismatch` whose other conditions hold, titer looks the name up with its own resolver and the connection counts as a mismatch when the destination address is none of the name's A and AAAA addresses, or when the lookup fails or takes longer than `connect_timeout`; the error log says `connect_mismatch: ADDRESS is not an address of NAME` or `the name NAME could not be looked up`. Rule sets without `connect_mismatch` make no such lookup. Names whose answers differ from one resolver to the next (content delivery networks, split DNS) can count as a mismatch when the client's resolver gave another address than titer's, so the condition belongs in allow-lists, before the rule that allows, and with the allowed names, so that no other connection waits for a lookup:
+
+```titer-rules
+host .partner.example connect_mismatch yes -> deny
+host .partner.example                      -> allow
+*                                          -> deny
+```
+
+```titer-check
+host api.partner.example connect_mismatch yes => 1
+host api.partner.example => 2
+host other.example connect_mismatch yes => 3
 ```
 
 **What a connection without a name meets.** A rule with `host` or `hostlist` never holds for it; `nohost` and the other conditions do. A plain HTTP request without a Host, a TLS hello without SNI, a protocol in which the server speaks first (SSH, SMTP on a redirected port: titer waits `hello_timeout` and then decides without a name) all count as `nohost`.

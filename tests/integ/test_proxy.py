@@ -241,7 +241,9 @@ check("CONNECT without a login: 407, nothing reaches the server",
 
 # ---- the request itself: pieces, slow and impatient clients, sizes ---------------------
 got, err = raw(("send", b"CONNECT 10.2.0.2:80 HTTP/1.1\r\n" + AUTH), ("sleep", 0.3), ("send", b"\r\n"),
-               ("send", b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"), ("read", 2))
+               ("send", b"GET /hello HTTP/1.1\r\nHost: 10.2.0.2\r\n\r\n"), ("read", 2))
+# (a Host that is the address asked for: the rule set has connect_mismatch, so a name that is none of the
+# address's would be denied)
 check("a request head in two pieces is waited for", got.startswith(b"HTTP/1.1 200 Connection established\r\n\r\n") and
       b"hello 10.2.0.2" in got, (got[:80], err))
 t0 = time.monotonic()

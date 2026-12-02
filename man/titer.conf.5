@@ -165,7 +165,8 @@ host conditions) and would allow is decided after the 200, as is the deny answer
 session (deny alert). Then titer reads the TLS hello inside the tunnel, so every rule works as for the
 other listeners, and
 .B connect_mismatch
-compares the TLS name with the host asked for: the tunnel's first bytes are decided again, by every rule, and a
+compares the TLS name with the host asked for (with an address asked for, the address with the TLS name's
+addresses): the tunnel's first bytes are decided again, by every rule, and a
 connection made for the CONNECT carries the tunnel when the same rule decides it (another rule makes its own, as
 does a destination that closed it while the client was silent: nothing was sent on it yet). A
 tunnel whose first bytes are then refused leaves the destination a connection that carried nothing. A plain HTTP request in proxy form
@@ -224,7 +225,8 @@ reply 2 (connection not allowed by ruleset), a failure its code (see
 the rest success; then titer reads the first bytes inside the tunnel: the rules see the TLS hello (or the HTTP
 Host), and
 .B connect_mismatch
-compares the TLS name with the name asked for. With
+compares the TLS name with the name asked for (with an address asked for, the address with the TLS name's
+addresses). With
 .B proxy_users
 the client must log in with user/password (RFC 1929); without it, no login is asked for and the same
 address rule as for
@@ -572,6 +574,8 @@ A connection accepted that finds no descriptor left for its upstream socket or i
 .BR error ;
 those failures, too, are written once a second at most per worker, each line with the number since the one before
 .RB ( "socket: Too many open files (at most one such line a second; N more since the last one)" ).
+When the failures stop, the last count is written within two seconds
+.RB ( "socket failed N more times since the last line (Too many open files)" ).
 .TP
 .BI max_connections_per_client " N"
 Connections at the same time from one client address (0 = unlimited, the default). Flows of quic
@@ -1660,10 +1664,26 @@ The JA4 fingerprint of the client matches the shell-style pattern
 .BR [...] ).
 .TP
 .BR connect_mismatch " yes|no"
-On a proxy or socks listener: the client asked for a host name with
-.B CONNECT
-and the TLS hello inside the tunnel names another host (domain fronting). A CONNECT to an address never
-counts as a mismatch.
+The name the client sent does not belong to where it connects (domain fronting). On a proxy or socks
+listener, where the client asked for a host name with
+.BR CONNECT :
+the TLS hello inside the tunnel names another host. Where the destination is an address the client chose (a
+CONNECT to an address, every connection of a transparent or tproxy listener, and every flow of a quic listener
+not sent to titer's own address): the name the client sent
+(TLS SNI, or the HTTP Host) is looked up with titer's resolver (A and AAAA records), and the destination address
+is none of its addresses (an IPv4 address and its IPv4-mapped IPv6 form count as the same); a lookup that fails
+or takes longer than
+.B connect_timeout
+counts as a mismatch too, and the error log tells which of the two it was. The lookup is made only when the
+matching reaches a rule with
+.B connect_mismatch
+whose other conditions hold; rules that never test it make none.
+A connection without a name never counts as a mismatch. Names whose answers differ from one resolver to the next (content delivery networks) can count as a
+mismatch when the client's resolver gave another address than titer's: the condition is meant for allow-lists,
+such as
+.B "host .partner.example connect_mismatch yes \-> deny"
+before
+.BR "host .partner.example \-> allow" .
 .TP
 .BR ech " yes|no"
 The ClientHello does (not) carry an Encrypted Client Hello extension.

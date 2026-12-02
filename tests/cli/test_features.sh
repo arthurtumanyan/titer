@@ -82,7 +82,7 @@ printf 'listen 127.0.0.1:18443 quic\n' > "$tmp/c.conf"
 out=$("$T" -t -c "$tmp/c.conf" 2>&1); rc=$?
 if [[ $BUILT == *" quic "* ]]; then [ $rc -eq 0 ] && ok || bad "listen quic refused: $out"
 else [[ $rc -eq 1 && $out == *"listen mode 'quic': this titer was built without quic"* ]] && ok || bad "listen quic: $out"; fi
-# logins and connect_mismatch: either explicit proxy
+# logins: either explicit proxy
 printf 'listen 127.0.0.1:18443 transparent\nrules %s\nproxy_users %s\nopen_proxy no\n' "$tmp/r.conf" "$tmp/users" > "$tmp/c.conf"
 printf 'connect_mismatch yes -> deny\n' > "$tmp/r.conf"
 out=$("$T" -t -c "$tmp/c.conf" 2>&1); rc=$?
@@ -90,9 +90,8 @@ if [[ $BUILT == *" httpproxy "* || $BUILT == *" socks "* ]]; then [ $rc -eq 0 ] 
 else [[ $rc -eq 1 && $out == *"built without httpproxy and socks (make FEATURES=...)"* ]] && ok || bad "proxy_users: $out"; fi
 printf 'listen 127.0.0.1:18443 transparent\nrules %s\n' "$tmp/r.conf" > "$tmp/c.conf"
 out=$("$T" -t -c "$tmp/c.conf" 2>&1); rc=$?
-if [[ $BUILT == *" httpproxy "* || $BUILT == *" socks "* ]]; then [ $rc -eq 0 ] && ok || bad "connect_mismatch refused: $out"
-else [[ $rc -eq 1 && $out == *"'connect_mismatch': this titer was built without httpproxy and socks"* ]] && ok ||
-    bad "connect_mismatch: $out"; fi
+# connect_mismatch: every build (transparent and tproxy listeners check it too)
+[ $rc -eq 0 ] && ok || bad "connect_mismatch refused: $out"
 # titerctl
 ln -s "$T" "$tmp/titerctl"
 out=$("$tmp/titerctl" -s "$tmp/none.sock" stats 2>&1); rc=$?

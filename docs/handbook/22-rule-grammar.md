@@ -93,7 +93,7 @@ The JA4 fingerprint of the client matches the shell-style pattern (\*, ?, \[...\
 
 `connect_mismatch yes|no`
 
-On a proxy or socks listener: the client asked for a host name with CONNECT and the TLS hello inside the tunnel names another host (domain fronting). A CONNECT to an address never counts as a mismatch.
+The name the client sent does not belong to where it connects (domain fronting). On a proxy or socks listener, where the client asked for a host name with CONNECT: the TLS hello inside the tunnel names another host. Where the destination is an address the client chose (a CONNECT to an address, every connection of a transparent or tproxy listener, and every flow of a quic listener not sent to titer's own address): the name the client sent (TLS SNI, or the HTTP Host) is looked up with titer's resolver (A and AAAA records), and the destination address is none of its addresses (an IPv4 address and its IPv4-mapped IPv6 form count as the same); a lookup that fails or takes longer than connect\_timeout counts as a mismatch too, and the error log tells which of the two it was. The lookup is made only when the matching reaches a rule with connect\_mismatch whose other conditions hold; rules that never test it make none. A connection without a name never counts as a mismatch. Names whose answers differ from one resolver to the next (content delivery networks) can count as a mismatch when the client's resolver gave another address than titer's: the condition is meant for allow-lists, such as host .partner.example connect\_mismatch yes -&gt; deny before host .partner.example -&gt; allow.
 
 `ech yes|no`
 

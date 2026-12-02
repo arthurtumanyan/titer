@@ -120,13 +120,16 @@ typedef struct {
     uint16_t    alpn_len;
     const char *ja4;            /* or NULL */
     bool        ech;
-    bool        connect_mismatch;   /* proxy listener: the TLS name differs from the CONNECT host name */
+    bool        connect_mismatch;   /* the name (TLS SNI or HTTP Host) differs from the CONNECT host name, or the
+                                     * destination address is not among the name's addresses (cm_unknown) */
     uint16_t    tls_version;    /* best offered version, 0 for non-TLS */
     uint16_t    minute_of_week; /* (weekday Mon=0) * 1440 + minute, local time */
     bool        named_only;     /* a dns query: only rules with a 'listener' condition can match */
     uint8_t     dst_state;      /* enum dst_state; 0 = unknown */
     int         dst_family;     /* AF_INET / AF_INET6, with DST_KNOWN */
     uint8_t     dst[16];        /* AF_INET: the first 4 bytes */
+    bool        cm_unknown;     /* the destination is an address and connect_mismatch needs a lookup of host
+                                 * first (rules_match_dst; never with early or DST_UNKNOWN) */
     bool        early;          /* a CONNECT before its answer (rules_match_early): the tunnel's first bytes
                                  * are not read yet, host is the name asked for (NULL: an address) */
 } conn_facts;
@@ -164,7 +167,9 @@ const rule_t *rules_match(const ruleset *rs, const conn_facts *f);
 
 /* The same, but with DST_UNKNOWN the first rule whose other conditions hold and that has a 'dst'
  * condition stops the matching: NULL is returned and *need_dst set, so that the caller looks the
- * name up and matches again with the address. Rules before it do not match whatever the address. */
+ * name up and matches again with the address. Rules before it do not match whatever the address.
+ * With cm_unknown a rule with connect_mismatch whose other conditions hold stops it the same way: the
+ * caller looks host up, sets connect_mismatch and matches again. */
 const rule_t *rules_match_dst(const ruleset *rs, const conn_facts *f, bool *need_dst);
 
 /* The decision of a proxy's CONNECT before it is answered (f->early; f->host: the name asked for, NULL for
@@ -178,6 +183,8 @@ const rule_t *rules_match_early(const ruleset *rs, const conn_facts *f, bool *ne
 
 /* Does the ruleset have a rule with a 'dst' condition? */
 bool rules_have_dst(const ruleset *rs);
+/* Does the ruleset have a rule with a connect_mismatch condition? */
+bool rules_have_cmismatch(const ruleset *rs);
 
 /* Fills the facts' destination from ss (IPv4-mapped IPv6 as IPv4); NULL or no family: DST_NONE. */
 void facts_set_dst(conn_facts *f, const struct sockaddr_storage *ss);

@@ -223,6 +223,14 @@ handler
 followed by the kubelet's SIGTERM finishes the open connections. A drain without any end (no duration,
 .BR "drain_timeout 0" )
 stops at once as before; a second SIGTERM, and SIGINT, always stop at once.
+The log names the sender of each such signal that stops titer or lets a drain go on, with its process id and
+user id as the kernel gives them
+.RB ( "SIGTERM from pid 1234 (uid 0): stopping" ;
+without
+.B ": stopping"
+before the drain's line), or
+.B from the kernel
+for a terminal's interrupt key. The process may have ended since; its id is that of the namespace titer runs in.
 .TP
 .B SIGHUP
 Reloads: the configuration file and every rule source are read again and used for new connections; also

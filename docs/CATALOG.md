@@ -145,7 +145,7 @@ IDs: F-SNI, F-RESOLVE. More: handbook chapters 8 and 9.
 
 ### proxy (HTTP proxy)
 
-**What.** An explicit HTTP proxy (port 3910 in the examples): CONNECT tunnels (the rules see the TLS hello inside) and absolute-form requests passed on in origin form. `connect_mismatch` catches a CONNECT name that differs from the SNI inside. Logins with `proxy_users` (Basic, 407), a file or a Redis hash or Riak object; `proxy_user_features` gives each login http, connect, socks or udp (403, result `user-feature`). **Why.** Clients that are configured to use a proxy, and places where redirecting traffic is not possible.
+**What.** An explicit HTTP proxy (port 3910 in the examples): CONNECT tunnels (the rules see the TLS hello inside) and absolute-form requests passed on in origin form. `connect_mismatch` catches a CONNECT name that differs from the SNI inside, and a CONNECT to an address that is none of the SNI's addresses (looked up by titer; also on transparent and tproxy listeners). Logins with `proxy_users` (Basic, 407), a file or a Redis hash or Riak object; `proxy_user_features` gives each login http, connect, socks or udp (403, result `user-feature`). **Why.** Clients that are configured to use a proxy, and places where redirecting traffic is not possible.
 
 ```titer-rules
 connect_mismatch yes -> deny

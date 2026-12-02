@@ -38,6 +38,10 @@ typedef struct res_job {
     int         err;                    /* 0, or an EAI_* code */
     int         n;
     struct sockaddr_storage addr[RES_ADDRS];
+    bool        match;                  /* only whether want is among the name's addresses (found): every A and AAAA
+                                         * record is compared, not only the first RES_ADDRS */
+    bool        found;
+    uint8_t     want[16];               /* IPv6, or IPv4-mapped (sockaddr_to16) */
 } res_job;
 
 /* The threads start with the first job. False: the queue is full, no thread runs, or titer is

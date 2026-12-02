@@ -7,7 +7,7 @@ JSON line (proto, source address and port, ID, name, type) before it is answered
   silent.test     no answer at all
   big.test        over UDP an empty answer with TC set; over TCP 40 A records
   spoof.test      (UDP) first a reply with another ID, then one for another name, then the real one
-  refused.test    REFUSED
+  refused.test, refused.xyz   REFUSED
   slowtcp.test    (TCP) the reply in pieces: the length, 2 bytes, then the rest, 0.2 s apart
   huge.test       (TCP) 4000 A records, about 64 KB
   closetcp.test   (TCP) the connection closed without an answer
@@ -50,7 +50,7 @@ def answer(m, proto, src):
     lname = name.lower()
     if silent or lname == "silent.test":
         return []
-    if lname == "refused.test":
+    if lname in ("refused.test", "refused.xyz"):
         return [reply(m, qend, [], rcode=5)]
     if lname == "closetcp.test" and proto == "tcp":
         return None

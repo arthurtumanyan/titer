@@ -256,6 +256,7 @@ typedef struct worker {
      * failed since then; one line a second at most for each, as a client's connections may fail at any rate */
     uint64_t  fd_err_at[2];
     uint32_t  fd_err_n[2];
+    int       fd_err_e[2];        /* the errno of the last failure counted, for the count tick() writes */
     /* the bytes this worker's connections moved (titer_bytes_total): written by the worker alone as the
      * bytes move, read by the metrics; apart from the next worker's fields */
     atomic_uint_fast64_t m_up, m_down;
@@ -294,6 +295,9 @@ static pthread_cond_t g_ctl_cond = PTHREAD_COND_INITIALIZER;
 static atomic_bool g_draining;
 static atomic_uint_fast64_t g_drain_deadline;     /* monotonic ms; 0 = no deadline */
 static atomic_uint_fast64_t g_drain_cap;          /* drain_timeout as reloaded, for proxy_term (0: none) */
+/* the sender of the last SIGTERM or SIGINT (proxy_signal_from), logged by the main thread; g_sig_no last */
+static atomic_int g_sig_no, g_sig_code, g_sig_pid;
+static atomic_uint g_sig_uid;
 static atomic_bool g_term_seen;                   /* a SIGTERM came during the drain (a second one stops) */
 static atomic_uint_fast64_t g_term_note;          /* its deadline, for the main thread to log (0: nothing) */
 static int g_main_wake = -1;                      /* the main thread's eventfd: a worker exited, an upgrade */
@@ -324,9 +328,11 @@ static uint64_t mono_us(void)
     return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
 }
 
+static void fd_err_flush(worker *w);
 static void tick(worker *w)
 {
     w->now_ms = mono_ms();
+    fd_err_flush(w);
     if (w->now_ms - w->mow_at >= 1000 || !w->mow_at) {
         w->mow = minute_of_week_now();
         w->mow_at = w->now_ms;
@@ -772,7 +778,8 @@ typedef struct held_facts {
     char       listener[RULE_NAME_MAX];
 } held_facts;
 
-enum res_for { RF_TARGET, RF_UPSTREAM, RF_VIA, RF_DECIDE };   /* RF_DECIDE: for the 'dst' rules */
+/* RF_DECIDE: for the 'dst' rules; RF_CHECK: whether the destination address is one of the name's (connect_mismatch) */
+enum res_for { RF_TARGET, RF_UPSTREAM, RF_VIA, RF_DECIDE, RF_CHECK };
 static bool find_orig(conn *c);
 static uint16_t port_of(const struct sockaddr_storage *ss);
 static struct sockaddr_storage unmapped(const struct sockaddr_storage *ss);
@@ -812,15 +819,13 @@ static void dst_fact(conn *c, conn_facts *f)
     }
 }
 
-/* A rule with 'dst' was reached while the destination is a name: the decision waits for its
- * addresses (decide_held). */
-static void hold_decision(worker *w, conn *c, const conn_facts *f)
+/* The facts of a decision that waits for a lookup, kept in c->hf; false: the connection is gone. */
+static bool hold_facts(worker *w, conn *c, const conn_facts *f)
 {
-    const listener_cfg *lc = &g_cfg->listeners[c->listener];
     held_facts *h = malloc(sizeof *h);
     if (!h) {
         conn_free(w, c, "error", true, false);
-        return;
+        return false;
     }
     h->f = *f;
     if (f->alpn) {
@@ -837,6 +842,16 @@ static void hold_decision(worker *w, conn *c, const conn_facts *f)
     }
     h->f.host = f->host ? c->host : NULL;
     c->hf = h;
+    return true;
+}
+
+/* A rule with 'dst' was reached while the destination is a name: the decision waits for its
+ * addresses (decide_held). */
+static void hold_decision(worker *w, conn *c, const conn_facts *f)
+{
+    const listener_cfg *lc = &g_cfg->listeners[c->listener];
+    if (!hold_facts(w, c, f))
+        return;
     if (lc->mode == LM_SNI)
         c->px_port = port_of(&lc->addr);        /* the port the client connected to */
     resolve_name(w, c, lc->mode == LM_SNI ? c->host : c->px_target, c->px_port, RF_DECIDE);
@@ -883,6 +898,51 @@ static void decide_held(worker *w, conn *c, bool ok, const char *failed)
     }
     decided(w, c);
     free(h);
+}
+
+/* The connection goes to an address the client chose, not to a name titer resolves: a CONNECT to an
+ * address (proxy, socks), or a transparent or tproxy listener's original destination (c->orig then). */
+static bool addr_destination(conn *c)
+{
+    const listener_cfg *lc = &g_cfg->listeners[c->listener];
+    if (FEAT_explicit && c->px_connect)
+        return !c->px_named && c->orig.ss_family;
+    return (lc->mode == LM_TRANSPARENT || lc->mode == LM_TPROXY) && find_orig(c);
+}
+
+/* A rule with connect_mismatch was reached (f->cm_unknown) on a connection to an address: the decision waits
+ * for the lookup of the name the client sent (decide_checked), which tells whether the address is one of it. */
+static void hold_check(worker *w, conn *c, const conn_facts *f)
+{
+    if (hold_facts(w, c, f))
+        resolve_name(w, c, c->host, port_of(&c->orig), RF_CHECK);
+}
+
+/* The lookup of hold_check is back: found (the destination address is among the name's addresses), else no
+ * address of the name is the destination, or the lookup failed (failed: its result). Both count as a mismatch:
+ * a client that names an allowed host and connects elsewhere is what the condition is for, and an answer that
+ * cannot be had proves nothing. The rules decide again, with the fact known. */
+static void decide_checked(worker *w, conn *c, bool found, const char *failed)
+{
+    held_facts *h = c->hf;
+    c->hf = NULL;
+    conn_facts *f = &h->f;
+    f->cm_unknown = false;
+    f->connect_mismatch = !found;
+    if (!found) {
+        char a[64];
+        sockaddr_format(&c->orig, a, sizeof a);
+        if (failed)
+            log_info("connect_mismatch: %s: the name %s could not be looked up (%s): counted as a mismatch", a,
+                     c->host, failed);
+        else
+            log_info("connect_mismatch: %s is not an address of %s", a, c->host);
+    }
+    bool later;
+    c->rule = decide_dst(c, f, &c->orig, &later);
+    (void)later;                                /* not before a CONNECT's answer: f->early is false */
+    free(h);
+    decided(w, c);
 }
 
 static const rule_t *match_with_dst(const conn *c, conn_facts *f, const struct sockaddr_storage *dst,
@@ -970,12 +1030,20 @@ static void decide(worker *w, conn *c, const tls_hello *th, const http_req *hr)
         dst_fact(c, f);
     else
         f->dst_state = DST_NONE;
+    /* the name the client sent, to an address it chose: whether that address is one of the name's is known only
+     * after a lookup, made when a rule asks for connect_mismatch */
+    if (f->host && !f->early && rules_have_cmismatch(c->rs) && addr_destination(c))
+        f->cm_unknown = f->dst_state != DST_UNKNOWN;
     if (c->rs && f->early)
         c->rule = rules_match_early(c->rs, f, &need_dst, &need_hello);
     else
         c->rule = c->rs ? rules_match_dst(c->rs, f, &need_dst) : NULL;
     if (need_hello) {                           /* the tunnel's first bytes decide (as before this answer) */
         early_open(w, c);
+        return;
+    }
+    if (need_dst && f->cm_unknown) {            /* continues in decide_checked */
+        hold_check(w, c, f);
         return;
     }
     if (need_dst) {                             /* continues in decide_held */
@@ -1487,6 +1555,7 @@ static void fd_err(worker *w, enum fd_err k, int err)
     static const char *const call[] = { "socket", "pipe2" };
     if (w->fd_err_at[k] && w->now_ms - w->fd_err_at[k] < 1000) {
         w->fd_err_n[k]++;
+        w->fd_err_e[k] = err;
         return;
     }
     if (w->fd_err_n[k])
@@ -1496,6 +1565,20 @@ static void fd_err(worker *w, enum fd_err k, int err)
         log_error("%s: %s (at most one such line a second)", call[k], strerror(err));
     w->fd_err_at[k] = w->now_ms ? w->now_ms : 1;
     w->fd_err_n[k] = 0;
+}
+
+/* the failures counted after the last line, once a second has passed without one more: written by the worker's
+ * tick (at least once a second), so that the last count of a burst is not held until the next failure */
+static void fd_err_flush(worker *w)
+{
+    static const char *const call[] = { "socket", "pipe2" };
+    for (int k = 0; k < 2; k++)
+        if (w->fd_err_n[k] && w->now_ms - w->fd_err_at[k] >= 1000) {
+            log_error("%s failed %u more times since the last line (%s)", call[k], (unsigned)w->fd_err_n[k],
+                      strerror(w->fd_err_e[k]));
+            w->fd_err_at[k] = w->now_ms ? w->now_ms : 1;
+            w->fd_err_n[k] = 0;
+        }
 }
 
 /* What a lookup is for: the target the client named (explicit proxy, sni listener), the
@@ -1512,6 +1595,8 @@ static void resolve_failed(worker *w, conn *c, uint8_t what, const char *result)
         connect_failed(w, c, result);
     else if (what == RF_DECIDE)
         decide_held(w, c, false, result);       /* no address: 'dst' rules do not match */
+    else if (what == RF_CHECK)
+        decide_checked(w, c, false, result);    /* counts as a mismatch */
     else
         fail_before_relay(w, c, result);
 }
@@ -1527,6 +1612,10 @@ static void resolve_name(worker *w, conn *c, const char *host, uint16_t port, ui
     j->done = &w->resq;
     snprintf(j->host, sizeof j->host, "%s", host);
     j->port = port;
+    if (what == RF_CHECK) {
+        j->match = true;
+        sockaddr_to16(&c->orig, j->want);
+    }
     if (!resolve_submit(j)) {
         free(j);
         log_info("cannot resolve %s now: the resolver is busy", host);
@@ -1560,6 +1649,12 @@ static void resolved(worker *w, conn *c, res_job *j)
         log_info("cannot resolve %s: %s", j->host, gai_strerror(j->err));
         free(j);
         resolve_failed(w, c, c->res_for, "resolve-failed");
+        return;
+    }
+    if (c->res_for == RF_CHECK) {               /* the destination stays the address asked for */
+        bool found = j->found;
+        free(j);
+        decide_checked(w, c, found, NULL);
         return;
     }
     c->resolved = true;
@@ -3775,7 +3870,8 @@ static void *worker_main(void *arg)
                     udp_control_read(w, c);
                 break;
             case CS_RESOLVE:
-                if (e & (EPOLLHUP | EPOLLERR))
+                /* the end of an upstream connected for a CONNECT: decided() connects again */
+                if ((e & (EPOLLHUP | EPOLLERR)) && !(side == SIDE_UPSTREAM && c->preconn))
                     conn_free(w, c, "client-closed", false, true);
                 break;
             }
@@ -4089,6 +4185,34 @@ void proxy_stop(void)
             ssize_t r = write(g_w[i].wake, &one, sizeof one);
             (void)r;
         }
+    ssize_t r = write(g_main_wake, &one, sizeof one);   /* the main thread logs the signal's sender */
+    (void)r;
+}
+
+void proxy_signal_from(int sig, int code, int pid, unsigned uid)
+{
+    atomic_store(&g_sig_code, code);
+    atomic_store(&g_sig_pid, pid);
+    atomic_store(&g_sig_uid, uid);
+    atomic_store(&g_sig_no, sig);
+}
+
+/* the sender of a stop signal, once: when titer stops (proxy_stop), or a SIGTERM lets a drain go on (g_term_note
+ * set at the same wake); a sender seen before either is left for the wake that follows */
+static void signal_note(bool term_note)
+{
+    bool stop = atomic_load(&g_stop);
+    if (!stop && !term_note)
+        return;
+    int sig = atomic_exchange(&g_sig_no, 0);
+    if (!sig)
+        return;
+    int code = atomic_load(&g_sig_code);
+    const char *name = sig == SIGINT ? "SIGINT" : "SIGTERM", *what = stop ? ": stopping" : "";
+    if (code <= 0)                      /* SI_USER, SI_QUEUE, SI_TKILL: kill(2) and the like name the sender */
+        log_info("%s from pid %d (uid %u)%s", name, atomic_load(&g_sig_pid), atomic_load(&g_sig_uid), what);
+    else                                /* SI_KERNEL: a terminal's interrupt key, or the kernel itself */
+        log_info("%s from the kernel (a terminal's interrupt key, or no process)%s", name, what);
 }
 
 int proxy_run(const config *c)
@@ -4121,6 +4245,7 @@ int proxy_run(const config *c)
         const config *lc = live_acquire();             /* upgrade_timeout, drain_timeout as reloaded */
         atomic_store(&g_drain_cap, lc ? lc->drain_timeout_ms : 0);
         uint64_t note = atomic_exchange(&g_term_note, 0);
+        signal_note(note != 0);
         if (note)
             log_info("SIGTERM during the drain: titer exits when the open connections have ended, at the latest "
                      "in %llu.%03llu s (a second SIGTERM, or SIGINT, stops at once)",
@@ -4139,6 +4264,7 @@ int proxy_run(const config *c)
             next = mono_ms() + wd;
         }
     }
+    signal_note(false);                 /* the workers may have ended before the main thread woke */
     upgrade_abort();
     health_stop();
     resolve_stop();                     /* nothing is delivered to the workers from now on */

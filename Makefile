@@ -291,6 +291,7 @@ integ: titer
 	python3 tests/integ/test_admin.py ./titer
 	python3 tests/integ/test_proxy.py ./titer
 	python3 tests/integ/test_socks.py ./titer
+	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
 	python3 tests/integ/test_sni.py ./titer
@@ -318,6 +319,7 @@ integ-quick: check
 	python3 tests/integ/test_admin.py ./titer
 	python3 tests/integ/test_proxy.py ./titer
 	python3 tests/integ/test_socks.py ./titer
+	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
 	python3 tests/integ/test_sni.py ./titer
@@ -470,6 +472,7 @@ integ-messages: titer
 integ-proxy: check
 	python3 tests/integ/test_proxy.py ./titer
 	python3 tests/integ/test_socks.py ./titer
+	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
 	python3 tests/integ/test_sni.py ./titer

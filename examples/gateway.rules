@@ -7,11 +7,11 @@ hostlist ads                                        -> deny reset
 tls_max 1.1                                         -> deny alert
 ja4 t13d190900_9dc949149365_*                       -> deny close
 
-# A client whose TLS name does not match its destination (domain fronting) is refused.
-connect_mismatch yes                                -> deny
 # Encrypted Client Hello hides the name: allowed, and logged to see how often it happens.
 ech yes                                             -> allow log
 
+# A work name sent to an address that is none of its own (domain fronting, looked up by titer) is refused.
+hostlist work connect_mismatch yes                  -> deny
 # Work domains through the VPN interface, streaming through the second uplink (policy routing mark).
 hostlist work                                       -> dev wg0
 host .netflix.com,.nflxvideo.net                    -> mark 0x2

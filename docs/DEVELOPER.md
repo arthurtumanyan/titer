@@ -54,8 +54,8 @@ packaging/board-smoke.sh runs a release binary on a real board, as an unprivileg
 | `account` | `account_max`, `account_interval`, `account_clients` | account.c | |
 | `admin` | `admin`, `admin_socket`, titerctl | admin.c, metrics.c, ctl.c | account |
 | `events` | `events`, `account_redis` | events.c | netsrc |
-| `httpproxy` | `listen ... proxy`, `proxy_users`, `open_proxy`, `connect_mismatch` | httpproxy.c | headers (the one-request framing of absolute-form requests) |
-| `socks` | `listen ... socks`, `proxy_users`, `open_proxy`, `connect_mismatch` | socks.c | |
+| `httpproxy` | `listen ... proxy`, `proxy_users`, `open_proxy` | httpproxy.c | headers (the one-request framing of absolute-form requests) |
+| `socks` | `listen ... socks`, `proxy_users`, `open_proxy` | socks.c | |
 | `headers` | the rule actions `header` and `response` (header privacy for plain HTTP) | headers.c | |
 | `upgrade` | binary upgrade (SIGUSR2, `titerctl upgrade`), `upgrade_timeout`; without it a titer started by an upgrading one refuses to take over | upgrade.c | |
 | `dns` | `listen ... dns`, `dns_upstream`, `dns_access_log` | dns.c | |
@@ -237,7 +237,7 @@ titer is free software under the GNU Affero General Public License, version 3 on
 | `src/headers.c` | header privacy: the policy of `header`/`response`, request and response heads rewritten, the request body's framing (Content-Length, chunked) |
 | `src/users.c` | the logins of both explicit proxies (`proxy_users`), compared in constant time |
 | `src/dns.c` | dns listeners: the DNS message format (`dns_parse_query`, `dns_build`, `dns_reply_matches`), a thread with its own epoll set for UDP and TCP queries, titer's answers by the listener's rules, the forwarder (a socket and a random ID per query, the next server after 2 s), the access-log line of each answered query (`query_done`) and the counters per listener and answer kind read by metrics.c (`dns_stats_each`, `dns_forward_failures`) |
-| `src/resolve.c` | name resolution without blocking the workers (getaddrinfo in 8 threads of its own): proxy and sni targets, upstream and `via` names; a `res_done_q` per consumer (each worker, the quic thread), filled under its mutex and signalled through its eventfd; `resolve_stop` (before the consumers end) stops every delivery |
+| `src/resolve.c` | name resolution without blocking the workers (getaddrinfo in 8 threads of its own): proxy and sni targets, upstream and `via` names, and match jobs (`res_job.match`: whether an address is among all of a name's A and AAAA records, for `connect_mismatch` on connections to an address); a `res_done_q` per consumer (each worker, the quic thread), filled under its mutex and signalled through its eventfd; `resolve_stop` (before the consumers end) stops every delivery |
 | `src/classify.c` | the classifier's answer |
 | `src/feature.h`, `src/off/*.c` | build-time features: the switches, and stand-ins for absent features |
 | `src/proxyproto.c` | PROXY protocol v1/v2 parser and builder |

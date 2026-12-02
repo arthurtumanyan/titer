@@ -15,7 +15,8 @@ comes from the configured range.
 Descriptors that run out: with titer's open-file limit lowered to one descriptor more than it holds, every
 connection is accepted and then fails at socket(2) (two more: at pipe2(2)). A client may open such connections at
 any rate, so each failure is written once a second at most per worker, the next line counting the ones in between:
-the lines written plus the counts equal the connections that failed.
+the lines written plus the counts equal the connections that failed. A count is not held until the next failure:
+when the failures stop, the worker writes it within two seconds.
 
 usage: tests/integ/test_resources.py [path/to/titer]     (exit 77 = skipped)
 proves: F-RELAY-RESOURCES
@@ -202,19 +203,32 @@ for call, spare in (("socket", 1), ("pipe2", 3)):
     t0 = time.monotonic()
     for i in range(100):                        # a line, then only counts until a second has passed
         fetch(f"{call}{i}.example")
-    time.sleep(1.1)                             # one more after a second of the limit: a line with the count
-    fetch(f"{call}100.example")
+
+    def counted():
+        """the lines about call's failures (both kinds), and the failures they account for"""
+        err = open(os.path.join(d, "err")).read()
+        first = re.findall(rf"]: {call}: Too many open files \(at most one such line a second(?:; (\d+) more since "
+                           r"the last one)?\)", err)
+        later = re.findall(rf"]: {call} failed (\d+) more times since the last line \(Too many open files\)", err)
+        return len(first) + len(later), len(first) + sum(int(m or 0) for m in first) + sum(map(int, later))
+
+    def settle(n):                              # the worker writes a held count within 2 s, no failure needed
+        end = time.monotonic() + 3.0
+        while counted()[1] < n and time.monotonic() < end:
+            time.sleep(0.05)
+        return counted()
+    lines, total = settle(100)
+    check(f"100 connections that fail at {call}(2), then none: the count held back is written by the worker "
+          "within 3 s (the lines account for all 100)", total == 100, (lines, total))
+    fetch(f"{call}100.example")                 # one more, after the failures had stopped
+    lines, total = settle(101)
     secs = time.monotonic() - t0
     resource.prlimit(t.pid, resource.RLIMIT_NOFILE, (hard, hard))
-    err = open(os.path.join(d, "err")).read()
-    lines = [l for l in err.splitlines() if f"]: {call}: Too many open files" in l]
-    more = sum(int(m) for m in re.findall(rf"]: {call}: Too many open files \(at most one such line a second; "
-                                          r"(\d+) more since the last one\)", err))
     nfail = len([l for l in open(os.path.join(d, "access.log")).read().splitlines()
                  if f" {call}" in l and ".example " in l and " error " in l])
     check(f"101 connections that fail at {call}(2) in {secs:.1f} s: one line a second at most, and the lines written "
-          "plus the counts in them equal the failed connections", 2 <= len(lines) <= int(secs) + 2 and nfail == 101 and
-          len(lines) + more == nfail, (len(lines), more, nfail, lines[:2]))
+          "account for every failed connection", 2 <= lines <= int(secs) + 2 and nfail == 101 and total == nfail,
+          (lines, total, nfail))
 t.terminate()
 t.wait(10)
 for s in held:

@@ -54,8 +54,10 @@ static void usage(FILE *f, const char *argv0)
         "  -h, --help          print this help and exit\n", argv0, argv0, argv0);
 }
 
-static void on_stop(int sig)
+static void on_stop(int sig, siginfo_t *si, void *uc)
 {
+    (void)uc;
+    proxy_signal_from(sig, si ? si->si_code : 1, si ? (int)si->si_pid : 0, si ? (unsigned)si->si_uid : 0);
     sysd_notify("STOPPING=1");
     if (sig == SIGTERM && proxy_term())         /* during a drain: it ends the drain's way, bounded */
         return;
@@ -296,9 +298,11 @@ int main(int argc, char **argv)
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_stop;
+    sa.sa_sigaction = on_stop;
+    sa.sa_flags = SA_SIGINFO;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    sa.sa_flags = 0;
     sa.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa, NULL);
     lc = live_acquire();

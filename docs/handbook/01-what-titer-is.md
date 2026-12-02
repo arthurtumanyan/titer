@@ -100,7 +100,7 @@ titer is a policy point, not a capture tool, but the facts it reads and the reco
 - **Adoption measurements.** Rules by `ech`, `tls_max`, `alpn` and `proto quic` measure how much traffic of a network uses Encrypted Client Hello, old TLS versions, HTTP/2 or HTTP/3, per client network and time of day (each access-log line names the deciding rule).
 - **How applications react to blocking.** The same name can be refused in each way a filter refuses: `deny close`, `deny reset`, `deny alert`, a dropped QUIC flow, a blocked DNS answer, a slow link (`ratelimit`), a time window. Whether an application falls back from HTTP/3 to TCP, switches to DNS over HTTPS or ECH, retries, or shows an error is then observed in a repeatable way.
 - **Views from several vantage points.** Per-name routing (`via socks5://` to a remote host or Tor, `dev wg0`, `mark`, `bind`) sends chosen names out through another network while the rest leaves directly.
-- **Ambiguity and evasion attempts.** titer refuses HTTP requests that servers could read differently (results `malformed-http`, `bad-hello`) and matches a CONNECT name that differs from the SNI inside (`connect_mismatch`, the form of domain fronting).
+- **Ambiguity and evasion attempts.** titer refuses HTTP requests that servers could read differently (results `malformed-http`, `bad-hello`) and matches a CONNECT name that differs from the SNI inside, and a name sent to an address that is none of its own (`connect_mismatch`, the forms of domain fronting).
 - **Datasets without identities.** `client_address truncate` or `client_address hash` names clients by network or by a keyed hash in every record, so logs and counts can be shared without client addresses.
 
 A sinkhole for a malware lab, with the C2 names in a host list:

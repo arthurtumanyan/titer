@@ -40,7 +40,7 @@ The same titer runs on a server, in a container, in a Kubernetes pod and on a ro
 
 A reload holds the old and the new rule set until the last connection decided by the old one ends, so a large rule set or list needs twice its size at a reload. The socket buffers of the kernel (`tcp_rmem`, `tcp_wmem`) usually cost more than titer's own state; `ss -tm` shows them.
 
-CPU: titer moves the bytes with `splice(2)` and does not copy them into its memory, so throughput is bounded by the network and the kernel, not by titer (BENCHMARKS.md: 46.74 Gbit/s over one connection, 139.93 Gbit/s over 64 on the test machine). New connections cost about 48 µs of CPU each, 93% of it in the kernel; one worker thread per CPU (`workers`, by default the number of CPUs) took 161665 connections a second at 64 at a time. A machine that serves many short connections is sized by connections per second, one that serves long downloads by its network interfaces.
+CPU: titer moves the bytes with `splice(2)` and does not copy them into its memory, so throughput is bounded by the network and the kernel, not by titer (BENCHMARKS.md: 45.08 Gbit/s over one connection, 55.93 Gbit/s over 64 on the test machine). New connections cost about 48 µs of CPU each, 93% of it in the kernel; one worker thread per CPU (`workers`, by default the number of CPUs) took 145301 connections a second at 64 at a time. A machine that serves many short connections is sized by connections per second, one that serves long downloads by its network interfaces.
 
 What each listener mode needs in a container:
 

@@ -1048,6 +1048,32 @@ static void mismatch(void)
     CHECK(rules_match(rs, &f)->line == 1);
     f = F("b.example");
     CHECK(rules_match(rs, &f)->line == 3);
+    CHECK(rules_have_cmismatch(rs));
+    rules_free(rs);
+
+    /* FINDINGS 674: a destination address not checked yet (cm_unknown) stops the matching at the first rule
+     * with connect_mismatch whose other conditions hold, for a lookup; rules before it decide without one */
+    rs = R("host deny.example -> deny\nhost ok.example connect_mismatch yes -> deny\nhost ok.example -> allow\n"
+           "* -> deny\n");
+    bool need;
+    f = F("deny.example");
+    f.cm_unknown = true;
+    CHECK(rules_match_dst(rs, &f, &need) == rules_get(rs, 0) && !need);
+    f = F("other.example");
+    f.cm_unknown = true;
+    CHECK(rules_match_dst(rs, &f, &need) == rules_get(rs, 3) && !need);   /* no rule asks: no lookup */
+    f = F("ok.example");
+    f.cm_unknown = true;
+    CHECK(rules_match_dst(rs, &f, &need) == NULL && need);
+    CHECK(rules_match(rs, &f) == rules_get(rs, 2));       /* without the lookup the rule cannot match */
+    f.cm_unknown = false;
+    f.connect_mismatch = true;
+    CHECK(rules_match_dst(rs, &f, &need) == rules_get(rs, 1) && !need);
+    f.connect_mismatch = false;
+    CHECK(rules_match_dst(rs, &f, &need) == rules_get(rs, 2) && !need);
+    rules_free(rs);
+    rs = R("host ok.example -> allow\n* -> deny\n");
+    CHECK(!rules_have_cmismatch(rs));
     rules_free(rs);
 }
 

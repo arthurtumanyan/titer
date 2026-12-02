@@ -80,6 +80,7 @@ typedef struct flow {
     struct qheld *hf;                   /* a decision waiting for the name's address ('dst' rules) */
     struct sockaddr_storage ddst;       /* the address that decision was made with (none: no lookup for it) */
     bool     hello_ok;                  /* the hello was read (QUIC_OK): for a decision made after a lookup */
+    bool     cmis;                      /* connect_mismatch as the decision found it (the hello after a Retry) */
     uint64_t res_ms;                    /* when it was started */
     backend *be;                        /* the upstream chosen (leastconn counts it) */
     uint64_t up, down, start_ms, last_ms;
@@ -434,7 +435,7 @@ static bool to_titer(const flow *f)
 }
 
 /* The name's lookup is started; the flow waits for it (resolved() goes on). */
-static const char *resolve_start(flow *f, const char *host, uint16_t port)
+static const char *resolve_start(flow *f, const char *host, uint16_t port, const struct sockaddr_storage *want)
 {
     res_job *j = calloc(1, sizeof *j);
     if (!j)
@@ -443,6 +444,10 @@ static const char *resolve_start(flow *f, const char *host, uint16_t port)
     j->done = &g_resq;
     snprintf(j->host, sizeof j->host, "%s", host);
     j->port = port;
+    if (want) {                         /* whether want is among the name's addresses (connect_mismatch) */
+        j->match = true;
+        sockaddr_to16(want, j->want);
+    }
     if (!resolve_submit(j)) {
         free(j);
         log_info("cannot resolve %s now: the resolver is busy", host);
@@ -467,7 +472,7 @@ static const char *sni_resolve(flow *f)
     if (!open && !addr_is_private(&f->orig))
         return "no upstream, and the name of a flow sent to a public address of titer's is resolved only with "
                "'open_proxy yes'";
-    return resolve_start(f, f->host, port_of(&g_c->listeners[f->li].addr));
+    return resolve_start(f, f->host, port_of(&g_c->listeners[f->li].addr), NULL);
 }
 
 static const char *choose_dst(flow *f, const rule_t *r, const uint8_t client[16])
@@ -491,7 +496,7 @@ static const char *choose_dst(flow *f, const rule_t *r, const uint8_t client[16]
     if (i < 0)
         return "no-destination";
     if (!r->upstreams[i].is_ip)
-        return resolve_start(f, r->upstreams[i].host, r->upstreams[i].port);
+        return resolve_start(f, r->upstreams[i].host, r->upstreams[i].port, NULL);
     f->dst = r->upstreams[i].addr;
     unmap(&f->dst);
     if ((f->be = be[i]))
@@ -614,6 +619,7 @@ static void hello_facts(const flow *f, const tls_hello *th, conn_facts *fs, char
  * of what pointed into the hello and the configuration. */
 typedef struct qheld {
     conn_facts f;
+    bool       check;                   /* the lookup is for connect_mismatch (f.cm_unknown), not for 'dst' */
     uint8_t    alpn[TLS_HELLO_ALPN_RAW];
     char       ja4[JA4_LEN + 1];
     char       listener[RULE_NAME_MAX];
@@ -660,12 +666,17 @@ static void decide(flow *f, int status, const tls_hello *th)
     hello_facts(f, th, &fs, f->host, ja4);
     f->hello_ok = status == QUIC_OK;
     f->rs = rules_acquire();
+    /* sent to an address the client chose with a name in the hello: whether that address is one of the name's
+     * is known after a lookup, made when a rule asks for connect_mismatch */
+    if (fs.host && !to_titer(f) && fs.dst_state == DST_KNOWN && rules_have_cmismatch(f->rs))
+        fs.cm_unknown = true;
     bool need_dst = false;
     const rule_t *r = f->rs ? rules_match_dst(f->rs, &fs, &need_dst) : NULL;
     (void)a;
     if (need_dst) {                     /* the name's address first: resolved() decides */
         qheld *h = malloc(sizeof *h);
-        const char *why = h ? sni_resolve(f) : "out of memory";
+        const char *why = !h ? "out of memory"
+                        : fs.cm_unknown ? resolve_start(f, f->host, port_of(&f->orig), &f->orig) : sni_resolve(f);
         if (why) {
             free(h);
             f->rule = NULL;
@@ -673,6 +684,7 @@ static void decide(flow *f, int status, const tls_hello *th)
             return;
         }
         h->f = fs;
+        h->check = fs.cm_unknown;
         h->f.host = f->host;
         if (fs.alpn) {
             memcpy(h->alpn, fs.alpn, fs.alpn_len);
@@ -744,10 +756,42 @@ static int pick_addr(const res_job *j, int family)
     return 0;
 }
 
+/* The lookup for connect_mismatch of a held decision is back: found (the flow's destination is among the
+ * name's addresses), else not, or the lookup failed (failed: why). Both count as a mismatch; the rules decide
+ * again with the fact known, and the flow goes to the address it was sent to. */
+static void checked(flow *f, bool found, const char *failed)
+{
+    qheld *h = f->hf;
+    f->hf = NULL;
+    h->f.cm_unknown = false;
+    h->f.connect_mismatch = f->cmis = !found;
+    if (!found) {
+        char a[64];
+        sockaddr_format(&f->orig, a, sizeof a);
+        if (failed)
+            log_info("connect_mismatch: %s: the name %s could not be looked up (%s): counted as a mismatch", a,
+                     f->host, failed);
+        else
+            log_info("connect_mismatch: %s is not an address of %s", a, f->host);
+    }
+    const rule_t *r = f->rs ? rules_match(f->rs, &h->f) : NULL;
+    free(h);
+    f->state = F_HELLO;                 /* deciding again */
+    finish(f, r, 0);
+}
+
 /* The lookup of a flow in F_RESOLVE came back. */
 static void resolved(flow *f, res_job *j)
 {
     f->res = NULL;
+    if (f->hf && f->hf->check) {
+        bool found = !j->err && j->found;
+        if (j->err)
+            log_info("cannot resolve %s: %s", j->host, gai_strerror(j->err));
+        free(j);
+        checked(f, found, found ? NULL : "resolve-failed");
+        return;
+    }
     if (f->hf) {                        /* for the 'dst' rules: decide now, with the address */
         qheld *h = f->hf;
         f->hf = NULL;
@@ -899,6 +943,7 @@ static bool same_decision(const flow *f, const tls_hello *th)
     hello_facts(f, th, &fs, host, ja4);
     if (strcmp(host, f->host))
         return false;
+    fs.connect_mismatch = f->cmis;      /* the same name to the same address: as checked for the decision */
     const rule_t *r = f->rs ? rules_match(f->rs, &fs) : NULL;
     return r == f->rule;
 }
@@ -1104,7 +1149,13 @@ static int expire(void)
                     : f->state == F_RESOLVE ? f->res_ms + lookup : f->last_ms + idle;
         if (cut)
             flow_free(f, f->state == F_DROP ? NULL : "drained");
-        else if (at <= now && f->state == F_RESOLVE) {
+        else if (at <= now && f->state == F_RESOLVE && f->hf && f->hf->check) {
+            log_info("cannot resolve %s within connect_timeout", f->res->host);
+            resolve_cancel(f->res);
+            f->res = NULL;
+            checked(f, false, "resolve-timeout");      /* counts as a mismatch */
+            next = now;                 /* its new state's deadline: the next pass */
+        } else if (at <= now && f->state == F_RESOLVE) {
             log_info("cannot resolve %s within connect_timeout", f->res->host);
             flow_free(f, "resolve-timeout");
         } else if (at <= now && f->state == F_HELLO) {

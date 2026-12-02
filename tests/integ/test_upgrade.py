@@ -644,6 +644,10 @@ check("SIGTERM right after 'titerctl drain 25s': the download under way ends who
       rc == 0 and got.get("n") == 60 and rc2 == 0 and
       wait_log(r"SIGTERM during the drain: titer exits when the open connections have ended, at the latest in "
                r"2[45]\.\d{3} s", n, 0), (out, got, rc2, err_text()[n:][-400:]))
+SENDER = rf"from pid {os.getpid()} \(uid {os.getuid()}\)"
+check("... the log names the SIGTERM's sender (pid, uid) once, before that line, without 'stopping'",
+      re.search(rf"\]: SIGTERM {SENDER}\n(?:.*\n)*?.*\]: SIGTERM during the drain", err_text()[n:]) is not None and
+      err_text()[n:].count("]: SIGTERM from ") == 1, err_text()[n:][-400:])
 p = start("drain_timeout 1s\n")
 long = bg(dict(op="slurp", addr="10.1.0.1", port=9504))
 wait_until(lambda: ctl("conns")[1].count(" t ") > 0, 3)
@@ -665,12 +669,21 @@ p.send_signal(signal.SIGTERM)
 got = wait(long, 10)
 check("... a second SIGTERM stops at once", p.wait(5) == 0 and got.get("n", 0) < 60 and time.monotonic() - t0 < 1.5,
       (got, time.monotonic() - t0))
+check("... its sender logged with 'stopping'", re.search(rf"\]: SIGTERM {SENDER}: stopping\n", err_text()) is not None,
+      err_text()[-400:])
 p = start()
 long = bg(dict(op="slurp", addr="10.1.0.1", port=9504))
 wait_until(lambda: ctl("conns")[1].count(" t ") > 0, 3)
 p.send_signal(signal.SIGTERM)
 got = wait(long, 10)
 check("... SIGTERM without a drain stops at once, as before", p.wait(5) == 0 and got.get("n", 0) < 60, got)
+check("... the log names its sender: 'SIGTERM from pid P (uid U): stopping', once",
+      err_text().count(f"]: SIGTERM from pid {os.getpid()} (uid {os.getuid()}): stopping\n") == 1, err_text()[-300:])
+p = start()
+p.send_signal(signal.SIGINT)
+check("... SIGINT the same: 'SIGINT from pid P (uid U): stopping', exit status 0",
+      p.wait(5) == 0 and f"]: SIGINT from pid {os.getpid()} (uid {os.getuid()}): stopping\n" in err_text(),
+      err_text()[-300:])
 
 # ---- systemd: the old process names the new one, which is its own watchdog's process ---------------------
 p = start("", ("sh", "-c", 'export WATCHDOG_PID=$$; exec "$@"', "sh"), dict(NOTIFY_SOCKET=NOTIFY, WATCHDOG_USEC="400000"))
