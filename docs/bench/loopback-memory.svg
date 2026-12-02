@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" font-family="Helvetica, Arial, sans-serif" font-size="12">
+<rect width="720" height="300" fill="#ffffff"/>
+<text x="64" y="20" font-size="14" fill="#1f1f1f">Memory per open relayed connection (median of the repeats)</text>
+<text x="64" y="36" fill="#5c5c5c">bytes</text>
+<line x1="64" y1="244.0" x2="704" y2="244.0" stroke="#e4e4e4"/>
+<text x="58" y="248.0" text-anchor="end" fill="#5c5c5c">0</text>
+<line x1="64" y1="194.0" x2="704" y2="194.0" stroke="#e4e4e4"/>
+<text x="58" y="198.0" text-anchor="end" fill="#5c5c5c">5000</text>
+<line x1="64" y1="144.0" x2="704" y2="144.0" stroke="#e4e4e4"/>
+<text x="58" y="148.0" text-anchor="end" fill="#5c5c5c">10000</text>
+<line x1="64" y1="94.0" x2="704" y2="94.0" stroke="#e4e4e4"/>
+<text x="58" y="98.0" text-anchor="end" fill="#5c5c5c">15000</text>
+<line x1="64" y1="44.0" x2="704" y2="44.0" stroke="#e4e4e4"/>
+<text x="58" y="48.0" text-anchor="end" fill="#5c5c5c">20000</text>
+<path d="M339.0,244.0 V223.3 Q339.0,219.3 343.0,219.3 H363.0 Q367.0,219.3 367.0,223.3 V244.0 Z" fill="#257de0"><title>titer: 2465</title></path>
+<text x="353.0" y="215.3" text-anchor="middle" font-size="10" fill="#1f1f1f">2465</text>
+<path d="M369.0,244.0 V109.0 Q369.0,105.0 373.0,105.0 H393.0 Q397.0,105.0 397.0,109.0 V244.0 Z" fill="#f47230"><title>nginx: 13903</title></path>
+<text x="383.0" y="101.0" text-anchor="middle" font-size="10" fill="#1f1f1f">13903</text>
+<path d="M399.0,244.0 V159.0 Q399.0,155.0 403.0,155.0 H423.0 Q427.0,155.0 427.0,159.0 V244.0 Z" fill="#00b894"><title>sniproxy: 8902</title></path>
+<text x="413.0" y="151.0" text-anchor="middle" font-size="10" fill="#1f1f1f">8902</text>
+<text x="384.0" y="262.0" text-anchor="middle" fill="#1f1f1f">per connection</text>
+<rect x="64" y="282" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="78" y="291" fill="#1f1f1f">titer</text>
+<rect x="137" y="282" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="151" y="291" fill="#1f1f1f">nginx</text>
+<rect x="210" y="282" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="224" y="291" fill="#1f1f1f">sniproxy</text>
+</svg>

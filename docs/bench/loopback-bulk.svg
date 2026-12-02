@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" font-family="Helvetica, Arial, sans-serif" font-size="12">
+<rect width="720" height="300" fill="#ffffff"/>
+<text x="64" y="20" font-size="14" fill="#1f1f1f">Throughput to the client (median of the repeats)</text>
+<text x="64" y="36" fill="#5c5c5c">Gbit/s</text>
+<line x1="64" y1="244.0" x2="704" y2="244.0" stroke="#e4e4e4"/>
+<text x="58" y="248.0" text-anchor="end" fill="#5c5c5c">0</text>
+<line x1="64" y1="204.0" x2="704" y2="204.0" stroke="#e4e4e4"/>
+<text x="58" y="208.0" text-anchor="end" fill="#5c5c5c">50</text>
+<line x1="64" y1="164.0" x2="704" y2="164.0" stroke="#e4e4e4"/>
+<text x="58" y="168.0" text-anchor="end" fill="#5c5c5c">100</text>
+<line x1="64" y1="124.0" x2="704" y2="124.0" stroke="#e4e4e4"/>
+<text x="58" y="128.0" text-anchor="end" fill="#5c5c5c">150</text>
+<line x1="64" y1="84.0" x2="704" y2="84.0" stroke="#e4e4e4"/>
+<text x="58" y="88.0" text-anchor="end" fill="#5c5c5c">200</text>
+<line x1="64" y1="44.0" x2="704" y2="44.0" stroke="#e4e4e4"/>
+<text x="58" y="48.0" text-anchor="end" fill="#5c5c5c">250</text>
+<path d="M164.0,244.0 V211.8 Q164.0,207.8 168.0,207.8 H188.0 Q192.0,207.8 192.0,211.8 V244.0 Z" fill="#8c8c8c"><title>direct: 45.3</title></path>
+<text x="178.0" y="203.8" text-anchor="middle" font-size="10" fill="#1f1f1f">45.3</text>
+<path d="M194.0,244.0 V211.9 Q194.0,207.9 198.0,207.9 H218.0 Q222.0,207.9 222.0,211.9 V244.0 Z" fill="#257de0"><title>titer: 45.1</title></path>
+<text x="208.0" y="203.9" text-anchor="middle" font-size="10" fill="#1f1f1f">45.1</text>
+<path d="M224.0,244.0 V221.3 Q224.0,217.3 228.0,217.3 H248.0 Q252.0,217.3 252.0,221.3 V244.0 Z" fill="#f47230"><title>nginx: 33.3</title></path>
+<text x="238.0" y="213.3" text-anchor="middle" font-size="10" fill="#1f1f1f">33.3</text>
+<path d="M254.0,244.0 V238.2 Q254.0,234.2 258.0,234.2 H278.0 Q282.0,234.2 282.0,238.2 V244.0 Z" fill="#00b894"><title>sniproxy: 12.2</title></path>
+<text x="268.0" y="230.2" text-anchor="middle" font-size="10" fill="#1f1f1f">12.2</text>
+<text x="224.0" y="262.0" text-anchor="middle" fill="#1f1f1f">1 connection</text>
+<path d="M484.0,244.0 V89.9 Q484.0,85.9 488.0,85.9 H508.0 Q512.0,85.9 512.0,89.9 V244.0 Z" fill="#8c8c8c"><title>direct: 197.6</title></path>
+<text x="498.0" y="81.9" text-anchor="middle" font-size="10" fill="#1f1f1f">197.6</text>
+<path d="M514.0,244.0 V203.3 Q514.0,199.3 518.0,199.3 H538.0 Q542.0,199.3 542.0,203.3 V244.0 Z" fill="#257de0"><title>titer: 55.9</title></path>
+<text x="528.0" y="195.3" text-anchor="middle" font-size="10" fill="#1f1f1f">55.9</text>
+<path d="M544.0,244.0 V207.9 Q544.0,203.9 548.0,203.9 H568.0 Q572.0,203.9 572.0,207.9 V244.0 Z" fill="#f47230"><title>nginx: 50.2</title></path>
+<text x="558.0" y="199.9" text-anchor="middle" font-size="10" fill="#1f1f1f">50.2</text>
+<path d="M574.0,244.0 V242.4 Q574.0,238.4 578.0,238.4 H598.0 Q602.0,238.4 602.0,242.4 V244.0 Z" fill="#00b894"><title>sniproxy: 7.0</title></path>
+<text x="588.0" y="234.4" text-anchor="middle" font-size="10" fill="#1f1f1f">7.0</text>
+<text x="544.0" y="262.0" text-anchor="middle" fill="#1f1f1f">64 connections</text>
+<rect x="64" y="282" width="10" height="10" rx="2" fill="#8c8c8c"/>
+<text x="78" y="291" fill="#1f1f1f">direct</text>
+<rect x="144" y="282" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="158" y="291" fill="#1f1f1f">titer</text>
+<rect x="217" y="282" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="231" y="291" fill="#1f1f1f">nginx</text>
+<rect x="290" y="282" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="304" y="291" fill="#1f1f1f">sniproxy</text>
+</svg>

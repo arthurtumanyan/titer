@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" font-family="Helvetica, Arial, sans-serif" font-size="12">
+<rect width="720" height="300" fill="#ffffff"/>
+<text x="64" y="20" font-size="14" fill="#1f1f1f">New connections per second (median of the repeats)</text>
+<text x="64" y="36" fill="#5c5c5c">connections/s</text>
+<line x1="64" y1="244.0" x2="704" y2="244.0" stroke="#e4e4e4"/>
+<text x="58" y="248.0" text-anchor="end" fill="#5c5c5c">0</text>
+<line x1="64" y1="204.0" x2="704" y2="204.0" stroke="#e4e4e4"/>
+<text x="58" y="208.0" text-anchor="end" fill="#5c5c5c">2000</text>
+<line x1="64" y1="164.0" x2="704" y2="164.0" stroke="#e4e4e4"/>
+<text x="58" y="168.0" text-anchor="end" fill="#5c5c5c">4000</text>
+<line x1="64" y1="124.0" x2="704" y2="124.0" stroke="#e4e4e4"/>
+<text x="58" y="128.0" text-anchor="end" fill="#5c5c5c">6000</text>
+<line x1="64" y1="84.0" x2="704" y2="84.0" stroke="#e4e4e4"/>
+<text x="58" y="88.0" text-anchor="end" fill="#5c5c5c">8000</text>
+<line x1="64" y1="44.0" x2="704" y2="44.0" stroke="#e4e4e4"/>
+<text x="58" y="48.0" text-anchor="end" fill="#5c5c5c">10000</text>
+<path d="M110.7,244.0 V172.6 Q110.7,168.6 114.7,168.6 H134.7 Q138.7,168.6 138.7,172.6 V244.0 Z" fill="#8c8c8c"><title>direct: 3769</title></path>
+<text x="124.7" y="164.6" text-anchor="middle" font-size="10" fill="#1f1f1f">3769</text>
+<path d="M140.7,244.0 V214.0 Q140.7,210.0 144.7,210.0 H164.7 Q168.7,210.0 168.7,214.0 V244.0 Z" fill="#257de0"><title>titer: 1698</title></path>
+<text x="154.7" y="206.0" text-anchor="middle" font-size="10" fill="#1f1f1f">1698</text>
+<path d="M170.7,244.0 V211.7 Q170.7,207.7 174.7,207.7 H194.7 Q198.7,207.7 198.7,211.7 V244.0 Z" fill="#f47230"><title>nginx: 1814</title></path>
+<text x="184.7" y="203.7" text-anchor="middle" font-size="10" fill="#1f1f1f">1814</text>
+<path d="M200.7,244.0 V210.8 Q200.7,206.8 204.7,206.8 H224.7 Q228.7,206.8 228.7,210.8 V244.0 Z" fill="#00b894"><title>sniproxy: 1861</title></path>
+<text x="214.7" y="202.8" text-anchor="middle" font-size="10" fill="#1f1f1f">1861</text>
+<text x="170.7" y="262.0" text-anchor="middle" fill="#1f1f1f">1 at a time</text>
+<path d="M324.0,244.0 V191.1 Q324.0,187.1 328.0,187.1 H348.0 Q352.0,187.1 352.0,191.1 V244.0 Z" fill="#8c8c8c"><title>direct: 2844</title></path>
+<text x="338.0" y="183.1" text-anchor="middle" font-size="10" fill="#1f1f1f">2844</text>
+<path d="M354.0,244.0 V151.0 Q354.0,147.0 358.0,147.0 H378.0 Q382.0,147.0 382.0,151.0 V244.0 Z" fill="#257de0"><title>titer: 4851</title></path>
+<text x="368.0" y="143.0" text-anchor="middle" font-size="10" fill="#1f1f1f">4851</text>
+<path d="M384.0,244.0 V159.6 Q384.0,155.6 388.0,155.6 H408.0 Q412.0,155.6 412.0,159.6 V244.0 Z" fill="#f47230"><title>nginx: 4418</title></path>
+<text x="398.0" y="151.6" text-anchor="middle" font-size="10" fill="#1f1f1f">4418</text>
+<path d="M414.0,244.0 V148.8 Q414.0,144.8 418.0,144.8 H438.0 Q442.0,144.8 442.0,148.8 V244.0 Z" fill="#00b894"><title>sniproxy: 4958</title></path>
+<text x="428.0" y="140.8" text-anchor="middle" font-size="10" fill="#1f1f1f">4958</text>
+<text x="384.0" y="262.0" text-anchor="middle" fill="#1f1f1f">64 at a time</text>
+<path d="M537.3,244.0 V69.1 Q537.3,65.1 541.3,65.1 H561.3 Q565.3,65.1 565.3,69.1 V244.0 Z" fill="#8c8c8c"><title>direct: 8945</title></path>
+<text x="551.3" y="61.1" text-anchor="middle" font-size="10" fill="#1f1f1f">8945</text>
+<path d="M567.3,244.0 V152.0 Q567.3,148.0 571.3,148.0 H591.3 Q595.3,148.0 595.3,152.0 V244.0 Z" fill="#257de0"><title>titer: 4802</title></path>
+<text x="581.3" y="144.0" text-anchor="middle" font-size="10" fill="#1f1f1f">4802</text>
+<path d="M597.3,244.0 V161.8 Q597.3,157.8 601.3,157.8 H621.3 Q625.3,157.8 625.3,161.8 V244.0 Z" fill="#f47230"><title>nginx: 4309</title></path>
+<text x="611.3" y="153.8" text-anchor="middle" font-size="10" fill="#1f1f1f">4309</text>
+<path d="M627.3,244.0 V147.7 Q627.3,143.7 631.3,143.7 H651.3 Q655.3,143.7 655.3,147.7 V244.0 Z" fill="#00b894"><title>sniproxy: 5014</title></path>
+<text x="641.3" y="139.7" text-anchor="middle" font-size="10" fill="#1f1f1f">5014</text>
+<text x="597.3" y="262.0" text-anchor="middle" fill="#1f1f1f">512 at a time</text>
+<rect x="64" y="282" width="10" height="10" rx="2" fill="#8c8c8c"/>
+<text x="78" y="291" fill="#1f1f1f">direct</text>
+<rect x="144" y="282" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="158" y="291" fill="#1f1f1f">titer</text>
+<rect x="217" y="282" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="231" y="291" fill="#1f1f1f">nginx</text>
+<rect x="290" y="282" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="304" y="291" fill="#1f1f1f">sniproxy</text>
+</svg>
