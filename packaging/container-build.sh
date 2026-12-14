@@ -20,6 +20,9 @@ else
     kind=deb
     export DEBIAN_FRONTEND=noninteractive
 fi
+# abuild of Alpine 3.25 keeps its keys in ~/.config/abuild unless ABUILD_USERDIR names the directory; ~/.abuild,
+# the directory of earlier releases, is named for every release, so that the copies below find the key
+if [ "$kind" = apk ]; then export ABUILD_USERDIR="$HOME/.abuild"; fi
 if [ "${SKIP_DEPS:-0}" != 1 ]; then
     if [ "$kind" = apk ]; then
         # abuild installs makedepends and checkdepends itself (-r); installed here too, so that a builder image has them;
