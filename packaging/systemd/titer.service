@@ -5,26 +5,36 @@ Description=titer proxy
 Documentation=man:titer(8) man:titer.conf(5)
 Wants=network-online.target
 After=network-online.target
+# titer-system.service takes the system changes back when this unit stops, also after it failed (titer(8) "SYSTEM CHANGES")
+Wants=titer-system.service
 
 [Service]
 Type=notify
 ExecStartPre=/usr/sbin/titer -t -c /etc/titer/titer.conf
 # the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
-# CHANGES"), made as root ("+") and recorded in /var/lib/titer/changes.json; taken back when titer stops
+# CHANGES"), made as root ("+") and recorded in /var/lib/titer/changes.json; taken back by titer-system.service
 ExecStartPre=+/usr/sbin/titer system apply -c /etc/titer/titer.conf
 ExecStart=/usr/sbin/titer -c /etc/titer/titer.conf
+# the unit files this start was made from (FragmentPath and DropInPaths, hashed, with the invocation), in
+# /run/titer-unit: a package upgrade restarts the unit instead of the binary upgrade when the files it installed
+# differ, since systemd applies a unit's sandbox and limits only at a start (docs/ADMIN.md "Binary upgrade")
+ExecStartPost=-+/bin/sh -c 'umask 022; mkdir -p /run/titer-unit && f=$$(systemctl show -p FragmentPath -p DropInPaths --value %n) && echo "$$INVOCATION_ID $$(cat $$f | sha256sum)" > /run/titer-unit/%n'
 # synchronous: systemctl reload returns once titer has applied the configuration and rules, and fails when
 # titer refused them (titerctl reload through admin_socket); without admin_socket (titerctl exit status 3)
 # a SIGHUP is sent, which does not wait
 ExecReload=+/usr/sbin/titer system apply -c /etc/titer/titer.conf
 ExecReload=/bin/sh -c '/usr/sbin/titerctl -c /etc/titer/titer.conf reload; r=$$?; [ $$r -eq 3 ] || exit $$r; exec /bin/kill -HUP $$MAINPID'
-ExecStopPost=+/usr/sbin/titer system undo --stop -c /etc/titer/titer.conf
 # a new binary (or titer.conf) without dropped connections: systemctl kill --kill-whom=main -s SIGUSR2 titer
 # titer exits with status 0 after "titerctl drain"; it is started again
 Restart=always
 RestartSec=1s
 # WATCHDOG=1 is sent every 10 s while every worker answers; a stuck worker gets titer restarted
 WatchdogSec=20s
+# open files: titer raises its soft limit at the start to what max_connections needs (titer.conf(5)
+# max_connections: about 8 descriptors a connection with quic listeners, the dns listeners' queries and the
+# workers' pipes besides: 525888 for the default 65536 with 4 workers), up to this hard limit; systemd's
+# default hard limit (524288) is below that
+LimitNOFILE=1024:1048576
 
 User=titer
 Group=titer
@@ -52,7 +62,9 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK: the NFLOG group of firewall_forward deny (the drops counted and logged, titer.conf(5)); what a
+# netlink socket may change is bounded by CapabilityBoundingSet= (without CAP_NET_ADMIN only reads)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -60,7 +72,7 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp
 SystemCallErrorNumber=EPERM
 
 [Install]

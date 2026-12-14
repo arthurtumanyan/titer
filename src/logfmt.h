@@ -28,7 +28,8 @@ int logfmt_lookup(const char *name);           /* LF_*, -1 for none */
 void logfmt_access_default(logfmt *f);
 /* deny events: every field */
 void logfmt_all(logfmt *f);
-/* the words of a format directive; false with a reason (an unknown or repeated field, none) */
+/* the words of a format directive; false with a reason (an unknown or repeated field, none). The single word
+ * "squid" (access_log_format only: squid_ok) names Squid's native line. */
 bool logfmt_parse(char *const *words, size_t n, logfmt *out, char *err, size_t errlen);
 /* the format as titer.conf writes it ("time listener ...") */
 size_t logfmt_text(const logfmt *f, char *out, size_t cap);

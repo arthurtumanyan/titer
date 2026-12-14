@@ -77,7 +77,7 @@ titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 3 rule(s) fr
 | `account_clients yes\|no` | the per-client table (no: only hosts) | yes |
 | `account_redis URL` | the totals added to Redis hashes `PREFIX:host:NAME`, `PREFIX:client:ADDRESS` (fields conns, denied, up, down) | the fleet's Redis |
 | `account_interval DURATION` | how often they are added (default 60 s, 1 s to 1 day) | 1 s, for the check |
-| `client_address hash KEYFILE` | every record names a client `h:` and 16 hex digits (SipHash under the key); `truncate` keeps the network, `full` the address | a key kept for the fleet |
+| `client_address hash KEYFILE` | every record names a client `h:` and 16 hex digits (SipHash under the key); `truncate` keeps the network, `full` the address; the key file belongs to root or titer's user, mode 0600 (whoever reads it can undo the names), else titer does not start | a key kept for the fleet |
 | `events URL` | a destination for deny events: `http://`, `unix:PATH`, `redis://.../CHANNEL`; up to four | an HTTP collector |
 
 The admin endpoint is guarded by limits that keep scrapers and password guessers from loading titer (chapter 23 has the details):
@@ -343,6 +343,7 @@ titer_connection_duration_seconds_count 3
 | `401 login refused ... try again in N s` | a failed login from that address (or its network) started a backoff | the right password, then wait; titerctl needs none |
 | `titer -t` warns `admin ADDR has no admin_users: ... can read the statistics ...` | the endpoint is open to every local user | `admin_users FILE`, or `admin_users none` when that is wanted |
 | the start fails: `/etc/titer/admin.users: Permission denied` | the login file belongs to root with mode 0600; the unit runs titer as its own user | `chown titer: /etc/titer/admin.users` (the same for the key of `client_address hash`) |
+| the start fails: `client_address hash: key file /etc/titer/client.key: readable or writable by others than its owner` | the key file's mode lets its group or others read it (taken before 1.0.0, refused since) | `chmod 600 /etc/titer/client.key`, owner root or titer |
 | the host panels are empty | `account_max 0`, or no traffic in the range | `account_max` above 0 |
 | `titer_events_total{result="failed"}` grows | the collector answers other than 2xx, or is not reachable | the collector; the error log names it once and again when it works |
 | `titer_events_total{result="dropped"}` grows | more than 1024 events wait: a slow collector or a flood of denials | the collector's speed; fewer destinations; the flood itself |

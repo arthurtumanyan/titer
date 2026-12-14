@@ -880,6 +880,13 @@ check("... and so do the deny event, titerctl conns, /stats and the counters in 
 KEY = bytes(range(0xa0, 0xb0))
 keyfile = os.path.join(work, "client.key")
 open(keyfile, "w").write(KEY.hex() + "\n")
+os.chmod(keyfile, 0o644)
+open(os.path.join(work, "t6.conf"), "w").write(base5 + f"client_address hash {keyfile}\n")
+r = subprocess.run([TITER, "-t", "-c", os.path.join(work, "t6.conf")], capture_output=True, text=True, timeout=10)
+check("client_address hash KEYFILE: a key file others may read is refused by titer -t (the reason named, not the key)",
+      r.returncode == 1 and "readable or writable by others" in r.stderr and keyfile in r.stderr and
+      KEY.hex() not in r.stderr, (r.returncode, r.stderr))
+os.chmod(keyfile, 0o600)
 want = "h:%016x" % siphash24(KEY, bytes(10) + b"\xff\xff" + socket.inet_aton(CLIENT))
 open(os.path.join(work, "t6.conf"), "w").write(
     base5.replace("titer:acct5", "titer:acct6") + f"access_log {ACC5} json\nclient_address hash {keyfile}\n"
@@ -925,13 +932,19 @@ def stats_paths(v, p=""):
 
 def documented_stats_keys():
     """The keys in the first column of the field table under "## /stats" in docs/MONITORING.md;
-    a.{x,y} stands for a.x and a.y."""
+    a.{x,y} stands for a.x and a.y; several such groups stand for every combination."""
     text = open(os.path.join(ROOT, "docs", "MONITORING.md")).read()
     sec = re.search(r"^## /stats.*?$(.*?)(?=^## )", text, re.M | re.S)
     keys = set()
     for m in re.finditer(r"^\| `([^`]+)` \|", sec.group(1) if sec else "", re.M):
-        b = re.fullmatch(r"(.*)\{([^}]*)\}(.*)", m.group(1))
-        keys |= {b.group(1) + x + b.group(3) for x in b.group(2).split(",")} if b else {m.group(1)}
+        todo = [m.group(1)]
+        while todo:
+            k = todo.pop()
+            b = re.fullmatch(r"([^{]*)\{([^}]*)\}(.*)", k)
+            if b:
+                todo += [b.group(1) + x + b.group(3) for x in b.group(2).split(",")]
+            else:
+                keys.add(k)
     return keys
 
 
@@ -1011,6 +1024,10 @@ if "quic" in FEATURES6:
                                    "resolve-timeout": 0, "drained": 0, "stopped": 0, "killed": 1}}] and js["quic"]["bytes"] == {"quic": {"up": 0, "down": 0}, "udp": {"up": 20, "down": 0}},
           (rc, out, er, got, {k: v for k, v in m.items() if "quic" in k or "bytes" in k}, js.get("quic")))
     paths, doc = stats_paths(js), documented_stats_keys()
+    # the forward drops with the feature firewall; their list is empty without firewall_forward deny
+    doc = {k for k in doc if not k.startswith("forward_drops.") or ("firewall" in FEATURES6 and
+                                                                     ("[]" not in k or k in paths))}
+    paths -= {"forward_drops.dropped", "forward_drops.top"}     # empty lists without refusals
     check("every key of a /stats answer (quic flows, upstreams, accounting rows) is in the table of "
           "docs/MONITORING.md, and every key of the table is in the answer",
           js["quic"]["flows"] and js["backends"] and js["hosts"] and js["clients"] and paths == doc,

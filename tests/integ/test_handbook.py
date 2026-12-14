@@ -397,7 +397,8 @@ _stop() {{
     for i in $(seq 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.05; done
     rm -f "$W/titer.pid"
   fi
-  "$TITER" system undo --stop -c "$W/etc/titer.conf" >/dev/null       # the unit's ExecStopPost=+
+  # the ExecStop= of titer-system.service (PartOf=titer.service): a stop takes the redirects back, a restart ($1) keeps them
+  [ "${{1:-}}" = restart ] || "$TITER" system undo --stop -c "$W/etc/titer.conf" >/dev/null
   _fw down
   _rtgone titer.service.d "$W/run"
 }}
@@ -429,10 +430,14 @@ _unitcmd() {{
     exec setpriv --reuid=titer --regid=titer --clear-groups --no-new-privs --inh-caps=-all,"$caps" \
          --ambient-caps=-all,"$caps" --bounding-set=-all,"$caps" "$@"' sh "$W" "$2 $(_unitval "$1" ReadWritePaths)" "$caps")
 }}
-# the unit's directories, as systemd makes them before a start: owned by titer, the runtime directory 0750
+# the unit's directories, as systemd makes them before a start: owned by titer, the runtime directory 0750; as
+# systemd's path_chown_recursive, a directory already titer's is not descended into (root's journal in the state
+# directory, kept across a restart, stays root's)
 _unitdirs() {{
   mkdir -p "$@"
-  if [ -n "$TUID" ]; then chown -R titer:titer "$@"; fi
+  if [ -n "$TUID" ]; then
+    for d in "$@"; do [ "$(stat -c %U:%G "$d")" = titer:titer ] || chown -R titer:titer "$d"; done
+  fi
   chmod 0750 "$1"
 }}
 _start() {{
@@ -539,7 +544,8 @@ systemctl() {{
         *stop*|*disable*) _istop "$i" ;;
         *) echo "systemctl $*: not emulated by the test" >&2; return 1 ;;
       esac ;;
-    *"restart titer"*|*"enable --now titer"*|*"start titer"*) _stop; _start ;;
+    *"restart titer"*) _stop restart; _start ;;
+    *"enable --now titer"*|*"start titer"*) _stop; _start ;;
     *"stop titer"*|*"disable --now titer"*) _stop ;;
     *"reload titer"*)            # as ExecReload= of titer.service: titer system apply (as root), then titerctl reload,
       chroot "$SYSROOT" "$TITER" system apply -c "$W/etc/titer.conf" >/dev/null || return 1     # which waits and fails on a refusal

@@ -1447,7 +1447,20 @@ void rules_show(const ruleset *rs, sbuf *b)
         if (len && p[len - 1] == '\r')
             len--;
         sbuf_printf(b, "%u %s:%u: ", i + 1, rs->origins[file], r->line);
-        sbuf_add(b, p, len);
+        /* control bytes as \xHH: the text may come from a network source, and a comment may hold
+         * a carriage return or a terminal escape that would show another rule than the one in
+         * force (C1 controls in UTF-8, U+0080..U+009F, as well) */
+        for (size_t k = 0; k < len; k++) {
+            unsigned char ch = (unsigned char)p[k];
+            if (ch == 0xc2 && k + 1 < len && (unsigned char)p[k + 1] >= 0x80 && (unsigned char)p[k + 1] <= 0x9f) {
+                sbuf_printf(b, "\\x%02x\\x%02x", ch, (unsigned char)p[k + 1]);
+                k++;
+            } else if ((ch < 0x20 && ch != '\t') || ch == 0x7f) {
+                sbuf_printf(b, "\\x%02x", ch);
+            } else {
+                sbuf_add(b, p + k, 1);
+            }
+        }
         sbuf_add(b, "\n", 1);
     }
 }

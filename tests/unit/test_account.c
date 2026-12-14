@@ -5,11 +5,13 @@
  * the cost of a top list as long as the table.
  */
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #include "t.h"
 #include "account.h"
+#include "util.h"
 
 static void sum_cb(const acc_row *r, void *arg)
 {
@@ -200,6 +202,24 @@ static void threads(void)
     account_free();
 }
 
+/* names longer than the arena's 64 bytes a row on average: the arena full after 3 of 253 bytes in a table of 8; the
+ * others count under "(other)" without taking a row (before, each took one as a dead slot: 8 rows used, 3 shown) */
+static void long_names(void)
+{
+    CHECK(account_init(8, false));
+    char k[ACC_KEY_MAX];
+    for (int i = 0; i < 8; i++) {
+        memset(k, 'a' + i, 253);
+        k[253] = '\0';
+        account_add(k, "", 1, 1, false);
+    }
+    CHECK_EQ(account_rows(ACC_HOSTS), 3);
+    uint64_t s[5] = { 0 };
+    account_each(ACC_HOSTS, sum_cb, s);
+    CHECK(s[0] == 8 && s[4] == 4);                      /* 3 rows and "(other)" */
+    account_free();
+}
+
 static void no_clients(void)
 {
     /* proves: F-PRIV-ACCOUNT */
@@ -270,13 +290,152 @@ static void top_cost(void)
     account_free();
 }
 
+static struct sockaddr_storage ip(const char *s)
+{
+    struct sockaddr_storage ss;
+    socklen_t l;
+    memset(&ss, 0, sizeof ss);
+    CHECK(parse_ip(s, &ss, &l));
+    return ss;
+}
+
+/* account_key: the row of a connection without a host name is its destination's address, or the name its own client
+ * looked up through a dns listener for that address; the choice is kept for the connection */
+static void keys(void)
+{
+    /* proves: F-ACCOUNT */
+    char k[ACC_KEY_MAX];
+    struct sockaddr_storage cl = ip("192.168.50.172"), cl2 = ip("192.168.50.9"), d4 = ip("47.243.84.227"),
+                            d6 = ip("2001:db8::7"), mapped = ip("::ffff:192.168.50.172"), none;
+    memset(&none, 0, sizeof none);
+    uint16_t ref = 0;
+    CHECK(account_init(16, true));
+    account_key(&cl, &d4, &ref, k, sizeof k);
+    CHECK_STR(k, "47.243.84.227");
+    ref = 0;
+    account_key(&cl, &d6, &ref, k, sizeof k);
+    CHECK_STR(k, "2001:db8::7");
+    ref = 0;
+    account_key(&cl, &none, &ref, k, sizeof k);
+    CHECK_STR(k, ACC_NOHOST);
+    ref = 0;
+    account_key(&cl, NULL, &ref, k, sizeof k);
+    CHECK_STR(k, ACC_NOHOST);
+    /* the client looked peer.example up and got 47.243.84.227 (over a dual-stack socket: its address IPv4-mapped) */
+    uint8_t a16[16];
+    sockaddr_to16(&d4, a16);
+    account_name_put(&mapped, a16, "peer.example", 30);
+    uint16_t r1 = 0, r2 = 0, r3 = 0;
+    account_key(&cl, &d4, &r1, k, sizeof k);
+    CHECK_STR(k, "peer.example");
+    account_key(&cl2, &d4, &r2, k, sizeof k);                    /* another client did not ask: the address */
+    CHECK_STR(k, "47.243.84.227");
+    account_key(&cl, &d4, &r1, k, sizeof k);                     /* the same connection again: the same row */
+    CHECK_STR(k, "peer.example");
+    /* a connection that took the address keeps it when the name comes later (one row per connection) */
+    account_name_put(&cl2, a16, "late.example", 30);
+    account_key(&cl2, &d4, &r2, k, sizeof k);
+    CHECK_STR(k, "47.243.84.227");
+    account_key(&cl2, &d4, &r3, k, sizeof k);                    /* a new connection: the name */
+    CHECK_STR(k, "late.example");
+    /* the place taken by a newer answer for another name: the connection that had the old name goes on under its
+     * address, a new one gets the new name */
+    account_name_put(&cl, a16, "other.example", 30);
+    account_key(&cl, &d4, &r1, k, sizeof k);
+    CHECK_STR(k, "47.243.84.227");
+    uint16_t r4 = 0;
+    account_key(&cl, &d4, &r4, k, sizeof k);
+    CHECK_STR(k, "other.example");
+    /* the same answer again keeps the connections that have it */
+    account_name_put(&cl, a16, "other.example", 30);
+    account_key(&cl, &d4, &r4, k, sizeof k);
+    CHECK_STR(k, "other.example");
+    /* names that are no names are not kept */
+    sockaddr_to16(&d6, a16);
+    account_name_put(&cl, a16, "", 30);
+    account_name_put(&cl, a16, NULL, 30);
+    uint16_t r5 = 0;
+    account_key(&cl, &d6, &r5, k, sizeof k);
+    CHECK_STR(k, "2001:db8::7");
+    /* the rows: bytes of a flow without a name count under the address, not under "(none)" */
+    char key[ACC_KEY_MAX];
+    uint16_t r6 = 0;
+    account_key(&cl, &d6, &r6, key, sizeof key);
+    account_add(key, "192.168.50.172", 44, 28, false);
+    acc_row row[4];
+    size_t n = account_top(ACC_HOSTS, ACC_BY_BYTES, row, 4);
+    CHECK(n == 1 && !strcmp(row[0].key, "2001:db8::7") && row[0].up == 44);
+    account_free();
+    /* accounting off: nothing kept, the address still named */
+    CHECK(account_init(0, true));
+    sockaddr_to16(&d4, a16);
+    account_name_put(&cl, a16, "peer.example", 30);
+    uint16_t r7 = 0;
+    account_key(&cl, &d4, &r7, k, sizeof k);
+    CHECK_STR(k, "47.243.84.227");
+    account_free();
+}
+
+/* the place of the 32 bytes as an unkeyed FNV-1a hash would choose it (the hash of the commit before the keyed one) */
+static size_t fnv_place(const uint8_t c[16], const uint8_t a[16])
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < 16; i++)
+        h = (h ^ c[i]) * 1099511628211ULL;
+    for (int i = 0; i < 16; i++)
+        h = (h ^ a[i]) * 1099511628211ULL;
+    return (size_t)((h ^ (h >> 29)) % ACC_NAMES);
+}
+
+/* The places of the names are keyed: 8 entries an outsider aimed at the places of 8 others (pairs that collide under
+ * a hash known in advance) push at most one of them out by chance (about 8 in 1024 each), where an unkeyed hash lets
+ * all 8 be pushed out. */
+static void name_places(void)
+{
+    /* proves: F-ACCOUNT */
+    CHECK(account_init(16, true));
+    struct sockaddr_storage victim = ip("192.168.50.172"), forger;
+    uint8_t v16[16], f16[16], a16[16], b16[16];
+    sockaddr_to16(&victim, v16);
+    int kept = 0;
+    for (int k = 0; k < 8; k++) {
+        char txt[48];
+        snprintf(txt, sizeof txt, "198.51.100.%d", 10 + k);
+        struct sockaddr_storage dst = ip(txt);
+        sockaddr_to16(&dst, a16);
+        account_name_put(&victim, a16, "victim.example", 300);
+        /* a forged source and an address whose pair falls in the victim's place under the unkeyed hash */
+        size_t want = fnv_place(v16, a16);
+        bool found = false;
+        for (unsigned x = 1; x < 2000000 && !found; x++) {
+            snprintf(txt, sizeof txt, "10.%u.%u.%u", (x >> 16) & 255, (x >> 8) & 255, x & 255);
+            forger = ip(txt);
+            sockaddr_to16(&forger, f16);
+            memcpy(b16, a16, 16);
+            if (fnv_place(f16, b16) == want)
+                found = true;
+        }
+        CHECK(found);
+        account_name_put(&forger, b16, "forged.example", 300);
+        char key[ACC_KEY_MAX];
+        uint16_t ref = 0;
+        account_key(&victim, &dst, &ref, key, sizeof key);
+        kept += !strcmp(key, "victim.example");
+    }
+    CHECK(kept >= 7);
+    account_free();
+}
+
 int main(void)
 {
+    name_places();
+    keys();
     open_bytes();
     no_clients();
     basics();
     full();
     threads();
+    long_names();
     top_cost();
     return T_DONE();
 }

@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# The state and the logs the service made go with the package: /var/lib/titer (the journal's lock, the lists) and
+# /var/log/titer; apk has no purge, so its removal takes them, as the purge of the deb does (docs/INSTALL.md
+# "Removal"). A package under another name that provides titer-bin keeps them: once the apk transaction is over,
+# they go only when no titer is at /usr/sbin/titer then, and once the pre-deinstall's undo of recorded changes
+# (/run/titer.undo) has ended (bounded: 600 s for apk to end, 60 s for the undo).
+setsid sh -c '
+	i=0
+	while kill -0 "$1" 2> /dev/null && [ $i -lt 6000 ]; do i=$((i + 1)); sleep 0.1; done
+	i=0
+	while [ -e /run/titer.undo ] && [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.1; done
+	[ ! -e /usr/sbin/titer ] || exit 0
+	rm -rf /var/lib/titer /var/lib/titer-system /var/log/titer
+' titer-post-deinstall "$PPID" < /dev/null > /dev/null 2>&1 &
+exit 0

@@ -11,9 +11,98 @@ The calling process re-executes itself inside `unshare --user --map-root-user --
 open by a sleeping process each; commands run in them through nsenter. No root, no
 changes to the host network.
 """
-import atexit, json, os, shutil, signal, subprocess, sys, time
+import atexit, json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 INNER = "TITER_NETLAB_INNER"
+BRIDGES = "TITER_NETLAB_BRIDGES"
+
+
+def _pump(a, b):
+    """bytes from a to b until either ends; both closed then"""
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except OSError:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _serve_host(lsock, host, port):
+    """outside the namespace: each unix connection joined to a new TCP connection to host:port"""
+    while True:
+        try:
+            u, _ = lsock.accept()
+        except OSError:
+            return
+        try:
+            t = socket.create_connection((host, port), 5)
+        except OSError:
+            u.close()
+            continue
+        threading.Thread(target=_pump, args=(u, t), daemon=True).start()
+        threading.Thread(target=_pump, args=(t, u), daemon=True).start()
+
+
+class Bridge:
+    """Inside the namespace: 127.0.0.1:port joined to a TCP service of the host (reexec_in_namespace's
+    bridges). close() makes the service unreachable (connections refused, those open cut), open() again."""
+
+    def __init__(self, name, port):
+        self.path = json.loads(os.environ.get(BRIDGES, "{}")).get(name)
+        if not self.path:
+            raise RuntimeError(f"no bridge {name}")
+        self.port, self.ls, self.conns = port, None, []
+        self.lock = threading.Lock()
+        self.open()
+
+    def open(self):
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", self.port))
+        ls.listen(64)
+        self.ls = ls
+        threading.Thread(target=self._serve, args=(ls,), daemon=True).start()
+
+    def _serve(self, ls):
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            u = socket.socket(socket.AF_UNIX)
+            try:
+                u.connect(self.path)
+            except OSError:
+                c.close()
+                continue
+            with self.lock:
+                self.conns += [c, u]
+            threading.Thread(target=_pump, args=(c, u), daemon=True).start()
+            threading.Thread(target=_pump, args=(u, c), daemon=True).start()
+
+    def close(self):
+        if self.ls:
+            try:
+                self.ls.shutdown(socket.SHUT_RDWR)  # wakes the accept() of _serve (close alone does not)
+            except OSError:
+                pass
+            self.ls.close()
+            self.ls = None
+        with self.lock:
+            for c in self.conns:
+                try:
+                    c.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                c.close()
+            self.conns = []
 
 
 def more_ids_possible():
@@ -26,10 +115,12 @@ def more_ids_possible():
     return bool(shutil.which("newuidmap") and shutil.which("newgidmap") and (user in ranges or str(os.getuid()) in ranges))
 
 
-def reexec_in_namespace(more_ids=False):
+def reexec_in_namespace(more_ids=False, bridges=None):
     """Call first in a test script: re-runs the script inside a fresh user+net+mount namespace.
     more_ids: also map the user's subordinate uids (when possible), so that the test can run a
-    process as another user (TITER_MORE_IDS=1 tells it that it can)."""
+    process as another user (TITER_MORE_IDS=1 tells it that it can). bridges: {name: (host, port)}, TCP
+    services of the host the test reaches inside through Bridge(name, port) (a unix socket each, served
+    by this outer process while the test runs)."""
     if os.environ.get(INNER):
         return
     if not all(shutil.which(t) for t in ("unshare", "nsenter", "nft", "setpriv", "ip", "ss")):
@@ -41,6 +132,18 @@ def reexec_in_namespace(more_ids=False):
     if more_ids and more_ids_possible():
         ids = ["--map-users=auto", "--map-groups=auto"]
         env["TITER_MORE_IDS"] = "1"
+    paths = {}
+    if bridges:
+        d = tempfile.mkdtemp(prefix="titer-bridge-")
+        atexit.register(shutil.rmtree, d, ignore_errors=True)
+        for name, (host, port) in bridges.items():
+            p = os.path.join(d, name)
+            ls = socket.socket(socket.AF_UNIX)
+            ls.bind(p)
+            ls.listen(64)
+            threading.Thread(target=_serve_host, args=(ls, host, port), daemon=True).start()
+            paths[name] = p
+        env[BRIDGES] = json.dumps(paths)
     r = subprocess.run(["unshare", "--user", "--map-root-user"] + ids + ["--net", "--mount", "--propagation", "private",
                         sys.executable, "-I"] + sys.argv, env=env)
     sys.exit(r.returncode)

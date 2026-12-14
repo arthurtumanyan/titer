@@ -1183,6 +1183,77 @@
     {
       "id": 26,
       "type": "timeseries",
+      "title": "Forwarded traffic dropped (firewall_forward deny)",
+      "description": "packets of the LAN's clients that titer did not take, dropped by firewall_forward deny, per protocol and destination port (VPNs, DNS to outside servers, other ports); empty without firewall_forward deny",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 57,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (proto, port) (((rate(titer_forward_dropped_total[1m]) and titer_forward_dropped_total offset 1m) or (((titer_forward_dropped_total unless titer_forward_dropped_total offset 1m) and on (instance, job) (up offset 1m)) / 60) or rate(titer_forward_dropped_total[1m])))",
+          "legendFormat": "{{proto}} {{port}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "((rate(titer_forward_drop_log_lost_total[1m]) and titer_forward_drop_log_lost_total offset 1m) or (((titer_forward_drop_log_lost_total unless titer_forward_drop_log_lost_total offset 1m) and on (instance, job) (up offset 1m)) / 60) or rate(titer_forward_drop_log_lost_total[1m]))",
+          "legendFormat": "messages lost",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "titer_forward_drop_log",
+          "legendFormat": "reader bound (1)",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps",
+          "noValue": "No Data",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
       "title": "Connections ended by result",
       "description": "the result of each finished connection's access-log line",
       "datasource": {
@@ -1191,7 +1262,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 57,
+        "y": 64,
         "w": 12,
         "h": 8
       },
@@ -1230,7 +1301,7 @@
       }
     },
     {
-      "id": 27,
+      "id": 28,
       "type": "timeseries",
       "title": "Finished connections by duration (since start)",
       "description": "titer_connection_duration_seconds: connections that lasted at most le seconds, counted since titer started",
@@ -1240,7 +1311,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 57,
+        "y": 64,
         "w": 12,
         "h": 8
       },
@@ -1279,7 +1350,7 @@
       }
     },
     {
-      "id": 28,
+      "id": 29,
       "type": "timeseries",
       "title": "Connections per second by login",
       "description": "",
@@ -1289,7 +1360,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 65,
+        "y": 72,
         "w": 12,
         "h": 8
       },
@@ -1328,7 +1399,7 @@
       }
     },
     {
-      "id": 29,
+      "id": 30,
       "type": "timeseries",
       "title": "Bytes per second by login",
       "description": "",
@@ -1338,7 +1409,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 65,
+        "y": 72,
         "w": 12,
         "h": 8
       },
@@ -1377,7 +1448,7 @@
       }
     },
     {
-      "id": 30,
+      "id": 31,
       "type": "timeseries",
       "title": "SOCKS requests per second by version",
       "description": "",
@@ -1387,7 +1458,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 73,
+        "y": 80,
         "w": 12,
         "h": 8
       },
@@ -1426,20 +1497,20 @@
       }
     },
     {
-      "id": 31,
+      "id": 32,
       "type": "row",
       "title": "Admin endpoint",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 81,
+        "y": 88,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 32,
+      "id": 33,
       "type": "timeseries",
       "title": "Admin endpoint",
       "description": "",
@@ -1449,7 +1520,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 82,
+        "y": 89,
         "w": 24,
         "h": 6
       },

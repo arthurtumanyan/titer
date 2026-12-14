@@ -199,7 +199,37 @@ static const struct { const char *name; unsigned bits; } g_feat[] = {
     { "http", PXF_HTTP }, { "connect", PXF_CONNECT }, { "socks", PXF_SOCKS }, { "udp", PXF_UDP },
     { "all", PXF_ALL }, { "none", 0 } };
 
-bool px_users_features(px_users *us, char *text, const char *path, char *err, size_t errlen)
+bool px_features_parse(const char *text, unsigned *mask, unsigned *position, bool *empty)
+{
+    unsigned bits = 0, word = 0;
+    for (const char *f = text, *next; f; f = next) {
+        word++;
+        const char *end = strchr(f, ',');
+        next = end ? end + 1 : NULL;
+        if (!end)
+            end = f + strlen(f);
+        while (f < end && (*f == ' ' || *f == '\t'))
+            f++;
+        while (end > f && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        size_t len = (size_t)(end - f), k = 0;
+        while (k < sizeof g_feat / sizeof g_feat[0] &&
+               (strlen(g_feat[k].name) != len || memcmp(f, g_feat[k].name, len)))
+            k++;
+        if (k == sizeof g_feat / sizeof g_feat[0]) {
+            *position = word;
+            *empty = len == 0;
+            return false;
+        }
+        bits |= g_feat[k].bits;
+    }
+    *position = word;
+    *mask = bits;
+    return true;
+}
+
+bool px_users_features(px_users *us, char *text, const char *path, const px_role *roles, size_t n_roles,
+                       char *err, size_t errlen)
 {
     unsigned *feat = calloc(us->n ? us->n : 1, sizeof *feat);   /* applied only when every line is good */
     if (!feat) {
@@ -224,28 +254,25 @@ bool px_users_features(px_users *us, char *text, const char *path, char *err, si
             return false;
         }
         *colon = '\0';
-        unsigned bits = 0, word = 0;
-        for (char *f = colon + 1, *end; f; f = end) {
-            word++;
-            if ((end = strchr(f, ',')))
-                *end++ = '\0';
-            while (*f == ' ' || *f == '\t')
-                f++;
-            size_t fl = strlen(f);
-            while (fl && (f[fl - 1] == ' ' || f[fl - 1] == '\t'))
-                f[--fl] = '\0';
-            size_t k = 0;
-            while (k < sizeof g_feat / sizeof g_feat[0] && strcmp(f, g_feat[k].name))
-                k++;
-            if (k == sizeof g_feat / sizeof g_feat[0]) {
-                /* the word itself is never shown: the logins given by mistake as this source would put a
-                 * password into the log (and its bytes are the source's, not checked) */
-                snprintf(err, errlen, "%s:%u: unknown feature, word %u of the line%s (expected http, connect, socks, "
-                         "udp, all or none)", path, lineno, word, fl ? "" : " (empty)");
+        unsigned bits, word;
+        bool empty;
+        const char *value = colon + 1;
+        if (!strncmp(value, "role=", 5)) {
+            size_t i = 0;
+            while (i < n_roles && strcmp(roles[i].name, value + 5))
+                i++;
+            if (i == n_roles) {
+                snprintf(err, errlen, "%s:%u: unknown proxy role", path, lineno);
                 free(feat);
                 return false;
             }
-            bits |= g_feat[k].bits;
+            bits = roles[i].features;
+        } else if (!px_features_parse(value, &bits, &word, &empty)) {
+            /* A word from a credential file supplied in error could be a password. */
+            snprintf(err, errlen, "%s:%u: unknown feature, word %u of the line%s (expected http, connect, socks, "
+                     "udp, all or none)", path, lineno, word, empty ? " (empty)" : "");
+            free(feat);
+            return false;
         }
         for (uint32_t i = find_user(us, line); i < us->n && !strcmp(us->u[i].user, line); i++)
             feat[i] = bits;                 /* a user not in proxy_users: passed over */

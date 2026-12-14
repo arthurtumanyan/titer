@@ -10,7 +10,8 @@ titer.conf \- titer configuration and rule files
 .SH DESCRIPTION
 The configuration file holds one directive per line:
 .I key value...
-Words are separated by spaces or tabs; a line has at most 1023 bytes and 24 words (a
+Words are separated by spaces or tabs; a line has at most 1023 bytes and
+24 words (a
 .B access_log_format
 line with every field).
 .B #
@@ -323,6 +324,13 @@ without datagrams; a hello not complete after
 .B hello_timeout
 ends it as
 .BR hello\-timeout .
+A denied or refused flow (state
+.B dropped
+in
+.BR "titerctl conns" )
+ends, without another access\-log line,
+.B hello_timeout
+after the client's last datagram; a later datagram starts a new flow, decided and logged again.
 At most
 .B max_connections
 flows (and
@@ -565,8 +573,15 @@ one per CPU.
 Connections at the same time (1\-1000000, default 65536). titer raises its open-file limit, as far as
 the hard limit allows, to 6 descriptors per connection, 2 more per connection with quic listeners (their
 flows), 1280 more with dns listeners (forwarded queries and TCP clients), 64 per worker (the empty pipes it
-keeps for its next connections), and 1024 to spare. It warns, at
-the start and at a reload, when the limit stays below the descriptors needed plus 64. When the
+keeps for its next connections), and 1024 to spare; started as root (procd on OpenWrt, a container run as root), it
+raises the hard limit too, before it switches its user. It warns, at
+the start and at a reload, when the limit stays below the descriptors needed plus 64. The shipped service files
+set the hard limit to 1048576
+.RB ( LimitNOFILE=1024:1048576
+in titer.service and titer@.service,
+.B TITER_NOFILE
+of the OpenRC script), above the need of the default with quic and dns listeners (525888 with 4 workers); systemd's
+own default hard limit, 524288, is below it. When the
 descriptors run out all the same, a listener that cannot accept is left alone for 100 ms and the new
 clients wait in the kernel's queue meanwhile; one warning a second says so
 .RB ( "accept: Too many open files; new connections wait" ).
@@ -584,8 +599,12 @@ listeners are counted apart from TCP connections, with the same limit.
 .BI hello_timeout " DURATION"
 Time a client has to send its TLS ClientHello or HTTP request head (default 5s). A ClientHello or
 request head that has started but is not complete by then is refused
-.RB ( bad-hello );
-a connection that sent nothing, or bytes of another protocol, is decided without a hostname.
+.RB ( bad-hello ),
+also when only part of the method came (GE);
+a connection that sent nothing, or bytes of another protocol, is decided without a hostname. A request that titer
+does not read but a server may (an empty line before it, a method in lower case or with \- or _, a bare LF after the
+request line) is refused at once
+.RB ( malformed-http ).
 .TP
 .BI connect_timeout " DURATION"
 Time allowed to connect to the destination (default 5s). With
@@ -596,6 +615,58 @@ list that is tried gets its own
 .TP
 .BI idle_timeout " DURATION"
 A relayed connection with no traffic in either direction for this long is closed (default 5m).
+.TP
+.BR keepalive " \fIIDLE INTERVAL COUNT\fR|off"
+TCP keepalive on the TCP connections of clients (every TCP listener, the admin endpoint included) and
+on those to upstreams, so that a peer that vanished without a close (a pulled cable, a machine switched
+off, a lost Wi\-Fi) ends its connection long before
+.BR idle_timeout .
+After
+.I IDLE
+without a byte received the kernel sends a probe every
+.IR INTERVAL ;
+after
+.I COUNT
+probes without an answer the connection ends. While data waits for a peer the kernel sends no probes;
+a relayed connection is then checked every
+.I INTERVAL
+from its socket's TCP_INFO, and it ends once the peer has acknowledged nothing for the same total time while
+data is in flight or a window probe of the kernel is unanswered, so a download that was under way does not
+wait for the kernel's retransmissions (about 15 minutes). Default
+.BR "60s 10s 3" :
+a vanished peer is noticed after about 90 s, with data waiting up to two
+.I INTERVAL
+later. A receiver that keeps its window closed (a client that stopped reading: a paused video, an
+application in the background) and answers the kernel's window probes is alive, however long it pauses;
+only
+.B idle_timeout
+ends it. If it vanishes while its window is closed, the kernel's next window probe, which it spaces up to
+2 minutes apart, has to go unanswered first: such a peer is noticed after at most the total plus 2 minutes
+plus two
+.IR INTERVAL s.
+TCP_USER_TIMEOUT is not set: since Linux 5.11 it also ends a receiver that keeps its window closed that long
+although it answers the window probes.
+.I IDLE
+and
+.I INTERVAL
+are whole seconds from 1s to 32767s,
+.I COUNT
+1\-127. Such a connection ends with the access log result
+.B client\-gone
+or
+.BR upstream\-gone ,
+counted in titer_connections_ended_total.
+.B off
+leaves the kernel's defaults: no probes, and a vanished peer holds its connection until
+.B idle_timeout
+(or, with data waiting, the kernel's retransmissions end it). A peer that is alive answers the probes,
+however long it stays quiet, and only
+.B idle_timeout
+ends its connection. QUIC and other UDP flows are not concerned: they end after
+.BR idle_timeout .
+A reload applies the new values to connections accepted or connected after it; open connections keep
+theirs. On the admin endpoint the probes apply; an answer waiting for its reader is bounded by the endpoint's
+own write limits (2 s for an answer, 10 s for a long one).
 .TP
 .BI upgrade_timeout " DURATION"
 A binary upgrade (SIGUSR2,
@@ -609,10 +680,13 @@ by then is stopped, and titer goes on as before. Needs the build-time feature
 .BI drain_timeout " DURATION"
 How long a drain waits for the open connections: after a binary upgrade the old process, and
 .B titerctl drain
-without a duration. The connections still open then are closed (access log result
-.BR drained ).
+without a duration (default 30s). The connections, QUIC flows and DNS queries still open then are closed (access
+log result
+.BR drained ;
+the log counts them) and the process exits.
 .B 0
-(the default) waits as long as they last. It also bounds a SIGTERM that comes during a drain (see
+waits as long as they last: an old process then keeps running, with its threads and timers, for as long as a
+connection of it lasts. It also bounds a SIGTERM that comes during a drain (see
 .BR titer (8)).
 .TP
 .BI hello_max " SIZE"
@@ -667,7 +741,8 @@ Read-only HTTP endpoint:
 and its listen modes as
 .BR roles ;
 .B /stats?top=N
-for the N largest hosts and clients, default 20; N above 1000 counts as 1000). Nothing can be changed through
+for the N largest hosts and clients, default 20; N above 1000 counts as 1000).
+Nothing can be changed through
 it. Without
 .B admin_users
 anyone who can reach it can read the statistics (host names and client addresses), on loopback every local
@@ -782,7 +857,7 @@ password, is refused (reply 91).
 .IP
 With build feature netsrc the logins may come from a network source, written as for
 .BR rules :
-.B redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]/KEY
+.B redis://[[USER]:PASSWORD@|USER@]HOST[:PORT][/DB]/KEY[?password_file=PATH]
 is a hash, read with HGETALL, each field a user and its value the password (HSET KEY alice secret adds or
 changes one, HDEL KEY alice removes one; a field holding
 .B :
@@ -852,7 +927,10 @@ What each login of
 .B proxy_users
 may use: one
 .I user:feature,...
-per line,
+or
+.I user:role=NAME
+per line. A role is resolved from
+.BR proxy_role .
 .B #
 starts a comment; the features are
 .B http
@@ -881,9 +959,22 @@ see
 .BR proxy_users ).
 A network source as for
 .B proxy_users
-(Redis: a hash, each field a user and its value the features, as in HSET KEY alice connect,socks), fetched
+(Redis: a hash, each field a user and its value the features or role assignment, as in HSET KEY alice role=office;
+Riak: the same lines as a file), fetched
 at the same times. Needs
 .BR proxy_users .
+.TP
+.BI proxy_role " NAME FEATURE,..."
+Defines a named group of the proxy permissions described by
+.BR proxy_user_features ,
+for example
+.BR "proxy_role office http,connect" .
+At most 64 roles are accepted, with at most six features per definition. Names are case-sensitive, contain 1\-31 letters, digits, dots, underscores
+or hyphens, and are unique. A role definition requires
+.BR proxy_user_features .
+An assignment to an unknown role refuses the whole permission source and retains the previous version during reload or refetch.
+The role mask is resolved when permissions are loaded. A role that loses a permission revokes the connections
+using that permission on reload, as with a direct assignment.
 .TP
 .BI open_proxy " yes|no"
 Allow a proxy or socks listener without
@@ -955,12 +1046,28 @@ the default. The name and the listen modes are in
 .BI account_max " N"
 Rows in each accounting table, per host name and per client address (0\-1000000, default 1024; 0 turns
 accounting off). Each table takes 144 to 288 bytes per row (slots kept at most half full, their number rounded up to a power
-of two) and 64 bytes per row for the names (written only as rows
+of two; 240 to 480 bytes with the build feature api) and 64 bytes per row for the names (written only as rows
 are used; when names are longer than that on average, the table counts as full earlier). Each row counts finished connections, denied connections and bytes in each direction; a
-connection is counted when it ends. When a table is full, further names count under
+connection is counted when it ends (with the build feature api, the bytes an open connection or QUIC flow moved are
+added to its rows every 250 ms, the rest when it ends). When a table is full, further names count under
 .BR (other) ;
-connections without a host name count under
-.BR (none) .
+a connection or flow without a host name (plain UDP, TLS without a server name, other TCP) counts under its
+destination's address
+.RB ( 203.0.113.7 ,
+.BR 2001:db8::7 ),
+or under the name its client looked up for that address through a
+.B dns
+listener of this titer (the A and AAAA records of the answers it relayed, per client address, at most 1024 entries
+in 300 KB made at the first answer, each kept for its TTL, at least 5 minutes and at most an hour; a connection
+keeps the row it took first). Only answers to a query over TCP, or over UDP from an address that completed a TCP
+handshake with this titer within the last hour (the full address, whatever
+.B client_address
+makes of it in the records; at most 1024 addresses, about 24 KB), give names: a datagram or a UDP flow proves no
+source, so a forged one names nothing for an address that never connected over TCP (one sent as such an address
+still can); the places of the entries are chosen by
+a hash keyed anew at each start, so that no entry can be aimed at another's place. Under
+.B (none)
+only without a destination (a reverse or sni listener, reached at titer's own address).
 The rows are shown by
 .BR "titerctl top" ,
 .B /stats
@@ -976,7 +1083,7 @@ and once more when titer stops:
 and
 .IB PREFIX :client: ADDRESS
 with the fields conns, denied, up and down (only what changed since the last push). URL:
-.BR redis:// [[ USER ]: PASSWORD @] HOST [: PORT ][/ DB ]/ PREFIX .
+.BR redis:// [[ USER ]: PASSWORD @| USER @] HOST [: PORT ][/ DB ]/ PREFIX [?password_file= PATH ].
 If a push fails, the changes of that interval are not sent again (they would be counted twice if Redis had
 applied them): the totals in Redis are a lower bound, and the failure is logged and counted in
 .BR /metrics .
@@ -1024,7 +1131,10 @@ without a port. The key is read from
 .I KEYFILE
 (32 hex digits, white space around them allowed), at start and by
 .BR "titer \-t" ;
-without
+the key is a secret (it names the clients behind the names): the file must be a regular file of root or titer's
+user, not a link, readable by its owner only (mode 0600 or 0400), else titer does not start and
+.B titer \-t
+names the reason; without
 .I KEYFILE
 it is random and new at each start. Rules, limits, the PROXY header and
 .B keep_client_ip
@@ -1033,7 +1143,7 @@ still use the real address; titer's error log names no client address.
 .BI events " URL"
 Send an event for every denied connection (up to 4 lines, each a destination): one JSON object with the
 fields of the JSON access log (time, listener, client, dst, host, proto, rule, result, up, down, ms).
-.BR redis:// [[ USER ]: PASSWORD @] HOST [: PORT ][/ DB ]/ CHANNEL
+.BR redis:// [[ USER ]: PASSWORD @| USER @] HOST [: PORT ][/ DB ]/ CHANNEL [?password_file= PATH ]
 publishes each event on CHANNEL;
 .BI unix: PATH
 sends each as one datagram to a unix datagram socket (when its queue is full, titer waits up to
@@ -1043,7 +1153,7 @@ for room; a receiver that is restarted is found again);
 POSTs a JSON array of up to 100 events (any 2xx answer is success). Events wait in a queue of 1024; when it is
 full, events are dropped. Dropped, sent and failed deliveries are counted in
 .BR /metrics ;
-a destination that fails is logged once, and again when it works.
+a destination that fails is logged once, and again when it works. HTTP query strings are omitted from these messages.
 .B source_timeout
 limits each connection and answer.
 .TP
@@ -1356,8 +1466,8 @@ Root applies these directives
 .BR firewall_* ,
 .BR forwarding )
 only from a titer.conf of root's in a directory of root's, neither writable by others, with every directory above
-it root's and not writable by others as well; with one of them in a file of the service's user the service does
-not start.
+it root's and not writable by others as well.
+With one of them in a file of the service's user the service does not start.
 A transparent listener on a loopback address takes this machine's own TCP connections to
 .B firewall_ports
 (nat output: all but those of the user titer runs as, the
@@ -1391,6 +1501,19 @@ before
 .BR "titerctl reload" ;
 .B titerctl reload
 alone does not).
+For a LAN listener (transparent or tproxy) and a quic listener the table also rejects the forwarded connections of
+.B firewall_interfaces
+to those ports (with
+.BR all ,
+every port but those left out) that bypass titer (chain
+.BR forward ,
+every packet: a TCP reset, for UDP an ICMP port unreachable), such as a connection opened while the table was
+missing, which connection tracking would otherwise go on forwarding past titer; nothing redirected is ever
+forwarded, so titer's own connections are not touched, and a connection another firewall sent elsewhere by DNAT
+(a port forward) is left alone. Each apply that loads the table also deletes the connection tracking entries of
+such connections, so that a flowtable (flow offload) cannot keep switching them past the guard. The service's restart
+(and Restart= after a crash) keeps the table, its stop takes it back, also of a unit that failed (titer(8),
+SYSTEM CHANGES); while titer is down the redirected connections fail.
 .TP
 .BR firewall_interfaces " IFACE...|any"
 Build feature firewall: the interfaces whose clients' connections the firewall takes (1 to 16 names of at most
@@ -1404,12 +1527,180 @@ for every interface. Required with
 .B firewall yes
 and a listener for the LAN (not one on a loopback address only).
 .TP
-.BI firewall_ports " PORT..."
+.BR firewall_ports " PORT...|all"
 Build feature firewall: the TCP ports the firewall sends to the transparent or tproxy listener, 1 to 32 (default
 80 443). A port of another TLS protocol (993, 8443) may be added: titer decides it by its SNI.
+.B all
+sends every TCP port, but those of
+.B firewall_bypass
+and, with
+.BR "firewall_forward deny" ,
+DNS (53 and 853), of the clients on
+.B firewall_interfaces
+(and, with a transparent listener on a loopback address, of this machine's own connections) to unicast
+destinations other than this machine; titer decides each connection by its rules (a connection without a TLS hello
+or HTTP request is decided without a host name, by
+.BR dst ,
+.BR client ,
+.BR listener ,
+and relayed as it is), and the access log shows it with its destination address and port. A client that waits
+for the server to speak first (SMTP, FTP, a database) waits
+.B hello_timeout
+before titer connects, as through a
+.BR CONNECT .
+A port of
+.B firewall_bypass
+may not be one of the ports listed.
 .TP
-.BI firewall_quic_ports " PORT..."
+.BR firewall_quic_ports " PORT...|all"
 Build feature firewall: the UDP ports sent to a quic listener, 1 to 32 (default 443).
+.B all
+sends every UDP port (unicast only, so that DHCP, mDNS and other broadcast and multicast datagrams to this machine
+are not handed to titer), but those of
+.B firewall_bypass
+and, with
+.BR "firewall_forward deny" ,
+DNS (53 and 853); a datagram flow that is not QUIC is decided as
+.B proto udp
+without a host and relayed or dropped by its rule.
+.TP
+.BR firewall_forward " allow|deny [strict]"
+Build feature firewall: what happens to the TCP and UDP of the clients on
+.B firewall_interfaces
+that the firewall does not send to titer (default
+.BR allow :
+the kernel forwards it).
+.B deny
+drops it in the chain
+.B forward_deny
+of table inet titer, both families (also one
+.B forwarding
+does not name), every packet (a connection of before the table included), except: the replies of the connections
+titer or a bypass made (they arrive on another interface), what goes back out on
+.B firewall_interfaces
+(between the LAN's own networks), a port forward (DNAT) of another firewall, and
+.BR firewall_bypass .
+Only TCP and UDP are refused: ICMP of both families (ping, path MTU discovery), ESP, AH, GRE and every other IP
+protocol always pass.
+.B "deny strict"
+refuses every other IP protocol as well (GRE, ESP, AH, SCTP, IPv6 in IPv4 and the rest) but ICMP and ICMPv6, which
+always pass (echo, errors, path MTU discovery; neighbour discovery is never forwarded), and the protocols
+.B firewall_bypass
+names; a refused packet of a protocol other than TCP gets an ICMP administratively prohibited. An apply that turns
+strict on takes the forwarded flows of the refused protocols out of connection tracking too. The router's own services (DHCP, a dns listener of titer, SSH, the admin endpoint) are input,
+not forwarded, and never dropped; DNS to any other server (UDP and TCP port 53, DNS over TLS and QUIC on 853), VPNs
+on UDP (WireGuard 51820, IPsec 500 and 4500) and every TCP or UDP port titer does not take are dropped unless
+.B firewall_bypass
+names them. A dropped TCP segment gets a reset, a UDP datagram an ICMP administratively prohibited, so that a
+client falls back at once (to titer's listener, to TCP, to IPv4). The drops are handed to titer through NFLOG group
+29801 (at most 1000 a second) and counted per protocol and destination port
+.RB ( titer_forward_dropped_total ,
+.B forward_drops
+in the statistics of the admin endpoint); the first drop of each protocol and port is written to the error log.
+Every refusal is shown per flow (client, protocol, destination address and port; 4096 flows kept, the least
+recently refused dropped first): the first refusal of a flow is written to the access log at once, as
+.I "TIME firewall CLIENT DST \- PROTO rule=0 forward\-denied packets=N total=T"
+(DST with
+.RI : PORT
+for TCP, UDP and SCTP, [ADDR]:PORT for IPv6; JSON with
+.BR "access_log ... json" ;
+.B access_log_format
+does not apply to it), and later ones as one such line with their count at most once a minute, at most 100 lines a
+second in all (beyond it a line waits; the refusals of a flow dropped before a line named them are written as one
+line of client \-).
+.B forward_drops.top
+in the statistics names the 16 flows refused most. A host name is not shown: titer keeps no record of the names
+its dns listener resolved.
+Binding the group needs
+.BR CAP_NET_ADMIN :
+titer binds it at the start, before it switches the user, and keeps no capability for it; a binary upgrade hands
+the bound socket to the new process. A titer started without the capability (as its user), or one that turns
+.B deny
+on by a reload, drops all the same but counts nothing until it is restarted with the capability (the error log
+says so once,
+.B titer_forward_drop_log
+is 0 with the reason
+.BR restart_needed ).
+The group needs the kernel module
+.BR nfnetlink_log :
+.B "titer system apply"
+loads it (modprobe) and, where systemd-modules-load runs, writes /etc/modules-load.d/titer.conf (recorded in the
+journal, removed by the undo while it is titer's text; the module stays loaded); without it nothing is counted nor
+logged (the reason
+.BR module_missing ),
+and once the module is loaded a titer that kept the capability (a quic or tproxy listener) binds the group within
+a second, any other at its next restart.
+The group is read through a netlink socket: a sandbox that refuses the family (systemd's
+.B RestrictAddressFamilies=
+without
+.BR AF_NETLINK ,
+a container's seccomp profile) leaves the drops uncounted with the reason
+.B sandbox
+and a line in the error log that names it; the units of the package allow
+.BR AF_NETLINK .
+Needs a listener for the LAN and
+.B firewall_interfaces
+naming its interfaces
+.RB ( any
+is refused: the uplink's replies could not be told apart). With
+.B firewall_ports all
+and
+.BR "firewall_quic_ports all" ,
+which take every other TCP and UDP port, only DNS and what titer cannot take (IPv6 UDP without an IPv6 quic
+listener) reach the chain. A server on a client reached from outside over TCP or UDP without a port forward
+(routed IPv6) is cut off as well.
+.TP
+.BI firewall_bypass " ENTRY..."
+Build feature firewall: traffic of the clients that passes the router by the kernel's forwarding, never taken by
+.B all
+and never dropped by
+.BR "firewall_forward deny" ,
+1 to 32 entries:
+.BI tcp/ PORT
+or
+.BI udp/ PORT
+(or
+.IR PORT-PORT );
+for example
+.B "firewall_bypass udp/51820 udp/500 udp/4500"
+for a VPN titer is not to see. With
+.B "firewall_forward deny strict"
+an entry may also name a whole IP protocol, by name
+.RB ( igmp ,
+.BR ipip ,
+.BR dccp ,
+.B ipv6
+or
+.B 6in4
+(41),
+.BR rsvp ,
+.BR gre ,
+.BR esp ,
+.BR ah ,
+.BR ospf ,
+.BR etherip ,
+.BR pim ,
+.BR vrrp ,
+.BR l2tp ,
+.BR sctp ,
+.BR udplite ,
+.BR mpls\-in\-ip )
+or as
+.BI proto/ NUMBER
+(0 to 255), for example
+.B "firewall_bypass gre esp udp/500 udp/4500"
+for an IPsec or GRE tunnel; without strict such an entry is refused (deny and allow pass every protocol but TCP and
+UDP). ICMP and ICMPv6
+.RB ( icmp ,
+.BR icmpv6 ,
+.BR proto/1 ,
+.BR proto/58 )
+always pass and are refused as entries, as are
+.B proto/6
+and
+.B proto/17
+(TCP and UDP are bypassed by port). Entries of one protocol do not overlap. Such traffic is invisible to titer (no
+rule, no log line, no counter).
 .TP
 .BI firewall_mark " MARK"
 Build feature firewall: the packet mark of TPROXY, 1 to 0xffffffff, decimal or 0x hexadecimal (default 0x7469).
@@ -1492,6 +1783,7 @@ below it),
 .BR hello_timeout ,
 .BR connect_timeout ,
 .BR idle_timeout ,
+.BR keepalive ,
 .BR upgrade_timeout ,
 .BR drain_timeout ,
 .BR hello_max ,
@@ -1930,7 +2222,7 @@ and
 .B list
 also read from the network:
 .TP
-.BI redis:// "" "" [[ USER ]: PASSWORD @] HOST [: PORT ][/ DB ]/ KEY
+.BI redis:// "" "" [[ USER ]: PASSWORD @| USER @] HOST [: PORT ][/ DB ]/ KEY [?password_file= PATH ]
 Redis (port 6379 by default).
 Redis:
 .B rules
@@ -1943,10 +2235,62 @@ reads the set
 (SMEMBERS, one entry per member, in the list's format).
 .I DB
 is selected with SELECT. Keys: letters, digits and : . _ \- / { }.
+.IP
+The password of a Redis URL is written in it
+.RI ( USER : PASSWORD @
+or
+.RI : PASSWORD @,
+sent as AUTH USER PASSWORD or AUTH PASSWORD), or read from a file with the query parameter
+.BI password_file= PATH
+after the key, with
+.IB USER @
+or no user before the host (a password in the URL and password_file together are refused, as is
+.IB USER @
+without either). An inline password may contain @ characters. The final @ before the path separates the credentials from the host. This form serves every Redis URL of titer.conf (these sources,
+.BR proxy_users ,
+.BR proxy_user_features ,
+.BR events
+and
+.BR account_redis ),
+and keeps the password out of titer.conf and of what shows titer.conf. PATH is absolute (letters, digits and / . _
+\- + , only); the file holds the password on one line of 1\-127 bytes (a line break at its end, LF or CRLF, is taken
+off; a second line, an empty file or a longer one is refused). It must be a regular file (not a link) of root or
+titer's user, readable by its owner only (mode 0600 or stricter)
+(no other user may read a password);
+titer as root without
+.B user
+trusts only root's files. It is read at the start, by
+.B titer \-t
+and at every reload, before any source is fetched: a reload with a changed password uses it for every connection
+made after it (the connections already logged in stay); a file that cannot be read, or is open to others, makes
+the reload fail with its name, and the configuration in use stays. The URL with password_file may name the same
+file several times; at most 16 files, and at most 64 URLs with a password_file that differ in scheme, user, host, port or file. The password is never logged or shown (the messages name the file). A
+titer that runs as its own user
+.RB ( user ,
+or the packaged service) reads the file at a reload as that user, so the file belongs to that user (a file of
+root's is read at the start only while titer is still root); with
+.B landlock
+a reload reads it only in a directory a password file of the start was in, as for every file read again.
+Once titer has read a configuration with a
+.B dns
+listener, the host name of a URL with a password_file is not looked up through titer's own dns listener (whose
+rules choose its answers): it is looked up in /etc/hosts, then by asking the servers of
+.B dns_upstream
+of the titer.conf read last from disk directly, or else the nameserver lines of /etc/resolv.conf that are no
+address of this machine (a loopback address, such as a local stub resolver, included); when none is left the
+fetch fails
+.RI ( "HOST: a URL with a password_file is not resolved through titer's own dns listener, and resolv.conf names no other server" ),
+and
+.B dns_upstream
+or an address in the URL is needed. A URL without a password_file, and a host given as an address, are not
+concerned.
 .TP
 .BI riak:// HOST [: PORT ]/ BUCKET / KEY ", " riak:// HOST [: PORT ]/types/ TYPE /buckets/ BUCKET /keys/ KEY
 The body of a Riak object over Riak's HTTP API (port 8098 by default), asked with the ETag of the copy
 titer has, so an unchanged object costs a 304 answer. An object with siblings is an error.
+.B riak://
+carries no login: a user, a password or a query in it is refused (Riak takes logins over HTTPS only; Riak with
+security on answers plain HTTP with 426, reported as such).
 .PP
 .I HOST
 is an IPv4 address,

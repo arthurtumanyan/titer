@@ -10,6 +10,7 @@ old ones leave.
 
 usage: tests/integ/test_upgrade.py [--without-upgrade path/to/minimal/titer] [path/to/titer]     (exit 77 = skipped)
 proves: F-UPGRADE F-UPGRADE-LISTEN F-UPGRADE-FAIL F-UPGRADE-SD F-UPGRADE-USER F-DRAIN-TIMEOUT F-UPGRADE-ABSENT
+proves: F-UPGRADE-IDS
 """
 import atexit, ctypes, json, os, re, select, shutil, signal, socket, subprocess, sys, tempfile, time
 
@@ -26,6 +27,7 @@ if "--without-upgrade" in args:
     i = args.index("--without-upgrade")
     NOUP = os.path.abspath(args[i + 1])
     del args[i:i + 2]
+NOAPI = None
 MORE = bool(os.environ.get("TITER_MORE_IDS"))
 work = tempfile.mkdtemp(prefix="titer-integ-", dir="/tmp")    # reachable for uid 1000
 atexit.register(shutil.rmtree, work, ignore_errors=True)
@@ -465,11 +467,28 @@ old, new = new, upgrade(len(err_text()), lambda: os.kill(new, signal.SIGUSR2))
 check("... and back", gone(old) == 0 and ctl("stats", "0")[0] == 0)
 
 # ---- titerctl upgrade -------------------------------------------------------------------------------------
+def held_id():
+    """a connection held open without a byte (state hello): its id as titerctl conns names it, and the socket"""
+    k = socket.create_connection(("10.1.0.1", 9500), timeout=5)
+    port = k.getsockname()[1]
+    got = []
+    wait_until(lambda: got.extend(int(l.split()[0]) for l in ctl("conns")[1].splitlines()
+                                  if re.match(r"\d+ r 10\.1\.0\.1:%d " % port, l)) or got, 3)
+    return (got[0] if got else None), k
+
+
+id0, k0 = held_id()
 n = len(err_text())
 rc, out = ctl("upgrade")
 old, new = new, upgrade(n, lambda: None)
 check("titerctl upgrade: answered at once, then the upgrade runs",
       rc == 0 and out == "upgrade started; the log has the outcome\n" and new is not None, (rc, out, err_text()[n:]))
+id1, k1 = held_id()
+check("connection ids go on across the upgrade: the new process's first one is above every id of the old one "
+      "(by the reserved band of 2^24), they do not start at 1 again",
+      id0 is not None and id1 is not None and id0 + (1 << 24) < id1 <= id0 + (1 << 24) + 50, (id0, id1))
+k0.close()
+k1.close()
 check("... the old process exits with status 0", gone(old) == 0)
 
 
@@ -629,6 +648,29 @@ ctl("drain")
 check("... titerctl drain without a duration waits that long too", gone(new) == 0 and 0.8 <= time.monotonic() - t0 <= 2.5,
       time.monotonic() - t0)
 h.close()
+# without drain_timeout in titer.conf the default (30 s) bounds the old process: until revision 49 the default 0 let it
+# drain as long as a connection lasted (for hours, every timer and thread of it still running)
+p = start(f"pid_file {PID}\n")
+n = 0                                           # start() empties the log
+h = socket.create_connection(("10.1.0.1", 9500), timeout=5)
+h.sendall(b"x")
+h.makefile().readline()
+new = upgrade(n, lambda: p.send_signal(signal.SIGUSR2))
+t0 = time.monotonic()
+deadline = wait_log(r"draining: no new connections; titer exits when the open ones have ended or at the deadline\n", n)
+try:
+    rc = p.wait(30 + 3)
+except subprocess.TimeoutExpired:
+    rc = None
+dt = time.monotonic() - t0
+check("no drain_timeout (default 30 s): the old process with a connection still open drains to the deadline, "
+      "closes it and exits", new is not None and deadline is not None and rc == 0 and 28 <= dt <= 33 and closed(h) and
+      re.search(r"drain: the deadline has passed; 1 connection\(s\) still open closed", err_text()[n:]) is not None,
+      (dt, rc, err_text()[n:][-400:]))
+h.close()
+if rc is None:
+    stop_pid(p.pid)
+stop_pid(new)
 
 # ---- SIGTERM during a drain (a preStop command 'titerctl drain 25s', then the kubelet's SIGTERM): the
 # drain goes on to its end, the download under way is whole; a second SIGTERM stops at once ------------------

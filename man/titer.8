@@ -7,6 +7,7 @@ titer \- hostname-aware traffic router and proxy
 .B titer
 .RB [ \-c
 .IR file ]
+.RB [ \-\-no-system-changes ]
 .RB [ \-t ]
 .RB [ \-m
 .IR facts ]
@@ -44,6 +45,11 @@ decide per connection whether to allow or refuse it and how to reach the destina
 .BR \-c ", " \-\-config " \fIfile\fR"
 Configuration file; default
 .IR /etc/titer/titer.conf .
+.TP
+.B \-\-no-system-changes
+An unprivileged configuration is used in a service without privileged network setup.
+Root execution and configurations that enable the firewall or forwarding are refused.
+The restriction applies to configuration checks, edits, reloads and binary upgrades.
 .TP
 .BR \-t ", " \-\-test
 The configuration and all rule files are read, the first error is reported with file and line, and titer exits.
@@ -123,11 +129,165 @@ and
 .I TABLE
 and the local default route of that table, for TPROXY) and
 .B sysctl
-(net.ipv4.ip_forward and net.ipv6.conf.all.forwarding, with the value before). All of them
+(net.ipv4.ip_forward and net.ipv6.conf.all.forwarding, with the value before) and
+.B kernel-module
+(nfnetlink_log for
+.BR "firewall_forward deny" :
+loaded with modprobe, and the file /etc/modules-load.d/titer.conf written where that directory exists; the undo
+removes the file while it is titer's text and leaves the module loaded). All but the module
 are runtime state: each carries the boot and network namespace it was made in, and after a reboot it is dropped
 from the journal without an undo (its state went with that boot). Every read of the journal checks it: a file that
 is not a regular file of root's, is writable by others, or names anything outside these changes, is refused and
 nothing is run.
+.PP
+The table
+.B inet titer
+of a transparent or tproxy listener for the LAN, or of a quic listener, also has a chain
+.B forward
+(type filter hook forward). Its first rule,
+.BR "ct status dnat accept" ,
+lets every connection another firewall sent elsewhere by DNAT (a port forward, a container's published port, a
+hairpin NAT) leave the chain; it tests that bit of the connection's status, not the whole status word. After it a
+forwarded TCP packet that arrives on
+.B firewall_interfaces
+for one of
+.B firewall_ports
+(or leaves on them from one of those ports, the server's side) gets a TCP reset, and forwarded UDP to and from
+.B firewall_quic_ports
+an ICMP port unreachable, for each family that has such a listener and for every packet, not only a connection's
+first. The rules name no connection tracking direction, and a packet without a connection tracking entry
+(invalid, untracked) is rejected too. A redirected connection is delivered to titer and never forwarded, so only
+connections that bypass titer match: those connection tracking already knew before the table was loaded (nat sees
+a connection's first packet alone, so they would go on past titer for their whole life), and, while titer is down,
+those TPROXY lets through for want of its socket. Such a connection is cut: the server gets a reset at its next
+packet, the client at its own next packet (or a reset of titer's closed port, when its packet is redirected), and
+the client's next connection is redirected. The machine's own traffic (never forwarded) and every other port and
+interface are left alone. With
+.B "firewall_ports all"
+.RB ( "firewall_quic_ports all" )
+the guard covers every port but those of
+.B firewall_bypass
+and, with
+.BR "firewall_forward deny" ,
+DNS (53, 853), kept in the sets
+.B fw_excl_tcp
+and
+.BR fw_excl_udp .
+.PP
+With
+.B "firewall_forward deny"
+the chain
+.B forward
+ends with a jump, for each interface of
+.BR firewall_interfaces ,
+to the chain
+.BR forward_deny ,
+which lets pass what leaves on
+.B firewall_interfaces
+again, every protocol but TCP and UDP (ICMP, ESP, AH, GRE, ...) and
+.B firewall_bypass
+(the sets
+.B fw_bypass_tcp
+and
+.BR fw_bypass_udp ),
+hands the rest to NFLOG group 29801 (at most 1000 packets a second, read and counted by titer) and rejects it: TCP
+with a reset, UDP with an ICMP administratively prohibited, both families, every packet.
+.PP
+A flowtable (flow offload: OpenWrt's
+.BR flow_offloading ,
+any
+.B "flow add @ft"
+rule) switches an offloaded connection past the forward chain, where the guard never sees it. Every
+.B apply
+that loads the chain
+.B forward
+(a start, a reload, a change that widens the guard) therefore deletes, through ctnetlink, the connection tracking
+entries of the connections the guard rejects: forwarded (a route lookup of neither address of the original
+direction is of type local), not sent elsewhere by DNAT, TCP to
+.B firewall_ports
+or UDP to
+.B firewall_quic_ports
+of a family with such a listener (with
+.BR "firewall_forward deny" :
+any TCP or UDP connection of either family, a family without a listener included, but those of
+.BR firewall_bypass ,
+and not one to another interface of
+.BR firewall_interfaces ),
+whose client is reached through an interface of
+.B firewall_interfaces
+(the route lookup of the client's address, so a client behind another router counts too; any interface with
+.BR "firewall_interfaces any" ),
+and for which the machine holds no socket of exactly that connection (sock_diag: a connection TPROXY delivers to
+titer has titer's connected socket and is never forwarded; a socket listening on the port, or an unconnected one,
+does not count). A lookup that fails decides nothing, and the entry is deleted: a connection deleted wrongly is
+only tracked anew. Deleting an entry ends its flowtable entry as well; the connection's next packet is tracked anew
+and meets the table. The machine's own connections, titer's and every other connection keep their entries. The
+dump and the deletion are repeated until a pass deletes nothing. The number deleted is printed; entries that stay
+(a deletion refused, memory that ran out) are counted in a warning, and the apply stands: the guard still resets
+such a connection at its next packet unless it is offloaded.
+.PP
+The packaged services take the table and the policy routing back when they stop, not when they restart.
+.B titer.service
+pulls in
+.B titer\-system.service
+.RB ( Wants= ;
+.B titer@NAME.service
+pulls in
+.BR titer\-system@NAME.service ),
+a oneshot unit that stays active
+.RB ( RemainAfterExit=yes )
+and is stopped with titer and before it
+.RB ( PartOf= ,
+.BR After= ),
+so that
+.B systemctl stop titer
+returns once the changes are taken back.
+Its
+.B ExecStop=
+runs
+.B titer system undo \-\-stop
+only while its own job is a stop
+.RB ( "systemctl stop" ,
+.BR "disable \-\-now" ,
+the package's removal, the shutdown), read with
+.BR "systemctl list\-jobs" ;
+a restart of titer
+.RB ( "systemctl restart" ,
+or
+.B Restart=always
+after a crash) reaches it as a restart job and keeps them. A stop job of titer reaches it in every state of
+titer, also when titer has failed for good (its start limit hit) or waits for its next start
+.RB ( RestartSec= ),
+states in which systemd runs no stop command of titer itself. OpenRC's
+.B stop_post
+keeps them for
+.BR "rc\-service titer restart" ,
+OpenWrt's
+.B stop_service
+for
+.BR "/etc/init.d/titer restart" .
+No connection then passes outside titer between the stop and the start; while titer is down or failed the LAN's
+redirected connections find no listener and fail, until titer runs again or is stopped. A start that fails after
+.B apply
+takes the changes back: OpenRC's
+.B start
+and
+.B start_post
+(titer not ready within
+.B TITER_WAIT
+tenths of a second; OpenRC then counts the service as stopped, and a later stop does nothing), OpenWrt's
+.B service_started
+(titer not ready within
+.B start_wait
+seconds of /etc/config/titer, procd's instance deleted). A stop of a titer that crashed takes them back too. Neither
+does so while another titer of the same configuration runs (its pid_file names a live titer, or under OpenRC a
+process started with that
+.B \-c
+is still starting): the changes are then that titer's. A package upgrade hands the
+sockets to the new binary (SIGUSR2), starts
+.B titer\-system.service
+for a unit that runs since a version without it, and reloads a unit whose firewall is loaded, so that the ruleset
+of the new version replaces the table in one nft transaction, without a gap.
 .TP
 .B titer system show
 Prints what
@@ -187,8 +347,8 @@ Takes back every change of the journal, newest first (the removal of the package
 is the same).
 With
 .B \-\-stop
-(the services' stop:
-.BR ExecStopPost=+ ,
+(the services' stop, not their restart:
+.BR titer\-system.service ,
 .BR stop_post ,
 .BR stop_service )
 only the configuration's
@@ -269,13 +429,21 @@ file capabilities set on the titer binary
 .RB ( setcap )
 are ignored by the new process; capabilities come from the start (root, or the service manager's
 .BR AmbientCapabilities= )
-and those kept as ambient carry over. Unlike SIGHUP, it applies every setting of the configuration file, and what the old
+and those kept as ambient carry over.
+Connection ids carry over: the new process numbers its connections from 2^24 above the last id of the old one
+(passed in the environment as
+.BR TITER_NEXT_ID ,
+read only together with the upgrade's ready pipe), so that the ids of
+.B titerctl conns
+and the access log keep growing and those of the two processes stay apart while the old one drains. Unlike SIGHUP, it applies every setting of the configuration file, and what the old
 process holds in memory (counters, accounting, rules added with titerctl, upstream health, rate limits) starts
 empty. Once its workers run, the old process tells systemd the new main pid
 .RB ( MAINPID= ),
 leaves the admin sockets and the pid file to it, and drains: no new connections, exit with status 0 when
 its connections have ended (or at
-.BR drain_timeout ).
+.BR drain_timeout ,
+30 s by default, when what is still open is closed). Under systemd the new process is the unit's main process
+when the old one exits, so the service stays active; a chain of upgrades leaves one titer process.
 No connection is refused meanwhile: both processes accept on the same sockets until the old one stops. If the
 new process exits, cannot be started or is not ready within
 .BR upgrade_timeout ,

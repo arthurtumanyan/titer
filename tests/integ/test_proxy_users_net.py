@@ -28,7 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 REDIS_IMAGE = "redis:7.4.12-alpine"
-RIAK_IMAGE = "titer-test-riak:2.2.3"
+RIAK_IMAGE = os.environ.get("TITER_RIAK_IMAGE", "titer-test-riak:2.2.3")   # titer-test-riak:3.x: Riak KV 3.2.6
 
 TITER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "titer"))
 FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split("features:", 1)[-1].split()
@@ -177,7 +177,7 @@ assert admin.cmd("ACL", "SETUSER", "users", "reset", "on", ">users-pw", "~titer:
                  "+select", "+hgetall", "+subscribe") == "OK"
 admin.cmd("SELECT", 2)
 admin.cmd("HSET", "titer:users", "alice", "a:pw", "bob", "b-pw")        # a password may hold ':'
-admin.cmd("HSET", "titer:feat", "alice", "connect,socks", "bob", "http, udp")
+admin.cmd("HSET", "titer:feat", "alice", "role=office", "bob", "http, udp")
 
 
 # ---- an origin, the clients ----------------------------------------------------------------------------
@@ -334,7 +334,7 @@ def stop(t):
 # ==== run 1: Redis hashes, pushed by PUBLISH titer:reload ===================================================
 RU = f"redis://users:users-pw@127.0.0.1:{RP}/2/titer:users"
 RF = f"redis://users:users-pw@127.0.0.1:{RP}/2/titer:feat"
-t = start_titer("r1", RU, RF, "source_interval 30s\n")
+t = start_titer("r1", RU, RF, "source_interval 30s\nproxy_role office connect,socks\nproxy_role tunnel connect\n")
 check("run 1: titer starts with proxy_users and proxy_user_features from Redis hashes (ACL user: SELECT, HGETALL, "
       "SUBSCRIBE only)", t[6], logtext(t)[-600:])
 hp, sp, acc = t[1], t[2], t[3]
@@ -343,7 +343,7 @@ got = {
     "bob http": http_status(hp, "bob", "b-pw", False), "bob connect": http_status(hp, "bob", "b-pw", True),
     "wrong password": http_status(hp, "alice", "a:pX", True), "no login": http_status(hp, "", "", True),
 }
-check("HTTP proxy: alice (connect,socks) gets CONNECT 200 and 403 for a plain request; bob (http, udp) the other "
+check("HTTP proxy: alice (office role) gets CONNECT 200 and 403 for a plain request; bob (http, udp) the other "
       "way round; a wrong password and none get 407",
       got == {"alice connect": 200, "alice http": 403, "bob http": 200, "bob connect": 403, "wrong password": 407,
               "no login": 407}, got)
@@ -408,19 +408,19 @@ check("titer -t with good hashes: exit 0", r.returncode == 0, (r.returncode, r.s
 
 # open connections of a login that is removed, or loses the feature it uses, are ended (user-revoked)
 admin.cmd("HSET", "titer:users", "dan", "d-pw", "eve", "e-pw")
-admin.cmd("HSET", "titer:feat", "dan", "connect", "eve", "socks,connect")
+admin.cmd("HSET", "titer:feat", "dan", "connect", "eve", "role=office")
 admin.cmd("PUBLISH", "titer:reload", "users")
 wait_for(lambda: http_status(hp, "dan", "d-pw", True) == 200, 5)
 td, te, tb = hold_connect(hp, "dan", "d-pw"), hold_socks(sp, "eve", "e-pw"), hold_connect(hp, "eve", "e-pw")
 check("tunnels open: dan's CONNECT, eve's SOCKS5 CONNECT and CONNECT", td and te and tb)
 pending = socket.create_connection(("127.0.0.1", hp), timeout=5)     # accepted now, the login comes later
 admin.cmd("HDEL", "titer:users", "dan")
-admin.cmd("HSET", "titer:feat", "eve", "connect")
+admin.cmd("HSET", "titer:feat", "eve", "role=tunnel")
 t1 = time.monotonic()
 admin.cmd("PUBLISH", "titer:reload", "users")
 ok = td and te and closed(td) and closed(te)
 dt = time.monotonic() - t1
-check(f"PUBLISH: dan's tunnel (login removed) and eve's SOCKS tunnel (socks removed) are ended ({dt:.2f} s); "
+check(f"PUBLISH: dan's tunnel (login removed) and eve's SOCKS tunnel (role changed) are ended ({dt:.2f} s); "
       "eve's CONNECT tunnel (connect kept) stays", ok and dt < 3 and tb and not closed(tb, 0.5), logtext(t)[-400:])
 wait_for(lambda: sum(r.get("result") == "user-revoked" for r in records(acc)) >= 2, 5)
 rv = sorted((r.get("user"), r.get("listener")) for r in records(acc) if r.get("result") == "user-revoked")
@@ -484,14 +484,14 @@ admin.cmd("ACL", "SETUSER", "users", "+hgetall")
 
 # ==== run 2: Riak objects, the poll alone (source_interval 1 s) ==============================================
 riak_put("users", "# logins\ndave:d-pw\nerin:e-pw\n")
-riak_put("feat", "dave:http\nerin:socks\n")
+riak_put("feat", "dave:role=browser\nerin:socks\n")
 KU, KF = f"riak://127.0.0.1:{KP}/titer/users", f"riak://127.0.0.1:{KP}/titer/feat"
-t = start_titer("r2", KU, KF, "source_interval 1s\nsource_timeout 500ms\n")
+t = start_titer("r2", KU, KF, "source_interval 1s\nsource_timeout 500ms\nproxy_role browser http\n")
 check("run 2: titer starts with proxy_users and proxy_user_features from Riak objects", t[6], logtext(t)[-600:])
 hp, sp = t[1], t[2]
 got = (http_status(hp, "dave", "d-pw", False), http_status(hp, "dave", "d-pw", True), socks_reply(sp, "erin", "e-pw"),
        socks_reply(sp, "erin", "e-pw", 3))
-check("Riak: dave (http) 200 / CONNECT 403, erin (socks) CONNECT 0 / UDP 2", got == (200, 403, 0, 2), got)
+check("Riak: dave (browser role) 200 / CONNECT 403, erin (socks) CONNECT 0 / UDP 2", got == (200, 403, 0, 2), got)
 riak_put("feat", "dave:http,connect\nerin:socks\n")
 t1 = time.monotonic()
 ok = wait_for(lambda: http_status(hp, "dave", "d-pw", True) == 200, 5)

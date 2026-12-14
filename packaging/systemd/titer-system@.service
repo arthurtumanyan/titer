@@ -1,0 +1,19 @@
+# The system changes of titer@NAME.service, as titer-system.service is for titer.service (titer(8) "SYSTEM
+# CHANGES"): started with titer@NAME.service (Wants= there), stopped with it and before it (PartOf=, After=); a
+# stop job of titer@NAME.service, also of a failed instance or of one that waits for its next start, takes the
+# changes of /etc/titer/NAME.conf back, a restart (systemctl or Restart= after a crash) keeps them.
+# Not enabled on its own; local changes go into a drop-in (systemctl edit titer-system@NAME).
+[Unit]
+Description=titer system changes %i
+Documentation=man:titer(8)
+# no start limit of its own: each restart of titer (a crash loop too, which titer's own start limit ends)
+# restarts this unit, and a unit stopped by its start limit would leave the table behind at titer's stop
+StartLimitIntervalSec=0
+PartOf=titer@%i.service
+After=titer@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c 'case " $$(systemctl list-jobs --plain --no-legend %n) " in *" stop "*) exec /usr/sbin/titer system undo --stop -c /etc/titer/%i.conf ;; esac'

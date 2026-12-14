@@ -1,29 +1,78 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan
- * AES-128-GCM, written from NIST SP 800-38D sections 6.3 (Algorithm 1, multiplication in
+ * AES-GCM, written from NIST SP 800-38D sections 6.3 (Algorithm 1, multiplication in
  * GF(2^128)), 6.4 (GHASH), 6.5 (GCTR) and 7.1/7.2 (encryption and decryption, 96-bit IV).
  */
 #include <string.h>
 
 #include "gcm.h"
 
-/* X = X * Y in GF(2^128), bit 0 being the most significant bit of byte 0 */
+/* Carry-less products without branches or lookups that depend on the operands. Two 32-bit numbers:
+ * integer products of their bits taken four apart (masks m), so that a sum of at most eight bits never
+ * carries out of its four-bit lane; each lane class is kept from the product that fills it. */
+static uint64_t clmul32(uint32_t a, uint32_t b)
+{
+    const uint64_t m0 = 0x1111111111111111ull, m1 = m0 << 1, m2 = m0 << 2, m3 = m0 << 3;
+    uint64_t a0 = a & (uint32_t)m0, a1 = a & (uint32_t)m1, a2 = a & (uint32_t)m2, a3 = a & (uint32_t)m3;
+    uint64_t b0 = b & (uint32_t)m0, b1 = b & (uint32_t)m1, b2 = b & (uint32_t)m2, b3 = b & (uint32_t)m3;
+    return (((a0 * b0) ^ (a1 * b3) ^ (a2 * b2) ^ (a3 * b1)) & m0) |
+           (((a0 * b1) ^ (a1 * b0) ^ (a2 * b3) ^ (a3 * b2)) & m1) |
+           (((a0 * b2) ^ (a1 * b1) ^ (a2 * b0) ^ (a3 * b3)) & m2) |
+           (((a0 * b3) ^ (a1 * b2) ^ (a2 * b1) ^ (a3 * b0)) & m3);
+}
+
+/* 64 x 64 -> 128 bits (Karatsuba over the 32-bit halves) */
+static void clmul64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    uint32_t a0 = (uint32_t)a, a1 = (uint32_t)(a >> 32), b0 = (uint32_t)b, b1 = (uint32_t)(b >> 32);
+    uint64_t l = clmul32(a0, b0), h = clmul32(a1, b1), m = clmul32(a0 ^ a1, b0 ^ b1) ^ l ^ h;
+    *lo = l ^ m << 32;
+    *hi = h ^ m >> 32;
+}
+
+static uint64_t rev64(uint64_t x)
+{
+    x = (x & 0x5555555555555555ull) << 1 | (x >> 1 & 0x5555555555555555ull);
+    x = (x & 0x3333333333333333ull) << 2 | (x >> 2 & 0x3333333333333333ull);
+    x = (x & 0x0F0F0F0F0F0F0F0Full) << 4 | (x >> 4 & 0x0F0F0F0F0F0F0F0Full);
+    x = (x & 0x00FF00FF00FF00FFull) << 8 | (x >> 8 & 0x00FF00FF00FF00FFull);
+    x = (x & 0x0000FFFF0000FFFFull) << 16 | (x >> 16 & 0x0000FFFF0000FFFFull);
+    return x << 32 | x >> 32;
+}
+
+static uint64_t be64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++)
+        v = v << 8 | p[i];
+    return v;
+}
+
+/* X = X * Y in GF(2^128) modulo x^128 + x^7 + x^2 + x + 1. GCM numbers the coefficients from the most
+ * significant bit of byte 0 (x^0) on: the operands are bit-reversed into the usual order (x^i at bit
+ * i), multiplied (Karatsuba over the 64-bit halves), reduced and reversed back. */
 static void gf_mul(uint8_t x[16], const uint8_t y[16])
 {
-    uint8_t z[16] = { 0 }, v[16];
-    memcpy(v, y, 16);
-    for (int i = 0; i < 128; i++) {
-        if (x[i >> 3] >> (7 - (i & 7)) & 1)
-            for (int j = 0; j < 16; j++)
-                z[j] ^= v[j];
-        uint8_t lsb = v[15] & 1;
-        for (int j = 15; j > 0; j--)
-            v[j] = (uint8_t)(v[j] >> 1 | v[j - 1] << 7);
-        v[0] >>= 1;
-        if (lsb)
-            v[0] ^= 0xe1;
+    uint64_t al = rev64(be64(x)), ah = rev64(be64(x + 8)), bl = rev64(be64(y)), bh = rev64(be64(y + 8));
+    uint64_t l1, l0, h1, h0, m1, m0;
+    clmul64(al, bl, &l1, &l0);
+    clmul64(ah, bh, &h1, &h0);
+    clmul64(al ^ ah, bl ^ bh, &m1, &m0);
+    m1 ^= l1 ^ h1;
+    m0 ^= l0 ^ h0;
+    /* the product c3:c2:c1:c0 (c3 the highest word) */
+    uint64_t c0 = l0, c1 = l1 ^ m0, c2 = h0 ^ m1, c3 = h1;
+    /* x^128 = x^7 + x^2 + x + 1: the high half c3:c2 folded into the low one, then the bits it pushed
+     * past x^127 (at most 7) once more */
+    uint64_t o = c3 >> 63 ^ c3 >> 62 ^ c3 >> 57;
+    c2 ^= o;
+    c0 ^= c2 ^ c2 << 1 ^ c2 << 2 ^ c2 << 7;
+    c1 ^= c3 ^ (c3 << 1 | c2 >> 63) ^ (c3 << 2 | c2 >> 62) ^ (c3 << 7 | c2 >> 57);
+    uint64_t rh = rev64(c0), rl = rev64(c1);
+    for (int i = 0; i < 8; i++) {
+        x[i] = (uint8_t)(rh >> (56 - 8 * i));
+        x[8 + i] = (uint8_t)(rl >> (56 - 8 * i));
     }
-    memcpy(x, z, 16);
 }
 
 static void ghash_update(uint8_t y[16], const uint8_t h[16], const uint8_t *p, size_t len)

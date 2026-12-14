@@ -72,5 +72,17 @@ int main(void)
     }
     if (f) fclose(f);
     CHECK_EQ(vectors, 207);
+    /* no bytes from no buffer (an empty salt): nothing hashed, nothing read; under UBSan a memcpy from NULL
+     * would stop here */
+    sha256_init(&c);
+    sha256_update(&c, "ab", 2);
+    sha256_update(&c, NULL, 0);
+    sha256_update(&c, "c", 1);
+    sha256_final(&c, d);
+    hex(d, out);
+    CHECK_STR(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    sha256(NULL, 0, d);
+    hex(d, out);
+    CHECK_STR(out, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     return T_DONE();
 }

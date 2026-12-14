@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "egress.h"
+#include "feature.h"
 #include "health.h"
 #include "lb.h"
 #include "live.h"
@@ -187,12 +188,14 @@ static void report(target *t, uint64_t now)
     char a[64];
     sockaddr_format(&t->b->addr, a, sizeof a);
     if (t->ok) {
-        if (lb_report_ok(t->b, true))
+        if (lb_report_ok(t->b, true)) {
             log_info("upstream %s is up", a);
+        }
     } else {
         log_debug("health check of %s failed: %s", a, t->why);
-        if (lb_report_fail(t->b, now))
+        if (lb_report_fail(t->b, now)) {
             log_warn("upstream %s is down: %s", a, t->why);
+        }
     }
 }
 

@@ -5,6 +5,10 @@
 # log directories are removed.
 set -e
 
+# the records of the unit files the services were started from (their ExecStartPost=), runtime state
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    rm -rf /run/titer-unit
+fi
 if [ "$1" = purge ]; then
     rm -rf /var/lib/titer /var/log/titer
 fi

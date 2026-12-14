@@ -40,7 +40,7 @@ void quic_halt(void) {}
 void quic_stop(void) {}
 void quic_lock(bool on) { (void)on; }
 size_t quic_fds(int *out, size_t max) { (void)out; (void)max; return 0; }
-bool quic_conns(sbuf *out) { (void)out; return true; }
+bool quic_conns(sbuf *out, bool web) { (void)out; (void)web; return true; }
 bool quic_kill(uint64_t id) { (void)id; return false; }
 const char *const quic_result_name[QR_COUNT] = { "closed", "denied", "refused", "loop", "no-destination", "bad-hello",
                                                  "hello-timeout", "resolve-failed", "resolve-timeout", "drained", "stopped", "killed" };

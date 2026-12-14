@@ -5,6 +5,8 @@
 #include "rd.h"
 #include "tls_hello.h"
 
+#define REC_CCS         20
+#define REC_ALERT       21
 #define REC_HANDSHAKE   22
 #define HS_CLIENT_HELLO 1
 #define REC_MAX         16384  /* TLSPlaintext.length limit, RFC 8446 5.1 */
@@ -181,12 +183,16 @@ int tls_hello_parse(const uint8_t *data, size_t len, tls_hello *h)
         rd_t frag;
         if (!rd_u8(&r, &type))
             break;
-        if (type != REC_HANDSHAKE)
+        if (type != REC_HANDSHAKE && (have || (type != REC_CCS && type != REC_ALERT)))
             return have ? TLS_HELLO_MALFORMED : TLS_HELLO_NOT_TLS;
         if (!rd_u8(&r, &major))
             return TLS_HELLO_MORE;
         if (major != 3)
             return TLS_HELLO_NOT_TLS;
+        /* an alert or change_cipher_spec record before the ClientHello: some servers skip it
+         * (Go's crypto/tls a warning alert) and read the hello after it, unseen by the rules */
+        if (type != REC_HANDSHAKE)
+            return TLS_HELLO_MALFORMED;
         if (!rd_u8(&r, &minor) || !rd_u16(&r, &rlen))
             return TLS_HELLO_MORE;
         if (rlen == 0 || rlen > REC_MAX)

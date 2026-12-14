@@ -5,8 +5,8 @@
 systemd (systemctl --user), so that no root is needed. The units are those files with the paths of
 this test, under a unique name in $XDG_RUNTIME_DIR/systemd/user (titer@.service as NAME-i@.service) (removed at the end; no daemon-reload,
 so that runs in parallel do not disturb each other). What a user
-manager cannot do is left out or changed, and only that: User=, Group=, AmbientCapabilities= and
-CapabilityBoundingSet= are removed; a drop-in makes the test's directory readable
+manager cannot do is left out or changed, and only that: User=, Group=, AmbientCapabilities=,
+CapabilityBoundingSet= and the lines run as root ("+": titer system apply and undo) are removed; a drop-in makes the test's directory readable
 (BindReadOnlyPaths=, since PrivateTmp= hides /tmp), sets ProtectHome=read-only (=yes would hide
 /run/user, where the user manager keeps its notify socket and the runtime directory), and a short
 WatchdogSec=; under ASan, leak checking is off (LeakSanitizer needs ptrace, which the sandbox
@@ -135,12 +135,12 @@ for f in (work, BIN, CONF, RULES):
     os.chmod(f, 0o755 if f in (work, BIN) else 0o644)
 
 src = open(os.path.join(ROOT, "packaging", "systemd", "titer.service")).read()
-unit = re.sub(r"(?m)^(User|Group|AmbientCapabilities|CapabilityBoundingSet)=.*\n", "", src)
+unit = re.sub(r"(?m)^(User|Group|AmbientCapabilities|CapabilityBoundingSet)=.*\n|^Exec[A-Za-z]+=\+.*\n", "", src)
 unit = unit.replace("/usr/sbin/titer", BIN).replace("/etc/titer/titer.conf", CONF)
 unit = re.sub(r"(?m)^(RuntimeDirectory|StateDirectory|LogsDirectory)=titer$", rf"\1={NAME}", unit)
 check("the shipped unit: Type=notify, the watchdog, Restart=always and the sandbox are in it",
       all(k in src for k in ("Type=notify\n", "WatchdogSec=", "Restart=always\n", "ProtectSystem=strict\n",
-                              "SystemCallFilter=@system-service\n", "NoNewPrivileges=yes\n", "User=titer\n")))
+                              "SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp\n", "NoNewPrivileges=yes\n", "User=titer\n")))
 os.makedirs(UNITS, exist_ok=True)
 open(os.path.join(UNITS, f"{NAME}.service"), "w").write(unit)
 os.makedirs(os.path.join(UNITS, f"{NAME}.service.d"), exist_ok=True)
@@ -178,6 +178,8 @@ if pid == "0":
 st = {k: v.strip() for k, _, v in (ln.partition(":") for ln in open(f"/proc/{pid}/status"))}
 check("... titer runs in the sandbox: no new privileges, a seccomp filter (SystemCallFilter=)",
       st.get("NoNewPrivs") == "1" and st.get("Seccomp") == "2", (st.get("NoNewPrivs"), st.get("Seccomp")))
+check("... systemd's filter lets titer set its Landlock rules (the calls named): no 'refuses Landlock' warning",
+      logged("landlock: file system access restricted") and not logged("refuses Landlock"), journal()[-500:])
 check("... and titer adds its own filter to systemd's (seccomp yes)",
       logged("seccomp: system call filter in place (seccomp yes") and int(st.get("Seccomp_filters", "0")) >= 2,
       (st.get("Seccomp_filters"), journal()[-500:]))
@@ -242,6 +244,30 @@ again = wait_for(lambda: (q := prop(f"{NAME}.service", "MainPID")) not in ("0", 
                  prop(f"{NAME}.service", "ActiveState") == "active" and q, 10)
 check("titerctl drain: titer exits with status 0 and systemd starts it again",
       again and prop(f"{NAME}.service", "NRestarts") == "2" and who(P) == "upstream", journal()[-600:])
+# the package's upgrade step (debian/titer.postinst titer_upgrade, the rpm scriptlet alike) against this unit: quiet
+# when the new process takes over; when it refuses, the refusal and the way on are printed (apt said nothing before)
+pi = open(os.path.join(ROOT, "debian", "titer.postinst")).read()
+fn = pi[pi.index("titer_upgrade() {"):pi.index("\n}\n", pi.index("titer_upgrade() {")) + 3]
+fn = fn.replace("systemctl ", "systemctl --user ").replace("journalctl ", "journalctl --user ")
+def pkg_upgrade():
+    t = time.monotonic()
+    r = subprocess.run(["sh", "-c", fn + 'titer_upgrade "$1"', "sh", f"{NAME}.service"], capture_output=True, text=True,
+                       timeout=60)
+    return r, time.monotonic() - t
+before = prop(f"{NAME}.service", "MainPID")
+r, dt = pkg_upgrade()
+check("package upgrade step: the new titer takes over, nothing printed", r.returncode == 0 and r.stderr == "" and
+      prop(f"{NAME}.service", "MainPID") not in ("0", before) and who(P) == "upstream", (r.stderr, dt))
+before = prop(f"{NAME}.service", "MainPID")
+open(CONF, "w").write(conf + "bogus_directive 1\n")
+r, dt = pkg_upgrade()
+open(CONF, "w").write(conf)
+if os.environ.get("TITER_SHOW_UPGRADE"):        # the lines the package prints, for the handbook's sample
+    print(r.stderr, end="")
+check("package upgrade step, the new titer refuses: its reason and the way on printed, the old one serves on, "
+      "within the bound", "still runs the binary before this upgrade" in r.stderr and "bogus_directive" in r.stderr and
+      f"systemctl --user restart {NAME}.service" in r.stderr and prop(f"{NAME}.service", "MainPID") == before and
+      who(P) == "upstream" and dt < 21 and r.stderr.count("upgrade: starting") == 1, (r.stderr, dt))
 sctl("stop", f"{NAME}.service")
 check("systemctl stop: titer stops cleanly", prop(f"{NAME}.service", "ActiveState") == "inactive" and
       prop(f"{NAME}.service", "Result") == "success" and logged("titer[info]: stopped"), journal()[-300:])
@@ -253,7 +279,9 @@ r = sctl("start", f"{NAME}.socket")
 check("socket unit: systemd listens, titer is not running yet", r.returncode == 0 and
       prop(f"{NAME}.service", "ActiveState") == "inactive", r.stderr)
 check("... the first connection starts titer, which serves it with the socket from systemd",
-      who(PS) == "upstream" and prop(f"{NAME}.service", "ActiveState") == "active" and
+      who(PS) == "upstream" and
+      # active once its ExecStartPost= (the record of the unit files, packaging/systemd) has run, after READY=1
+      wait_for(lambda: prop(f"{NAME}.service", "ActiveState") == "active", 5) and
       logged(f"titer[info]: listen 127.0.0.1:{PS}: the socket from systemd"), journal()[-500:])
 check("... titer opens the listener the socket unit does not have itself", who(P) == "upstream")
 old = prop(f"{NAME}.service", "MainPID")
@@ -283,6 +311,7 @@ queued.close()
 # ---- the template titer@.service: several instances ----------------------------------------------
 tsrc = open(os.path.join(ROOT, "packaging", "systemd", "titer@.service")).read()
 same = [(a, b) for a, b in (("Description=titer proxy\n", "Description=titer proxy %i\n"),
+                            ("titer-system.service\n", "titer-system@%i.service\n"),
                             ("/etc/titer/titer.conf", "/etc/titer/%i.conf"),
                             ("RuntimeDirectory=titer\n", "RuntimeDirectory=titer-%i\n"),
                             ("StateDirectory=titer\n", "StateDirectory=titer/%i\n"),
@@ -298,7 +327,20 @@ for a, b in same:
     exp = exp.replace(a, b)
 check("titer@.service is titer.service but for the instance's configuration, description and directories",
       settings(tsrc) == settings(exp), sorted(set(settings(tsrc)) ^ set(settings(exp))))
-tunit = re.sub(r"(?m)^(User|Group|AmbientCapabilities|CapabilityBoundingSet)=.*\n", "", tsrc)
+# the units that take the system changes back (titer-system.service, titer-system@.service): one but for the instance
+csrc = open(os.path.join(ROOT, "packaging", "systemd", "titer-system.service")).read()
+ctpl = open(os.path.join(ROOT, "packaging", "systemd", "titer-system@.service")).read()
+cexp = csrc
+for a, b in (("Description=titer system changes\n", "Description=titer system changes %i\n"),
+             ("PartOf=titer.service\n", "PartOf=titer@%i.service\n"), ("After=titer.service\n", "After=titer@%i.service\n"),
+             ("/etc/titer/titer.conf", "/etc/titer/%i.conf")):
+    cexp = cexp.replace(a, b)
+check("titer-system@.service is titer-system.service but for the instance (PartOf=, configuration, description)",
+      settings(ctpl) == settings(cexp), sorted(set(settings(ctpl)) ^ set(settings(cexp))))
+check("titer.service pulls titer-system.service in, which stops with it and before it (Wants=; PartOf=, After=)",
+      "Wants=titer-system.service" in settings(src) and "PartOf=titer.service" in settings(csrc) and
+      "After=titer.service" in settings(csrc) and not re.search(r"(?m)^ExecStopPost=", src), settings(src))
+tunit = re.sub(r"(?m)^(User|Group|AmbientCapabilities|CapabilityBoundingSet)=.*\n|^Exec[A-Za-z]+=\+.*\n", "", tsrc)
 tunit = tunit.replace("/usr/sbin/titer", BIN).replace("/etc/titer/%i.conf", f"{work}/%i.conf")
 tunit = tunit.replace("RuntimeDirectory=titer-%i\n", f"RuntimeDirectory={NAME}-%i\n")
 tunit = re.sub(r"(?m)^(StateDirectory|LogsDirectory)=titer/%i$", rf"\1={NAME}/%i", tunit)

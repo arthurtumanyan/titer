@@ -146,6 +146,8 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
     n = add_read(out, n, max, c->deny_page);
     n = add_read(out, n, max, c->error_page);
     n = add_read(out, n, max, c->client_key);
+    for (uint32_t i = 0; i < c->n_pwfiles; i++)     /* password_file= of the redis URLs: read again by every reload */
+        n = add_read(out, n, max, c->pwfiles[i]);
     /* reopened after a rotation: maybe a new file; a reload may name one in a new directory beneath */
     if (strcmp(c->access_log, "syslog"))
         n = add(out, n, max, c->access_log, LL_WRITE_FILE | LL_MAKE_REG | LL_MAKE_DIR, true);
@@ -163,7 +165,7 @@ static int restrict_self(const config *c, const char *conf_path, int abi, size_t
     struct ll_ruleset_attr attr = { .fs = landlock_handled(abi), .scoped = landlock_scoped(abi) };
     /* +1 port range, +1 deny_page, +1 error_page; every file read again (one per rules file and list) may add
      * the directory a link leads to */
-    ll_rule r[46 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS] = { 0 };
+    ll_rule r[46 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 2 * CFG_MAX_PWFILES] = { 0 };
     size_t n = landlock_rules(c, conf_path, upgrade_exe(), r, sizeof r / sizeof r[0]);
     int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof attr, 0), e;
     if (rs < 0) {
@@ -257,8 +259,17 @@ bool landlock_apply(bool on, const config *c, const char *conf_path, bool inheri
 #ifdef __NR_landlock_create_ruleset
     int abi = (int)syscall(__NR_landlock_create_ruleset, NULL, 0, LL_CREATE_RULESET_VERSION);
     if (!landlock_handled(abi)) {
-        log_warn("landlock: this kernel has no Landlock (Linux 5.13 or later, lsm=landlock): %s; "
-                 "titer runs without file system rules", strerror(errno));
+        int e = errno;
+        if (e == EPERM)                         /* a filter of the service manager refuses the call itself */
+            log_warn("landlock: a system call filter refuses Landlock's calls (%s), as systemd's SystemCallFilter= "
+                     "without landlock_create_ruleset does (systemd before 254 ignores the group @sandbox); titer "
+                     "runs without file system rules", strerror(e));
+        else if (e == EOPNOTSUPP)
+            log_warn("landlock: this kernel has Landlock turned off (lsm= of the kernel's command line lacks "
+                     "landlock): %s; titer runs without file system rules", strerror(e));
+        else
+            log_warn("landlock: this kernel has no Landlock (Linux 5.13 or later, lsm=landlock): %s; "
+                     "titer runs without file system rules", strerror(e));
         return true;
     }
     /* a new rule set also after an upgrade: it narrows the inherited one to what this

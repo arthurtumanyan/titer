@@ -116,6 +116,8 @@ proxy_users         redis://users:users-pw@10.0.0.5:6379/2/titer:users
 proxy_user_features redis://users:users-pw@10.0.0.5:6379/2/titer:feat
 ```
 
+The password of the URL may instead come from a file of titer's user, mode 0600: `redis://users@10.0.0.5:6379/2/titer:users?password_file=/etc/titer/redis.pw`, read at the start and at every reload (chapter 12, "The password from a file").
+
 The hashes, with redis-cli on the Redis server (a field is a user; a password may hold `:`):
 
 ```text
@@ -123,6 +125,8 @@ HSET titer:users alice 'a:pw' bob b-pw
 HSET titer:feat  alice connect,socks bob http
 PUBLISH titer:reload users
 ```
+
+Many logins with the same permissions share a role: `proxy_role office http,connect` in titer.conf names a group of features (at most 64 roles of at most six features, a name of 1 to 31 letters, digits, dots, underscores or hyphens, each name once; the directive needs `proxy_user_features`), and the line of a login says `alice:role=office` in a file or an object, `HSET titer:feat alice role=office` in Redis. A role is resolved when the permissions are loaded; a login that names a role that is not defined refuses the whole source and the previous permissions stay, and a login whose role loses a feature has the connections that use it ended, as with a feature taken away directly.
 
 The PUBLISH on `redis_channel` (default `titer:reload`) makes titer fetch both at once; otherwise the next `source_interval` poll does. titer then logs `proxy_users reloaded (a network source changed): N user(s)`; titer.conf is not read again. The open connections of a login that is gone, whose password changed, or that lost the feature the connection uses, are ended at once (`user-revoked` in the access log, and `proxy_users: N open connection(s) ended` in titer's log); a login that arrives after the change is checked against the new logins. The Redis ACL user needs only `+select +hgetall +subscribe`. With Riak, each object holds the text of the file (`riak://10.0.0.6:8098/titer/users`, the lines `alice:a:pw`; `riak://10.0.0.6:8098/titer/feat`, the lines `alice:connect,socks`), fetched every `source_interval` (with If-None-Match). A login refused for a feature gets 403 (socks: reply 2) and the result `user-feature` with its user in the access log:
 

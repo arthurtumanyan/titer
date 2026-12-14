@@ -435,8 +435,8 @@ int main(void)
         __NR_setresuid, __NR_capset, __NR_chroot, __NR_pivot_root, __NR_kexec_load, __NR_init_module,
         __NR_finit_module, __NR_delete_module, __NR_bpf, __NR_perf_event_open, __NR_keyctl, __NR_add_key,
         __NR_userfaultfd, __NR_process_vm_writev, __NR_open_by_handle_at, __NR_personality, __NR_reboot,
-        __NR_swapon, __NR_memfd_create, __NR_io_uring_setup, __NR_fchownat,
-        __NR_fchown, __NR_linkat, __NR_symlinkat, __NR_ptrace,
+        __NR_swapon, __NR_io_uring_setup, __NR_fchownat,
+        __NR_linkat, __NR_symlinkat, __NR_ptrace,
     };
     for (size_t i = 0; i < sizeof refused_calls / sizeof refused_calls[0]; i++) {
 #ifdef SANITIZED
@@ -479,6 +479,8 @@ int main(void)
     CHECK_EQ(run_args(f, nf, seccomp_arch(), __NR_read, 0, TIOCSTI), SECCOMP_RET_ALLOW);   /* only ioctl's request */
     CHECK_EQ(verdict(__NR_execve), FEAT_upgrade ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRAP);
     CHECK_EQ(verdict(__NR_kill), FEAT_upgrade ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRAP);
+    CHECK_EQ(verdict(__NR_fchown), SECCOMP_RET_TRAP);
+    CHECK_EQ(verdict(__NR_memfd_create), SECCOMP_RET_TRAP);
     CHECK_EQ(verdict(0xffffffffu), SECCOMP_RET_TRAP);
     CHECK_EQ(verdict(4096), SECCOMP_RET_TRAP);
     /* another architecture's numbers: refused even when the number is allowed here */

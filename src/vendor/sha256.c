@@ -53,6 +53,8 @@ void sha256_init(sha256_ctx *c)
 void sha256_update(sha256_ctx *c, const void *data, size_t len)
 {
     const uint8_t *p = data;
+    if (!len)
+        return;                                 /* nothing: data may be NULL (memcpy takes no NULL, even for 0 bytes) */
     c->total += len;
     if (c->buf_len) {
         size_t n = SHA256_BLOCK_LEN - c->buf_len;

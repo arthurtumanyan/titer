@@ -3,7 +3,8 @@
 """A small Redis server for titer's tests, written from the RESP2 specification
 (redis.io/docs/reference/protocol-spec), independently of titer.
 
-Commands: AUTH [user] password, SELECT db, PING, GET, SET, DEL, SADD, SREM, SMEMBERS, HSET, HDEL, HINCRBY, HGETALL,
+Commands: AUTH [user] password, SELECT db, PING, GET, SET (its options taken, no expiry), MGET, DEL, EXPIRE (a reply only),
+MULTI and EXEC, ZADD key score member..., ZCARD, ZREMRANGEBYSCORE, ZRANGEBYSCORE and ZREVRANGEBYSCORE (WITHSCORES, LIMIT), SADD, SREM, SMEMBERS, HSET, HDEL, HINCRBY, HGETALL,
 PUBLISH, SUBSCRIBE, XADD key [MAXLEN [~|=] n] *|id field value..., XLEN, and RESETSUBS (for tests: reset every subscriber's connection). Every command but AUTH is logged as one JSON line (with the client's
 address), so a test can see what titer asked for. Data lives in memory only.
 
@@ -60,9 +61,140 @@ def read_command(f):
     return args
 
 
+def bound(b):
+    """a score bound of ZREMRANGEBYSCORE (-inf, +inf, N, (N) as a test of a score: f(score, is_lower)"""
+    b = b.decode()
+    if b in ("-inf", "+inf", "inf"):
+        v, excl = float(b), False
+    else:
+        excl = b.startswith("(")
+        v = float(b.lstrip("("))
+    return lambda sc, lower: (sc > v if excl else sc >= v) if lower else (sc < v if excl else sc <= v)
+
+
+def run(c, d, cmd, args):
+    """one command on the data d of the client's db: (reply, the subscribers a PUBLISH reaches)"""
+    targets = ()
+    r = None
+    if cmd == "PING":
+        r = "PONG"
+    elif cmd == "GET":
+        v = d.get(args[1])
+        r = "-WRONGTYPE Operation against a key holding the wrong kind of value" if isinstance(v, set) else v
+    elif cmd == "SET":                       # options (EX seconds, ...) taken, the expiry not kept
+        d[args[1]] = args[2]
+        r = "OK"
+    elif cmd == "MGET":
+        r = [d.get(k) if isinstance(d.get(k), bytes) else None for k in args[1:]]
+    elif cmd == "EXPIRE":
+        r = int(args[1] in d)
+    elif cmd == "ZADD":
+        z = d.setdefault(args[1], {})
+        if not isinstance(z, dict) or len(args) < 4 or len(args) % 2:
+            r = "-ERR syntax error"
+        else:
+            r = sum(1 for m in args[3::2] if m not in z)
+            z.update((m, float(sc)) for sc, m in zip(args[2::2], args[3::2]))
+    elif cmd == "ZCARD":
+        r = len(d.get(args[1], {}))
+    elif cmd == "ZREMRANGEBYSCORE":
+        z = d.get(args[1], {})
+        lo, hi = bound(args[2]), bound(args[3])
+        out = [m for m, sc in z.items() if lo(sc, True) and hi(sc, False)]
+        for m in out:
+            del z[m]
+        r = len(out)
+    elif cmd in ("ZRANGEBYSCORE", "ZREVRANGEBYSCORE"):     # key min max [WITHSCORES] [LIMIT offset count]
+        z = d.get(args[1], {})
+        rev = cmd == "ZREVRANGEBYSCORE"
+        lo, hi = bound(args[3] if rev else args[2]), bound(args[2] if rev else args[3])
+        out = sorted(((sc, m) for m, sc in z.items() if lo(sc, True) and hi(sc, False)), reverse=rev)
+        rest, withscores = args[4:], False
+        while rest:
+            if rest[0].upper() == b"WITHSCORES":
+                withscores, rest = True, rest[1:]
+            elif rest[0].upper() == b"LIMIT" and len(rest) >= 3:
+                off, cnt = int(rest[1]), int(rest[2])
+                out = out[off:] if cnt < 0 else out[off:off + cnt]
+                rest = rest[3:]
+            else:
+                break
+        # a score as Redis writes it (%.17g): an integral one without a fraction
+        fmt = lambda sc: (b"%d" % sc if abs(sc) < 1e17 and sc == int(sc) else
+                          b"inf" if sc == float("inf") else b"-inf" if sc == float("-inf") else repr(sc).encode())
+        r = [x for sc, m in out for x in ((m, fmt(sc)) if withscores else (m,))]
+    elif cmd == "DEL":
+        r = int(d.pop(args[1], None) is not None)
+    elif cmd == "SADD":
+        s = d.setdefault(args[1], set())
+        r = sum(1 for a in args[2:] if a not in s)
+        s.update(args[2:])
+    elif cmd == "SREM":
+        s = d.get(args[1], set())
+        r = sum(1 for a in args[2:] if a in s)
+        s.difference_update(args[2:])
+    elif cmd == "SMEMBERS":
+        v = d.get(args[1], set())
+        r = "-WRONGTYPE Operation against a key holding the wrong kind of value" if not isinstance(v, set) \
+            else sorted(v)
+    elif cmd == "HSET":
+        h = d.setdefault(args[1], {})
+        if not isinstance(h, dict) or len(args) < 4 or len(args) % 2:
+            r = "-ERR wrong number of arguments for 'hset' command"
+        else:
+            r = sum(1 for k in args[2::2] if k not in h)
+            h.update(zip(args[2::2], args[3::2]))
+    elif cmd == "HDEL":
+        h = d.get(args[1], {})
+        r = sum(1 for k in args[2:] if h.pop(k, None) is not None) if isinstance(h, dict) else 0
+    elif cmd == "HINCRBY":
+        h = d.setdefault(args[1], {})
+        if not isinstance(h, dict):
+            r = "-WRONGTYPE Operation against a key holding the wrong kind of value"
+        else:
+            h[args[2]] = int(h.get(args[2], 0)) + int(args[3])
+            r = h[args[2]]
+    elif cmd == "HGETALL":
+        h = d.get(args[1], {})
+        r = [x for k in sorted(h) for x in (k, h[k] if isinstance(h[k], bytes) else str(h[k]).encode())]
+    elif cmd == "XADD":
+        a, maxlen = args[2:], None
+        if a and a[0].upper() == b"MAXLEN":
+            a = a[1:]
+            if a and a[0] in (b"~", b"="):
+                a = a[1:]
+            maxlen, a = int(a[0]), a[1:]
+        st = d.setdefault(args[1], [])
+        if not isinstance(st, list) or not a or len(a) % 2 != 1:
+            r = "-ERR wrong number of arguments for 'xadd' command"
+        else:
+            r = b"%d-0" % (len(st) + 1)
+            st.append(a[1:])
+            if maxlen:
+                del st[:-maxlen]
+    elif cmd == "XLEN":
+        r = len(d.get(args[1], []))
+    elif cmd == "PUBLISH":
+        targets = list(subs.get(args[1], ()))
+        r = len(targets)
+    elif cmd == "SUBSCRIBE":
+        for ch in args[1:]:
+            subs.setdefault(ch, set()).add(c)
+        r = None
+    elif cmd == "RESETSUBS":            # each subscriber's handler closes with linger 0: a reset
+        targets = {s for v in subs.values() for s in v}
+        for s in targets:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s.shutdown(socket.SHUT_RD)
+        r = len(targets)
+    else:
+        r = f"-ERR unknown command '{cmd}'"
+    return r, targets
+
+
 def handle(c):
     f = c.makefile("rb")
-    authed, db = False, 0
+    authed, db, queued, targets = False, 0, None, ()
     peer = c.getpeername()[0]
     try:
         while True:
@@ -82,83 +214,19 @@ def handle(c):
                 continue
             with lock:
                 d = dbs.setdefault(db, {})
-                if cmd == "PING":
-                    r = "PONG"
-                elif cmd == "SELECT":
+                if cmd == "SELECT":
                     db = int(args[1])
                     r = "OK"
-                elif cmd == "GET":
-                    v = d.get(args[1])
-                    r = "-WRONGTYPE Operation against a key holding the wrong kind of value" if isinstance(v, set) else v
-                elif cmd == "SET":
-                    d[args[1]] = args[2]
-                    r = "OK"
-                elif cmd == "DEL":
-                    r = int(d.pop(args[1], None) is not None)
-                elif cmd == "SADD":
-                    s = d.setdefault(args[1], set())
-                    r = sum(1 for a in args[2:] if a not in s)
-                    s.update(args[2:])
-                elif cmd == "SREM":
-                    s = d.get(args[1], set())
-                    r = sum(1 for a in args[2:] if a in s)
-                    s.difference_update(args[2:])
-                elif cmd == "SMEMBERS":
-                    v = d.get(args[1], set())
-                    r = "-WRONGTYPE Operation against a key holding the wrong kind of value" if not isinstance(v, set) \
-                        else sorted(v)
-                elif cmd == "HSET":
-                    h = d.setdefault(args[1], {})
-                    if not isinstance(h, dict) or len(args) < 4 or len(args) % 2:
-                        r = "-ERR wrong number of arguments for 'hset' command"
-                    else:
-                        r = sum(1 for k in args[2::2] if k not in h)
-                        h.update(zip(args[2::2], args[3::2]))
-                elif cmd == "HDEL":
-                    h = d.get(args[1], {})
-                    r = sum(1 for k in args[2:] if h.pop(k, None) is not None) if isinstance(h, dict) else 0
-                elif cmd == "HINCRBY":
-                    h = d.setdefault(args[1], {})
-                    if not isinstance(h, dict):
-                        r = "-WRONGTYPE Operation against a key holding the wrong kind of value"
-                    else:
-                        h[args[2]] = int(h.get(args[2], 0)) + int(args[3])
-                        r = h[args[2]]
-                elif cmd == "HGETALL":
-                    h = d.get(args[1], {})
-                    r = [x for k in sorted(h) for x in (k, h[k] if isinstance(h[k], bytes) else str(h[k]).encode())]
-                elif cmd == "XADD":
-                    a, maxlen = args[2:], None
-                    if a and a[0].upper() == b"MAXLEN":
-                        a = a[1:]
-                        if a and a[0] in (b"~", b"="):
-                            a = a[1:]
-                        maxlen, a = int(a[0]), a[1:]
-                    st = d.setdefault(args[1], [])
-                    if not isinstance(st, list) or not a or len(a) % 2 != 1:
-                        r = "-ERR wrong number of arguments for 'xadd' command"
-                    else:
-                        r = b"%d-0" % (len(st) + 1)
-                        st.append(a[1:])
-                        if maxlen:
-                            del st[:-maxlen]
-                elif cmd == "XLEN":
-                    r = len(d.get(args[1], []))
-                elif cmd == "PUBLISH":
-                    targets = list(subs.get(args[1], ()))
-                    r = len(targets)
-                elif cmd == "SUBSCRIBE":
-                    for ch in args[1:]:
-                        subs.setdefault(ch, set()).add(c)
-                    r = None
-                elif cmd == "RESETSUBS":            # each subscriber's handler closes with linger 0: a reset
-                    targets = {s for v in subs.values() for s in v}
-                    for s in targets:
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                        s.shutdown(socket.SHUT_RD)
-                    r = len(targets)
+                elif cmd == "MULTI":
+                    queued, r = [], "OK"
+                elif cmd == "EXEC" and queued is not None:
+                    r = [run(c, d, a[0].upper().decode(), a)[0] for a in queued]
+                    queued = None
+                elif queued is not None:
+                    queued.append(args)
+                    r = "QUEUED"
                 else:
-                    r = f"-ERR unknown command '{cmd}'"
+                    r, targets = run(c, d, cmd, args)
             if cmd == "SUBSCRIBE":
                 for i, ch in enumerate(args[1:]):
                     c.sendall(enc([b"subscribe", ch, i + 1]))

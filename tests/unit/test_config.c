@@ -3,6 +3,9 @@
  * titer.conf parsing: defaults, every directive, every documented error.
  */
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -48,8 +51,12 @@ static void defaults(void)
     CHECK_EQ(c.hello_timeout_ms, 5000);
     CHECK_EQ(c.connect_timeout_ms, 5000);
     CHECK_EQ(c.idle_timeout_ms, 300000);
+    CHECK_EQ(c.keepalive_idle_s, 60);
+    CHECK_EQ(c.keepalive_intvl_s, 10);
+    CHECK_EQ(c.keepalive_cnt, 3);
     CHECK_EQ(c.upgrade_timeout_ms, 60000);
-    CHECK_EQ(c.drain_timeout_ms, 0);
+    CHECK_EQ(c.drain_timeout_ms, 30000);         /* a drain ends (until revision 49: 0, an old process could stay) */
+    CHECK(!c.drain_timeout_set);
     CHECK_EQ(c.seccomp, SC_YES);
     CHECK(c.landlock);
     CHECK_EQ(c.default_verdict, V_ALLOW);
@@ -101,6 +108,7 @@ static void directives(void)
     CHECK_EQ(c.idle_timeout_ms, 600000);
     CHECK_EQ(c.upgrade_timeout_ms, 120000);
     CHECK_EQ(c.drain_timeout_ms, 30000);
+    CHECK(c.drain_timeout_set);
     CHECK_EQ(c.hello_max, 32768);
     CHECK_EQ(c.n_listeners, 3);
     CHECK_STR(c.listeners[0].name, "lan");
@@ -186,7 +194,7 @@ static void directives(void)
     BAD("listen 127.0.0.1:53 dns ttl=5 ttl=6\n", "listen option 'ttl' given twice");
     CHECK(OK("listen 127.0.0.1:53 dns name=a answer=10.0.0.1,fd00::1 ttl=5 backlog=10\nlisten 127.0.0.1:54 dns name=b\n") &&
           c.listeners[0].ttl == 5 && c.listeners[0].backlog == 10 && c.listeners[0].n_answer4 == 1);
-    /* 24 words (access_log_format with every field) accepted, 25 refused */
+    /* 24 words accepted, 25 refused */
     CHECK(OK("listen 127.0.0.1:1 reverse name=a proxy_protocol backlog=1 proxy_protocol proxy_protocol "
              "proxy_protocol proxy_protocol proxy_protocol proxy_protocol proxy_protocol proxy_protocol "
              "proxy_protocol proxy_protocol proxy_protocol proxy_protocol proxy_protocol proxy_protocol "
@@ -396,6 +404,7 @@ static void errors(void)
     BAD(L "idle_timeout 31d\n", "expected a duration");
     CHECK(OK(L "drain_timeout 0\nupgrade_timeout 500ms\n"));       /* 0 is "no limit" for a drain only */
     CHECK_EQ(c.drain_timeout_ms, 0);
+    CHECK(c.drain_timeout_set);
     CHECK_EQ(c.upgrade_timeout_ms, 500);
     BAD(L "upgrade_timeout 0\n", "upgrade_timeout: expected a duration such as 30s or 5m (at most 30d)");
     BAD(L "upgrade_timeout 5x\n", "upgrade_timeout: expected a duration such as 30s or 5m (at most 30d)");
@@ -763,8 +772,207 @@ static void system_directives(void)
     CHECK(config_has_system_directive("listen x\nfirewall_interfaces eth1 # lan\n"));
 }
 
+/* password_file= of the redis URLs: gathered once each from every directive, read when the whole file is loaded */
+static void pwfiles(void)
+{
+    /* proves: F-REDIS-PWFILE */
+    if (!FEAT_netsrc || !FEAT_lists || !FEAT_events || !FEAT_account || !FEAT_explicit)
+        return;
+    CHECK(OK(L "rules redis://titer@h/0/r?password_file=/etc/titer/redis.pw\n"
+               "list ads redis://titer@h/0/ads?password_file=/etc/titer/redis.pw\n"
+               "events redis://h/ev?password_file=/etc/titer/other.pw\n"
+               "account_redis redis://h/acct\n") &&
+          c.n_pwfiles == 2 && !strcmp(c.pwfiles[0], "/etc/titer/redis.pw") && !strcmp(c.pwfiles[1], "/etc/titer/other.pw"));
+    CHECK(OK(L "proxy_users redis://u@h/users?password_file=/p.pw\n") && c.n_pwfiles == 1 &&
+          !strcmp(c.proxy_users, "redis://u@h/users?password_file=/p.pw"));
+    CHECK(OK(L "rules redis://:inline@h/r\n") && c.n_pwfiles == 0);
+    BAD(L "rules redis://:inline@h/r?password_file=/p.pw\n", "credentials, not shown");
+    BAD(L "rules redis://h/r?password_file=relative.pw\n", "absolute path");
+    BAD(L "account_redis redis://titer@h/acct\n", "credentials, not shown");
+    BAD(L "proxy_users redis://h/u?pw=1\n", "unknown parameter");
+    char t[8192];
+    int n = snprintf(t, sizeof t, L);
+    for (int i = 0; i < 17; i++)
+        n += snprintf(t + n, sizeof t - (size_t)n, "list l%d redis://h/k%d?password_file=/p%d.pw\n", i, i, i);
+    BAD(t, "more than 16 password files");
+    /* where the passwords go: once per scheme, user, host, port and file; 64 at most */
+    n = snprintf(t, sizeof t, L "rules redis://titer@H/0/r?password_file=/p.pw\n");
+    n += snprintf(t + n, sizeof t - (size_t)n, "rules redis://titer@h:6379/2/other?password_file=/p.pw\n");
+    n += snprintf(t + n, sizeof t - (size_t)n, "list a redis://titer@h:6380/0/a?password_file=/p.pw\n");
+    CHECK(OK(t) && c.n_pwfiles == 1 && c.n_pwkeys == 2 && !strcmp(c.pwkeys[0], "redis://titer@h:6379?password_file=/p.pw") &&
+          !strcmp(c.pwkeys[1], "redis://titer@h:6380?password_file=/p.pw"));
+    n = snprintf(t, sizeof t, L);
+    for (int i = 0; i < 60; i++)
+        n += snprintf(t + n, sizeof t - (size_t)n, "list l%d redis://h:%d/k?password_file=/p.pw\n", i, 7000 + i);
+    for (int i = 0; i < 5; i++)
+        n += snprintf(t + n, sizeof t - (size_t)n, "rules redis://h:%d/r?password_file=/p.pw\n", 8000 + i);
+    BAD(t, "more than 64 Redis URLs with password_file");
+    /* loaded: the file is read and checked; a missing or open file stops the reading */
+    char dir[] = "/tmp/titer-cfgpw-XXXXXX", pw[64], text[512];
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(pw, sizeof pw, "%s/redis.pw", dir);
+    snprintf(text, sizeof text, L "rules redis://titer@127.0.0.1:1/r?password_file=%s\n", pw);
+    bool ok = config_load_text(text, "c", &c, err, sizeof err);
+    CHECK(!ok && strstr(err, "password_file") && strstr(err, "No such file"));
+    FILE *f = fopen(pw, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("pw-from-the-file\n", f);
+        fclose(f);
+    }
+    chmod(pw, 0644);
+    ok = config_load_text(text, "c", &c, err, sizeof err);
+    CHECK(!ok && strstr(err, "chmod 600") && !strstr(err, "pw-from-the-file"));
+    chmod(pw, 0600);
+    ok = config_load_text(text, "c", &c, err, sizeof err);
+    CHECK(ok || (fprintf(stderr, "  loaded: %s\n", err), 0));
+    unlink(pw);
+    rmdir(dir);
+}
+
+static int sockopt(int fd, int level, int name)
+{
+    int v = -1;
+    socklen_t l = sizeof v;
+    return getsockopt(fd, level, name, &v, &l) == 0 ? v : -1;
+}
+
+/* keepalive: its values, bounds and off, and what config_keepalive sets on a TCP socket */
+static void keepalive(void)
+{
+    /* proves: F-KEEPALIVE */
+    CHECK(OK(L "keepalive 2s 1s 2\n"));
+    CHECK_EQ(c.keepalive_idle_s, 2);
+    CHECK_EQ(c.keepalive_intvl_s, 1);
+    CHECK_EQ(c.keepalive_cnt, 2);
+    CHECK(OK(L "keepalive 2m 30s 127\n"));
+    CHECK_EQ(c.keepalive_idle_s, 120);
+    CHECK_EQ(c.keepalive_intvl_s, 30);
+    CHECK_EQ(c.keepalive_cnt, 127);
+    CHECK(OK(L "keepalive 32767s 32767s 1\n"));
+    CHECK_EQ(c.keepalive_idle_s, 32767);
+    CHECK(OK(L "keepalive off\n"));
+    CHECK_EQ(c.keepalive_cnt, 0);
+    const char *want = "keepalive: expected off, or IDLE INTERVAL COUNT";
+    BAD(L "keepalive 0s 1s 2\n", want);
+    BAD(L "keepalive 1s 0s 2\n", want);
+    BAD(L "keepalive 1s 1s 0\n", want);
+    BAD(L "keepalive 1s 1s 128\n", want);
+    BAD(L "keepalive 1500ms 1s 2\n", want);          /* the kernel counts whole seconds */
+    BAD(L "keepalive 1s 2500ms 2\n", want);
+    BAD(L "keepalive 32768s 1s 1\n", want);
+    BAD(L "keepalive 1s 32768s 1\n", want);
+    BAD(L "keepalive 1s 1s\n", want);
+    BAD(L "keepalive 1s 1s 2 3\n", want);
+    BAD(L "keepalive on\n", want);
+    BAD(L "keepalive\n", want);
+    BAD(L "keepalive 1s 1s 2\nkeepalive off\n", "'keepalive' given twice");
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    CHECK(OK(L "keepalive 2s 1s 3\n"));
+    config_keepalive(fd, AF_INET, &c);
+    CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE), 2);
+    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL), 1);
+    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT), 3);
+    /* no TCP_USER_TIMEOUT: it would end a receiver that keeps its window closed and answers the window probes
+     *; the relay's keepalive check covers a peer gone with data waiting */
+    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+    close(fd);
+    fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd >= 0) {                                   /* a kernel without IPv6 has no such socket */
+        CHECK(OK(L "keepalive 32767s 32767s 127\n"));
+        config_keepalive(fd, AF_INET6, &c);
+        CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+        CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT), 127);
+        CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+        close(fd);
+    }
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(OK(L "keepalive off\n"));
+    config_keepalive(fd, AF_INET, &c);
+    CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 0);             /* off: nothing set */
+    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+    close(fd);
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(OK(L "keepalive 2s 1s 3\n"));
+    config_keepalive(fd, AF_UNIX, &c);                               /* not TCP: left alone */
+    CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 0);
+    close(fd);
+}
+
+/* firewall_forward, firewall_bypass and firewall_ports all (feature firewall): parsed, refused, part of the plan */
+static void forward_directives(void)
+{
+    if (!FEAT_firewall)
+        return;
+    /* proves: F-SYSCHANGE-FORWARD */
+    CHECK(OK(L));
+    CHECK(!c.fw_forward_deny && !c.fw_ports_all && !c.fw_quic_all && c.n_fw_bypass == 0);
+    CHECK(OK(L "firewall_forward deny\nfirewall_ports all\nfirewall_quic_ports all\n"
+               "firewall_bypass tcp/22 udp/51820 udp/60000-60010\n"));
+    CHECK(c.fw_forward_deny && c.fw_ports_all && c.fw_quic_all && c.n_fw_ports == 0 && c.n_fw_bypass == 3);
+    CHECK(c.fw_bypass[0].proto == 6 && c.fw_bypass[0].lo == 22 && c.fw_bypass[0].hi == 22);
+    CHECK(c.fw_bypass[2].proto == 17 && c.fw_bypass[2].lo == 60000 && c.fw_bypass[2].hi == 60010);
+    CHECK(sys_bypassed(&c, 17, 60005) && !sys_bypassed(&c, 17, 60011) && !sys_bypassed(&c, 6, 23) &&
+          sys_bypassed_any(&c, 6) && sys_bypassed_any(&c, 17) && !sys_bypassed_any(&c, 1));
+    CHECK(OK(L "firewall_forward allow\n") && !c.fw_forward_deny);
+    CHECK(!c.fw_forward_strict);
+    BAD(L "firewall_forward yes\n", "firewall_forward: expected allow, deny or deny strict");
+    BAD(L "firewall_forward allow strict\n", "firewall_forward: expected allow, deny or deny strict");
+    BAD(L "firewall_forward deny strict x\n", "firewall_forward: expected allow, deny or deny strict");
+    BAD(L "firewall_forward strict\n", "firewall_forward: expected allow, deny or deny strict");
+    CHECK(OK(L "firewall_forward deny strict\n") && c.fw_forward_deny && c.fw_forward_strict);
+    CHECK(OK(L "firewall_forward deny\n") && c.fw_forward_deny && !c.fw_forward_strict);
+    BAD(L "firewall_forward deny\nfirewall_forward allow\n", "given twice");
+    BAD(L "firewall_ports all 443\n", "firewall_ports: all stands alone");
+    BAD(L "firewall_quic_ports 443 all\n", "expected a port 1-65535");
+    BAD(L "firewall_bypass\n", "firewall_bypass: expected 1-32");
+    BAD(L "firewall_bypass tcp\n", "expected tcp/PORT or tcp/PORT-PORT");
+    BAD(L "firewall_bypass tcp/\n", "expected tcp/PORT or tcp/PORT-PORT");
+    BAD(L "firewall_bypass udp/65536\n", "expected udp/PORT or udp/PORT-PORT");
+    BAD(L "firewall_bypass udp/10-9\n", "expected udp/PORT or udp/PORT-PORT");
+    BAD(L "firewall_bypass udp/1-2-3\n", "expected udp/PORT or udp/PORT-PORT");
+    BAD(L "firewall_bypass icmp/8\n", "expected tcp/PORT, udp/PORT (or PORT-PORT), a protocol's name");
+    BAD(L "firewall_bypass sctp/9\n", "expected tcp/PORT, udp/PORT (or PORT-PORT), a protocol's name");
+    BAD(L "firewall_bypass proto/256\n", "or proto/NUMBER (0-255)");
+    BAD(L "firewall_bypass proto/\n", "or proto/NUMBER (0-255)");
+    BAD(L "firewall_bypass GRE\n", "or proto/NUMBER (0-255)");
+    BAD(L "firewall_bypass foo\n", "or proto/NUMBER (0-255)");
+    /* ICMP of both families always passes; TCP and UDP are bypassed by port */
+    BAD(L "firewall_bypass tcp/22 icmp\n", "firewall_bypass 'icmp': ICMP and ICMPv6 always pass");
+    BAD(L "firewall_bypass icmpv6\n", "ICMP and ICMPv6 always pass");
+    BAD(L "firewall_bypass ipv6-icmp\n", "ICMP and ICMPv6 always pass");
+    BAD(L "firewall_bypass proto/1\n", "ICMP and ICMPv6 always pass");
+    BAD(L "firewall_bypass proto/58\n", "ICMP and ICMPv6 always pass");
+    BAD(L "firewall_bypass proto/6\n", "TCP and UDP are bypassed by port: tcp/PORT, udp/PORT");
+    BAD(L "firewall_bypass udp\n", "expected udp/PORT or udp/PORT-PORT");
+    /* a protocol as a whole: by name or number, only with deny strict (deny and allow pass every other protocol) */
+    CHECK(OK(L "firewall_forward deny strict\nfirewall_bypass gre esp ah sctp ipip 6in4 udplite proto/253 tcp/22\n"));
+    CHECK(c.n_fw_bypass == 9 && c.fw_bypass[0].proto == 47 && c.fw_bypass[4].proto == 4 &&
+          c.fw_bypass[5].proto == 41 && c.fw_bypass[6].proto == 136 && c.fw_bypass[7].proto == 253 &&
+          c.fw_bypass[7].lo == 0 && c.fw_bypass[7].hi == 0);
+    CHECK(sys_bypassed(&c, 47, 0) && sys_bypassed(&c, 132, 0) && !sys_bypassed(&c, 33, 0) &&
+          sys_bypassed_any(&c, 41) && !sys_bypassed_any(&c, 17));
+    /* a protocol entry without deny strict is refused by the parse (titer -t, a load): without firewall yes too */
+    BAD(L "firewall_forward deny\nfirewall_bypass gre\n",
+        "firewall_bypass gre: only firewall_forward deny strict refuses protocols other than TCP and UDP");
+    BAD(L "firewall_bypass proto/200\n", "firewall_bypass proto/200: only firewall_forward deny strict");
+    CHECK(OK(L "firewall_forward deny strict\nfirewall_bypass proto/200\n") && sys_config_check(&c, "c", err, sizeof err));
+    BAD(L "firewall_forward deny strict\nfirewall_bypass ipv6 6in4\n", "'6in4' overlaps an earlier entry");
+    CHECK(fw_proto_lookup("ipv6") == 41 && fw_proto_lookup("6in4") == 41 && fw_proto_lookup("icmpv6") == 58 &&
+          fw_proto_lookup("x") == -1 && !strcmp(fw_proto_name(132), "sctp") && fw_proto_name(200) == NULL);
+    BAD(L "firewall_bypass tcp/100-200 tcp/200\n", "overlaps an earlier entry");
+    CHECK(OK(L "firewall_bypass tcp/53 udp/53\n"));        /* the same port of two protocols */
+    CHECK(config_has_system_directive("listen x\nfirewall_forward deny\n"));
+    CHECK(config_has_system_directive("listen x\nfirewall_bypass tcp/22\n"));
+}
+
 int main(void)
 {
+    forward_directives();
+    pwfiles();
     system_directives();
     answers();
     own_sockets();
@@ -774,6 +982,7 @@ int main(void)
     proxy_listeners();
     accounting();
     defaults();
+    keepalive();
     directives();
     errors();
     logins_files();

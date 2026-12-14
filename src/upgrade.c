@@ -17,6 +17,9 @@
 #include <unistd.h>
 
 #include "admin.h"
+#if FEAT_firewall
+#include "fwlog.h"
+#endif
 #include "log.h"
 #include "proxy.h"
 #include "sysd.h"
@@ -90,6 +93,17 @@ bool upgrade_init(char **argv, char *err, size_t errlen)
     if (!ok)
         snprintf(err, errlen, "TITER_READY=%.16s TITER_FDS=%.64s: not descriptors from a titer before a binary "
                  "upgrade", r ? r : "", fds ? fds : "");
+    /* the connection ids and the service's start go on from the titer before (TITER_NEXT_ID=FIRST,STARTED) */
+    const char *ids = getenv("TITER_NEXT_ID");
+    if (r && ids) {
+        char *e;
+        unsigned long long first = strtoull(ids, &e, 10), started = *e == ',' ? strtoull(e + 1, &e, 10) : 0;
+        if (*e || first < 1 || first > (1ull << 62) || started > (unsigned long long)time(NULL) + 86400)
+            log_warn("upgrade: TITER_NEXT_ID=%.64s is not FIRST,STARTED: connection ids start at 1", ids);
+        else
+            proxy_ids_continue(first, (int64_t)started);
+    }
+    unsetenv("TITER_NEXT_ID");
     unsetenv("TITER_READY");
     unsetenv("TITER_FDS");
     return ok;
@@ -141,19 +155,24 @@ void upgrade_start(const config *c, const int *fds, size_t n)
         log_error("upgrade: the path of titer's binary is unknown (/proc/self/exe)");
         return;
     }
-    int more[5];
+    int more[6];
     size_t nm = admin_fds(more);
     if (access_log_fd() >= 0)
         more[nm++] = access_log_fd();
     if (sysd_notify_fd() >= 0)
         more[nm++] = sysd_notify_fd();
+#if FEAT_firewall
+    if (fwlog_fd() >= 0)                            /* the NFLOG group stays bound: no capability needed again */
+        more[nm++] = fwlog_fd();
+#endif
     size_t ne = 0, len = (n + nm) * 12 + 16;
     while (environ[ne])
         ne++;
-    char *list = malloc(len), ready[32];
-    char **env = malloc((ne + 3) * sizeof *env);
+    char *list = malloc(len), ready[32], ids[64];
+    char **env = malloc((ne + 4) * sizeof *env);
     int p[2] = { -1, -1 };
-    if (!list || !env || pipe2(p, O_CLOEXEC) != 0 || fcntl(p[0], F_SETFL, O_NONBLOCK) != 0) {
+    bool chan = list && env && pipe2(p, O_CLOEXEC) == 0;
+    if (!chan || fcntl(p[0], F_SETFL, O_NONBLOCK) != 0) {
         log_error("upgrade: %s", list && env ? strerror(errno) : "out of memory");
         free(list);
         free(env);
@@ -170,10 +189,13 @@ void upgrade_start(const config *c, const int *fds, size_t n)
     size_t k = 0;
     for (size_t i = 0; i < ne; i++)                 /* the new process is its own watchdog's pid */
         if (strncmp(environ[i], "TITER_FDS=", 10) && strncmp(environ[i], "TITER_READY=", 12) &&
-            strncmp(environ[i], "WATCHDOG_PID=", 13))
+            strncmp(environ[i], "WATCHDOG_PID=", 13) && strncmp(environ[i], "TITER_NEXT_ID=", 14))
             env[k++] = environ[i];
     env[k++] = list;
     env[k++] = ready;
+    snprintf(ids, sizeof ids, "TITER_NEXT_ID=%llu,%lld", (unsigned long long)proxy_ids_handover(),
+             (long long)proxy_started());
+    env[k++] = ids;
     env[k] = NULL;
     pid_t pid = fork();
     if (pid == 0) {                                 /* only async-signal-safe calls from here */
@@ -196,6 +218,7 @@ void upgrade_start(const config *c, const int *fds, size_t n)
     free(list);
     free(env);
     if (pid < 0) {
+        proxy_ids_handover_failed();
         log_error("upgrade: fork: %s", strerror(no));
         close(p[0]);
         return;
@@ -235,6 +258,9 @@ void upgrade_check(const config *c)
         log_info("upgrade: the new titer (pid %ld) serves; this one hands over and drains", (long)pid);
         sysd_handover(pid);
         admin_handover();
+#if FEAT_firewall
+        fwlog_handover();
+#endif
         g_handed = true;
         proxy_drain(c->drain_timeout_ms);
         return;
@@ -248,6 +274,7 @@ void upgrade_check(const config *c)
         kill(pid, SIGKILL);
         waitpid(pid, &st, 0);
     }
+    proxy_ids_handover_failed();
     char pe[512];
     if (c->pid_file[0] && !upgrade_pid_file(c->pid_file, pe, sizeof pe))    /* it may have written its own */
         log_warn("upgrade: %s", pe);

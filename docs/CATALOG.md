@@ -188,7 +188,7 @@ IDs: F-QUIC-RELAY, F-CTL-QUIC. More: handbook chapter 7.
 
 ### The firewall of the listeners
 
-**What.** `firewall yes` has the service load the redirects of the transparent, tproxy and quic listeners into the nftables table `inet titer` (the only table titer writes), with the policy routing of TPROXY, and `forwarding` sets IP forwarding. Each change is recorded with its value before in /var/lib/titer/changes.json; the service's stop takes the redirects back, `titerctl undo` and the removal of the package everything. `titerctl changes` lists the journal, `titer system show` prints the ruleset for a firewall managed otherwise. Build feature `firewall`. **Why.** No firewall script to write and keep in step with the listeners, and nothing left on the machine after titer is gone.
+**What.** `firewall yes` has the service load the redirects of the transparent, tproxy and quic listeners into the nftables table `inet titer` (the only table titer writes), with the policy routing of TPROXY, and `forwarding` sets IP forwarding. Each change is recorded with its value before in /var/lib/titer/changes.json; the service's stop takes the redirects back, also of a titer that failed (its restart and a crash keep them, so that nothing passes outside titer in the gap), `titerctl undo` and the removal of the package everything. A chain `forward` resets the forwarded connections to the redirected ports that bypass titer, such as one opened while the table was missing, and leaves port forwards (DNAT) alone; each load of the table takes such connections out of connection tracking, so that flow offload cannot keep them past it. `titerctl changes` lists the journal, `titer system show` prints the ruleset for a firewall managed otherwise. Build feature `firewall`. **Why.** No firewall script to write and keep in step with the listeners, and nothing left on the machine after titer is gone.
 
 ```titer-conf
 listen 0.0.0.0:8443 transparent name=lan
@@ -198,7 +198,11 @@ firewall_interfaces eth1
 forwarding ipv4
 ```
 
-IDs: F-SYSCHANGE. More: handbook chapters 6, 7 and 15.
+`firewall_ports all` (and `firewall_quic_ports all`) sends every port of the LAN's clients to titer, `firewall_forward deny` drops on the router the TCP and UDP titer still does not take (DNS to outside servers, VPNs, other ports; every other protocol passes), counted per protocol and port in `titer_forward_dropped_total`, and `firewall_bypass` names what may pass directly. **Why.** Without them a client's VPN or proxy on another port passes the router unseen.
+
+`firewall_forward deny strict` refuses every other IP protocol as well (GRE, ESP, SCTP, IPv6 in IPv4) but ICMP and ICMPv6, and `firewall_bypass` then names the protocols that may pass (`gre`, `esp`, `proto/NUMBER`). Every refusal is visible per flow: the access log's `forward-denied` lines (the first refusal at once, then a count at most once a minute) and `forward_drops.top` of `/stats`. `titer system apply` loads the kernel module nfnetlink_log that the counting needs. **Why.** An application that stops working behind titer is explained where the administrator looks, never silently dropped.
+
+IDs: F-SYSCHANGE, F-SYSCHANGE-GUARD, F-SYSCHANGE-FORWARD, F-SYSCHANGE-STRICT, F-FWLOG-FLOWS. More: handbook chapters 6, 7 and 15.
 
 ### dns
 
@@ -451,7 +455,7 @@ IDs: F-RATE-ACCURACY, F-RATE-SCOPE. More: handbook chapter 14.
 
 ### Connections and time
 
-**What.** `max_connections` and `max_connections_per_client` enforced exactly; `hello_timeout` (decide without a name when the hello does not come), `connect_timeout`, `idle_timeout`. A connection whose timer cannot be set (out of memory) is closed at once rather than left without a deadline. **Why.** One client, or many silent ones, cannot use up titer.
+**What.** `max_connections` and `max_connections_per_client` enforced exactly; `hello_timeout` (decide without a name when the hello does not come), `connect_timeout`, `idle_timeout`. `keepalive` (default 60 s, then 3 probes 10 s apart) ends a TCP connection whose client or upstream vanished without a close, such as a pulled cable, after about 90 s (`client-gone`, `upstream-gone`), also in the middle of a download, instead of at `idle_timeout`; a client that only stops reading for a while (a paused video) is not ended by it. A connection whose timer cannot be set (out of memory) is closed at once rather than left without a deadline. **Why.** One client, or many silent ones, cannot use up titer.
 
 ```titer-conf
 listen 0.0.0.0:8443 transparent
@@ -460,9 +464,10 @@ max_connections_per_client 512
 hello_timeout 5s
 connect_timeout 10s
 idle_timeout 5m
+keepalive 60s 10s 3
 ```
 
-IDs: F-PROXY-LIMITS, F-PROXY-TIMEOUTS, F-TIMER-FAULTS. More: titer.conf(5).
+IDs: F-PROXY-LIMITS, F-PROXY-TIMEOUTS, F-KEEPALIVE, F-TIMER-FAULTS. More: titer.conf(5).
 
 ## Plain HTTP
 
@@ -548,7 +553,9 @@ source_interval 1m
 source_timeout 5s
 ```
 
-IDs: F-SRC-URL, F-SRC-REDIS, F-SRC-RIAK, F-SRC-PUSH, F-SRC-POLL, F-SRC-OUTAGE, F-SRC-SECRET. More: handbook chapter 12, "A fleet: rules and lists from Redis".
+The password of a Redis URL may come from a file instead of the URL: `redis://titer@10.0.0.30:6379/2/titer:rules?password_file=/etc/titer/redis.pw` (one line, mode 0600, titer's; read at the start and at every reload), so that titer.conf holds no secret.
+
+IDs: F-SRC-URL, F-SRC-REDIS, F-REDIS-PWFILE, F-SRC-RIAK, F-SRC-PUSH, F-SRC-POLL, F-SRC-OUTAGE, F-SRC-SECRET. More: handbook chapter 12, "A fleet: rules and lists from Redis".
 
 ## Changes while running
 
@@ -560,7 +567,7 @@ IDs: F-RELOAD-FILE, F-RELOAD-LINK, F-RELOAD-BAD, F-RELOAD-SIGHUP, F-RELOAD-CONF,
 
 ### Binary upgrade and drain
 
-**What.** SIGUSR2 or `titerctl upgrade` starts the binary again, hands every listening socket to the new process and lets the old one finish its connections (`drain_timeout`, `upgrade_timeout`). A new listener is opened, a removed one closed; an upgrade that cannot complete changes nothing. `titerctl drain` stops accepting and exits when the open connections end. **Why.** A new version, or a changed listener, without a dropped connection.
+**What.** SIGUSR2 or `titerctl upgrade` starts the binary again, hands every listening socket to the new process and lets the old one finish its connections up to `drain_timeout` (30 s by default; then what is left is closed and the old process exits, the new one stays the systemd unit's main process) (`upgrade_timeout` bounds the start). A new listener is opened, a removed one closed; an upgrade that cannot complete changes nothing. `titerctl drain` stops accepting and exits when the open connections end. **Why.** A new version, or a changed listener, without a dropped connection.
 
 ```titer-conf
 listen 0.0.0.0:8443 transparent
@@ -569,7 +576,9 @@ drain_timeout 30m
 pid_file /run/titer/titer.pid
 ```
 
-IDs: F-UPGRADE, F-UPGRADE-LISTEN, F-UPGRADE-FAIL, F-UPGRADE-SD, F-UPGRADE-USER, F-UPGRADE-ABSENT, F-DRAIN, F-DRAIN-TIMEOUT, F-PROXY-SHUTDOWN. More: ADMIN.md "Binary upgrade and configuration changes".
+Connection ids go on growing across an upgrade: the new process numbers from 2^24 above the old one's last id, so that the two never show the same id while the old one drains.
+
+IDs: F-UPGRADE, F-UPGRADE-LISTEN, F-UPGRADE-FAIL, F-UPGRADE-SD, F-UPGRADE-USER, F-UPGRADE-IDS, F-UPGRADE-ABSENT, F-DRAIN, F-DRAIN-TIMEOUT, F-PROXY-SHUTDOWN. More: ADMIN.md "Binary upgrade and configuration changes".
 
 ## Hardening
 
@@ -604,7 +613,7 @@ IDs: F-SD-NOTIFY, F-SD-WATCHDOG, F-SD-SOCKET, F-SD-SOCKET-CHECK, F-SD-UNIT, F-SD
 
 ### Packages
 
-**What.** RPM (Fedora, RHEL, CentOS Stream), deb (Debian, Ubuntu) and apk (Alpine) packages with the full build, the systemd units or the OpenRC script, the system user, `/etc/titer/titer.conf` and `rules.conf` (an HTTP and a SOCKS proxy, SOCKS5, SOCKS 4 and 4a, on loopback, the control socket for `titerctl`, no metrics endpoint, nothing refused), a logrotate file and the documentation. An upgrade of the package hands over to the new binary by SIGUSR2 instead of restarting the service. **Why.** Installation, upgrades and removal with the distribution's tools, without dropped connections.
+**What.** RPM (Fedora, RHEL, CentOS Stream), deb (Debian, Ubuntu) and apk (Alpine) packages with the full build, the systemd units or the OpenRC script, the system user, `/etc/titer/titer.conf` and `rules.conf` (an HTTP and a SOCKS proxy, SOCKS5, SOCKS 4 and 4a, on loopback, the control socket for `titerctl`, no metrics endpoint, nothing refused), a logrotate file and the documentation. An upgrade of the package hands over to the new binary by SIGUSR2 instead of restarting the service; under systemd a unit started from other unit files than those installed (a changed unit or drop-in, which systemd applies only at a start) is restarted instead. **Why.** Installation, upgrades and removal with the distribution's tools, without dropped connections.
 
 The configuration the packages install is valid as shipped:
 
@@ -617,7 +626,16 @@ titer: configuration packaging/etc/titer.conf is valid: 2 listener(s), 1 rule(s)
 
 `make docker-test` builds each package in a clean container, checks it with lintian or rpmlint, and checks it installed under systemd or OpenRC (docs/INSTALL.md "Package tests").
 
-IDs: F-PACKAGES. More: docs/INSTALL.md.
+A running systemd unit whose unit files changed since its start is restarted by the upgrade instead (packaging/test-unit-restart.sh, the units changed by a variant of the deb):
+
+```
+ok   +u1 (units unchanged): binary upgrade, the same invocation, a new main process
+ok   +u2 (units changed): both units restarted, a new invocation
+ok   +u2: the new main processes carry the unit's new Environment=
+ok   +u3 with a refused titer.conf: titer.service not restarted, its process kept
+```
+
+IDs: F-PACKAGES, F-PKG-UNITRESTART. More: docs/INSTALL.md, the handbook's chapter 16 "A changed unit".
 
 ### The configuration set
 

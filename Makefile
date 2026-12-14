@@ -73,7 +73,7 @@ files_socks      := src/socks.c
 files_headers    := src/headers.c
 files_upgrade    := src/upgrade.c
 files_dns        := src/dns.c
-files_firewall   := src/syschange.c src/json.c
+files_firewall   := src/syschange.c src/fwlog.c src/json.c src/vendor/sha256.c
 files_quic       := src/quic.c src/quicrelay.c src/vendor/aes128.c src/vendor/gcm.c src/vendor/hkdf.c src/vendor/sha256.c
 FEAT_FILES := $(foreach f,$(FULL_FEATURES),$(files_$(f)))
 FEAT_DEFS  := $(foreach f,$(FULL_FEATURES),-DFEAT_$(f)=$(if $(filter $(f),$(FEAT_ON)),1,0)) \
@@ -115,6 +115,7 @@ needs_test_dns        := dns
 needs_test_dns_thread := dns
 needs_test_quic       := quic
 needs_test_quicrelay  := quic
+needs_test_fwlog      := firewall
 needs_test_oom        := $(FULL_FEATURES)
 needs_test_rules      := $(FULL_FEATURES)
 needs_test_config     := $(FULL_FEATURES)
@@ -284,6 +285,9 @@ cross-glibc:
 integ: titer
 	python3 tests/integ/test_transparent.py ./titer
 	python3 tests/integ/test_routing.py ./titer
+	python3 tests/integ/test_fw_bypass.py ./titer
+	python3 tests/integ/test_fw_forward.py ./titer
+	python3 tests/integ/test_fw_strict.py ./titer
 	python3 tests/integ/test_balance.py ./titer
 	python3 tests/integ/test_reload.py ./titer
 	python3 tests/integ/test_conf_reload.py ./titer
@@ -291,6 +295,8 @@ integ: titer
 	python3 tests/integ/test_admin.py ./titer
 	python3 tests/integ/test_proxy.py ./titer
 	python3 tests/integ/test_socks.py ./titer
+	python3 tests/integ/test_keepalive.py ./titer
+	python3 tests/integ/test_keepalive_window.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
@@ -298,6 +304,7 @@ integ: titer
 	python3 tests/integ/test_tlsfacts.py ./titer
 	python3 tests/integ/test_resources.py ./titer
 	python3 tests/integ/test_dns.py ./titer || [ $$? = 77 ]
+	python3 tests/integ/test_pwfile_resolve.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_quic.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_logging.py ./titer
 	python3 tests/integ/test_headers.py ./titer
@@ -312,6 +319,9 @@ integ: titer
 integ-quick: check
 	python3 tests/integ/test_transparent.py --quick ./titer
 	python3 tests/integ/test_routing.py ./titer
+	python3 tests/integ/test_fw_bypass.py ./titer
+	python3 tests/integ/test_fw_forward.py ./titer
+	python3 tests/integ/test_fw_strict.py ./titer
 	python3 tests/integ/test_balance.py ./titer
 	python3 tests/integ/test_reload.py ./titer
 	python3 tests/integ/test_conf_reload.py ./titer
@@ -319,6 +329,8 @@ integ-quick: check
 	python3 tests/integ/test_admin.py ./titer
 	python3 tests/integ/test_proxy.py ./titer
 	python3 tests/integ/test_socks.py ./titer
+	python3 tests/integ/test_keepalive.py ./titer
+	python3 tests/integ/test_keepalive_window.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
@@ -443,6 +455,7 @@ servers-images:
 integ-servers: titer
 	python3 tests/integ/test_servers.py ./titer
 	python3 tests/integ/test_proxy_users_net.py ./titer
+	python3 tests/integ/test_redis_pwfile.py ./titer
 
 # the lab blocks of the handbook's chapters, run as written (a full build: chapters 7 and 9 use quic and dns
 # listeners)
@@ -463,6 +476,7 @@ integ-cloud: titer
 	python3 tests/integ/test_cloud_metadata.py ./titer || [ $$? = 77 ]
 integ-units: titer
 	python3 tests/integ/test_units_systemd.py ./titer || [ $$? = 77 ]
+	python3 tests/integ/test_unit_nflog.py ./titer || [ $$? = 77 ]
 integ-dhcp:
 	python3 tests/integ/test_dhcp.py || [ $$? = 77 ]
 integ-messages: titer
@@ -472,6 +486,8 @@ integ-messages: titer
 integ-proxy: check
 	python3 tests/integ/test_proxy.py ./titer
 	python3 tests/integ/test_socks.py ./titer
+	python3 tests/integ/test_keepalive.py ./titer
+	python3 tests/integ/test_keepalive_window.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
@@ -506,6 +522,8 @@ check: titer test-only $(if $(FEAT_OFF),,check-min)
 	  { cat build/test-openwrt-dirs.out; exit 1; }; tail -1 build/test-openwrt-dirs.out
 	@tests/cli/test_syschange.sh ./titer > build/test-syschange.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-syschange.out; exit 1; }; tail -1 build/test-syschange.out
+	@tests/cli/test_unit_distros.sh > build/test-unit-distros.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
+	  { cat build/test-unit-distros.out; exit 1; }; tail -1 build/test-unit-distros.out
 	$(call FULL_ONLY,@tests/cli/test_cli.sh ./titer)
 	$(call DEFAULT_ONLY,@python3 tests/doctest.py ./titer)
 	@tests/cli/test_dist.sh > build/test-dist.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
@@ -591,7 +609,9 @@ install-systemd:
 	install -m 644 packaging/systemd/titer.socket $(DESTDIR)$(UNITDIR)/titer.socket
 	install -m 644 packaging/systemd/titer.sysusers $(DESTDIR)$(SYSUSERSDIR)/titer.conf
 	sed -e 's,/usr/sbin/titer,$(SBINDIR)/titer,g' -e 's,/etc/titer/,$(SYSCONFDIR)/titer/,g' packaging/systemd/titer@.service > '$(DESTDIR)$(UNITDIR)/titer@.service'
-	chmod 644 $(DESTDIR)$(UNITDIR)/titer.service '$(DESTDIR)$(UNITDIR)/titer@.service'
+	sed -e 's,/usr/sbin/titer,$(SBINDIR)/titer,g' -e 's,/etc/titer/,$(SYSCONFDIR)/titer/,g' packaging/systemd/titer-system.service > $(DESTDIR)$(UNITDIR)/titer-system.service
+	sed -e 's,/usr/sbin/titer,$(SBINDIR)/titer,g' -e 's,/etc/titer/,$(SYSCONFDIR)/titer/,g' packaging/systemd/titer-system@.service > '$(DESTDIR)$(UNITDIR)/titer-system@.service'
+	chmod 644 $(DESTDIR)$(UNITDIR)/titer.service '$(DESTDIR)$(UNITDIR)/titer@.service' $(DESTDIR)$(UNITDIR)/titer-system.service '$(DESTDIR)$(UNITDIR)/titer-system@.service'
 
 # the OpenRC script and its settings (Alpine; docs/INSTALL.md "Alpine")
 install-openrc:
@@ -738,7 +758,7 @@ deb:
 # APKREL=N also builds the same source as release N (the upgrade test of packaging/docker-test.sh)
 apk: dist
 	rm -rf build/apk && mkdir -p build/apk/titer build/pkg
-	cp packaging/alpine/APKBUILD packaging/alpine/titer.pre-install packaging/alpine/titer.post-install packaging/alpine/titer.post-upgrade packaging/alpine/titer.pre-deinstall packaging/alpine/titer-openrc.pre-deinstall \
+	cp packaging/alpine/APKBUILD packaging/alpine/titer.pre-install packaging/alpine/titer.post-install packaging/alpine/titer.post-upgrade packaging/alpine/titer.pre-deinstall packaging/alpine/titer.post-deinstall packaging/alpine/titer-openrc.pre-deinstall \
 	  packaging/alpine/titer-monitoring.pre-install packaging/alpine/titer-monitoring.post-upgrade packaging/alpine/titer-monitoring.pre-deinstall \
 	  build/titer-$(VERSION).tar.gz build/apk/titer/
 	$(if $(NOCHECK),echo 'options="!check"' >> build/apk/titer/APKBUILD)
@@ -770,6 +790,12 @@ openwrt-test: dist
 # build, install, start under systemd or OpenRC and remove the packages in clean containers (packaging/docker-test.sh)
 docker-test:
 	packaging/docker-test.sh $(IMAGES)
+
+# the package upgrade of a running unit: a restart after a change of the unit files, the binary upgrade otherwise
+# (packaging/test-unit-restart.sh; the debs of Debian 13 in UNITRESTART_DIR, from make docker-test IMAGES=debian:13)
+UNITRESTART_DIR ?= build/containers/debian-13
+test-unit-restart:
+	packaging/test-unit-restart.sh $(UNITRESTART_DIR)
 
 clean:
 	rm -rf build titer

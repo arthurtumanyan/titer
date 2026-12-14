@@ -46,7 +46,7 @@ size_t quic_fds(int *out, size_t max);
  * one line per flow, as proxy_conns writes them ("ID LISTENER CLIENT DST HOST STATE up=N down=N
  * age=Ns proto=quic|udp"; STATE hello, resolve, flow or dropped), false when out failed. quic_kill: end
  * the flow with that id (ids come from proxy_next_id), true if there was one. */
-bool quic_conns(sbuf *out);
+bool quic_conns(sbuf *out, bool web);
 bool quic_kill(uint64_t id);
 
 /* The counters for the metrics, read from any thread. The results of flows are those of the

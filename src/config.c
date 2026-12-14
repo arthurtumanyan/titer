@@ -3,11 +3,15 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
@@ -23,6 +27,34 @@
 #include "rules.h"
 #include "syschange.h"
 #include "util.h"
+
+/* the IP protocols firewall_bypass and the logs of firewall_forward deny call by name (the keywords of the IANA
+ * registry, lower case; 6in4 is read as ipv6) */
+static const struct { uint8_t p; const char *n; } FW_PROTO[] = {
+    { IPPROTO_ICMP, "icmp" }, { 2, "igmp" }, { 4, "ipip" }, { IPPROTO_TCP, "tcp" }, { IPPROTO_UDP, "udp" },
+    { 33, "dccp" }, { 41, "ipv6" }, { 46, "rsvp" }, { 47, "gre" }, { 50, "esp" }, { 51, "ah" },
+    { IPPROTO_ICMPV6, "ipv6-icmp" }, { 89, "ospf" }, { 97, "etherip" }, { 103, "pim" }, { 112, "vrrp" },
+    { 115, "l2tp" }, { 132, "sctp" }, { 136, "udplite" }, { 137, "mpls-in-ip" } };
+
+const char *fw_proto_name(uint8_t p)
+{
+    for (size_t i = 0; i < sizeof FW_PROTO / sizeof FW_PROTO[0]; i++)
+        if (FW_PROTO[i].p == p)
+            return FW_PROTO[i].n;
+    return NULL;
+}
+
+int fw_proto_lookup(const char *name)
+{
+    if (!strcmp(name, "6in4"))
+        return 41;
+    if (!strcmp(name, "icmpv6"))
+        return IPPROTO_ICMPV6;
+    for (size_t i = 0; i < sizeof FW_PROTO / sizeof FW_PROTO[0]; i++)
+        if (!strcmp(FW_PROTO[i].n, name))
+            return FW_PROTO[i].p;
+    return -1;
+}
 
 __attribute__((format(printf, 3, 4)))
 static bool fail(char *err, size_t errlen, const char *fmt, ...)
@@ -42,7 +74,11 @@ void config_defaults(config *c)
     c->hello_timeout_ms = 5000;
     c->connect_timeout_ms = 5000;
     c->idle_timeout_ms = 300000;
+    c->keepalive_idle_s = 60;
+    c->keepalive_intvl_s = 10;
+    c->keepalive_cnt = 3;
     c->upgrade_timeout_ms = 60000;
+    c->drain_timeout_ms = DRAIN_TIMEOUT_DEFAULT;
     logfmt_access_default(&c->access_fmt);
     logfmt_all(&c->events_fmt);
     c->fw_ports[0] = 80;
@@ -298,12 +334,14 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         "access_log", "pid_file", "admin_socket", "health_check", "health_interval", "health_timeout",
         "health_rise", "health_fall", "source_interval", "source_timeout", "redis_channel",
         "classifier", "classifier_timeout", "classifier_ttl", "account_max", "account_redis", "account_interval",
+        "keepalive",
         "proxy_users", "proxy_user_features", "proxy_users_max",
         "open_proxy", "error_log", "proxy_name", "account_clients", "client_address",
         "upgrade_timeout", "drain_timeout", "seccomp", "landlock", "dns_upstream",
         "dns_access_log", "admin_users", "access_log_format", "events_format", "log_user",
         "deny_page", "error_page", "firewall", "firewall_interfaces", "firewall_ports",
-        "firewall_quic_ports", "firewall_mark", "firewall_table", "forwarding" };
+        "firewall_quic_ports", "firewall_mark", "firewall_table", "forwarding", "firewall_forward",
+        "firewall_bypass" };
     _Static_assert(sizeof once / sizeof once[0] <= 128, "the once mask has 128 bits");
     const char *k = a[0];
     /* keys of features this titer was built without */
@@ -314,6 +352,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         { "admin", true, FEAT_admin, "admin" }, { "source_", true, FEAT_netsrc, "netsrc" },
         { "redis_channel", false, FEAT_netsrc, "netsrc" }, { "events_format", false, FEAT_events, "events" }, { "proxy_users", false, FEAT_explicit, "httpproxy and socks" },
         { "proxy_user_features", false, FEAT_explicit, "httpproxy and socks" },
+        { "proxy_role", false, FEAT_explicit, "httpproxy and socks" },
         { "proxy_users_max", false, FEAT_explicit, "httpproxy and socks" },
         { "upgrade_timeout", false, FEAT_upgrade, "upgrade" }, { "dns_upstream", false, FEAT_dns, "dns" },
         { "dns_access_log", false, FEAT_dns, "dns" },
@@ -377,9 +416,17 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         bool q = k[9] == 'q';
         uint16_t *p = q ? c->fw_quic_ports : c->fw_ports;
         uint32_t *np = q ? &c->n_fw_quic_ports : &c->n_fw_ports;
+        bool *all = q ? &c->fw_quic_all : &c->fw_ports_all;
         if (n < 2 || n - 1 > CFG_MAX_FW_PORTS)
-            return fail(err, errlen, "%s: expected 1-%d ports", k, CFG_MAX_FW_PORTS);
+            return fail(err, errlen, "%s: expected all, or 1-%d ports", k, CFG_MAX_FW_PORTS);
         *np = 0;
+        *all = false;
+        if (!strcmp(a[1], "all")) {
+            if (n != 2)
+                return fail(err, errlen, "%s: all stands alone", k);
+            *all = true;
+            return true;
+        }
         for (int i = 1; i < n; i++) {
             if (!parse_uint(a[i], 65535, &v) || v == 0)
                 return fail(err, errlen, "%s '%.64s': expected a port 1-65535", k, a[i]);
@@ -396,6 +443,62 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
                         "firewall_table: expected a routing table 1-4294967295 other than 253, 254 and 255");
         if (m) c->fw_mark = (uint32_t)v;
         else c->fw_table = (uint32_t)v;
+    } else if (!strcmp(k, "firewall_forward")) {
+        bool strict = n == 3 && !strcmp(a[1], "deny") && !strcmp(a[2], "strict");
+        if (!strict && (n != 2 || (strcmp(val, "allow") && strcmp(val, "deny"))))
+            return fail(err, errlen, "firewall_forward: expected allow, deny or deny strict");
+        c->fw_forward_deny = strict || !strcmp(val, "deny");
+        c->fw_forward_strict = strict;
+    } else if (!strcmp(k, "firewall_bypass")) {
+        if (n < 2 || n - 1 > CFG_MAX_FW_BYPASS)
+            return fail(err, errlen, "firewall_bypass: expected 1-%d of tcp/PORT, udp/PORT (or PORT-PORT), a protocol's "
+                        "name or proto/NUMBER", CFG_MAX_FW_BYPASS);
+        c->n_fw_bypass = 0;
+        for (int i = 1; i < n; i++) {
+            fw_bypass_t e = { 0, 0, 0 };
+            const char *s = a[i], *sl = strchr(s, '/');
+            size_t pl = sl ? (size_t)(sl - s) : strlen(s);
+            int pn = -1;                            /* a protocol as a whole: its number */
+            if (pl == 3 && !strncmp(s, "tcp", 3)) e.proto = IPPROTO_TCP;
+            else if (pl == 3 && !strncmp(s, "udp", 3)) e.proto = IPPROTO_UDP;
+            else if (sl && pl == 5 && !strncmp(s, "proto", 5)) pn = parse_uint(sl + 1, 255, &v) ? (int)v : -2;
+            else if (!sl) pn = fw_proto_lookup(s);
+            if (e.proto == IPPROTO_TCP || e.proto == IPPROTO_UDP) {
+                char pr[16] = "", *dash = NULL;
+                bool ok = sl && strlen(sl + 1) < sizeof pr;
+                if (ok) {
+                    memcpy(pr, sl + 1, strlen(sl + 1) + 1);
+                    if ((dash = strchr(pr, '-')))
+                        *dash++ = 0;
+                }
+                ok = ok && parse_uint(pr, 65535, &v) && v > 0;
+                e.lo = e.hi = (uint16_t)v;
+                if (ok && dash) {
+                    ok = parse_uint(dash, 65535, &v) && v >= e.lo;
+                    e.hi = (uint16_t)v;
+                }
+                if (!ok)
+                    return fail(err, errlen, "firewall_bypass '%.64s': expected %.3s/PORT or %.3s/PORT-PORT (1-65535)",
+                                s, s, s);
+            } else if (pn == IPPROTO_ICMP || pn == IPPROTO_ICMPV6) {
+                return fail(err, errlen, "firewall_bypass '%.64s': ICMP and ICMPv6 always pass (ping, errors, path MTU "
+                            "discovery, neighbour discovery), they take no entry", s);
+            } else if (pn == IPPROTO_TCP || pn == IPPROTO_UDP) {
+                return fail(err, errlen, "firewall_bypass '%.64s': TCP and UDP are bypassed by port: tcp/PORT, udp/PORT",
+                            s);
+            } else if (pn >= 0) {
+                e.proto = (uint8_t)pn;
+            } else {
+                return fail(err, errlen, "firewall_bypass '%.64s': expected tcp/PORT, udp/PORT (or PORT-PORT), a "
+                            "protocol's name (gre, esp, ah, sctp, ipip, ipv6, ...) or proto/NUMBER (0-255)", s);
+            }
+            for (uint32_t j = 0; j < c->n_fw_bypass; j++) {
+                const fw_bypass_t *o = &c->fw_bypass[j];
+                if (o->proto == e.proto && e.lo <= o->hi && o->lo <= e.hi)
+                    return fail(err, errlen, "firewall_bypass '%.64s' overlaps an earlier entry", s);
+            }
+            c->fw_bypass[c->n_fw_bypass++] = e;
+        }
     } else if (!strcmp(k, "forwarding")) {
         if (!strcmp(val, "no")) c->forwarding = 0;
         else if (!strcmp(val, "ipv4")) c->forwarding = 1;
@@ -448,12 +551,31 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         if (k[0] == 'h') c->hello_timeout_ms = v;
         else if (k[0] == 'c') c->connect_timeout_ms = v;
         else c->idle_timeout_ms = v;
+    } else if (!strcmp(k, "keepalive")) {
+        /* keepalive off | keepalive IDLE INTERVAL COUNT: whole seconds within the kernel's bounds
+         * (TCP_KEEPIDLE and TCP_KEEPINTVL 1-32767 s, TCP_KEEPCNT 1-127) */
+        uint64_t idle, intvl, cnt;
+        if (n == 2 && !strcmp(a[1], "off")) {
+            c->keepalive_idle_s = c->keepalive_intvl_s = c->keepalive_cnt = 0;
+        } else if (n != 4 || !parse_duration_ms(a[1], &idle) || !parse_duration_ms(a[2], &intvl) ||
+                   !parse_uint(a[3], 127, &cnt) || cnt == 0 || idle % 1000 || intvl % 1000 ||
+                   idle < 1000 || idle > 32767000 || intvl < 1000 || intvl > 32767000) {
+            return fail(err, errlen, "keepalive: expected off, or IDLE INTERVAL COUNT such as 60s 10s 3 "
+                        "(IDLE and INTERVAL whole seconds from 1s to 32767s, COUNT 1-127)");
+        } else {
+            c->keepalive_idle_s = (uint32_t)(idle / 1000);
+            c->keepalive_intvl_s = (uint32_t)(intvl / 1000);
+            c->keepalive_cnt = (uint32_t)cnt;
+        }
     } else if (!strcmp(k, "upgrade_timeout") || !strcmp(k, "drain_timeout")) {
         bool up = k[0] == 'u';
         if (!parse_duration_ms(val, &v) || (up && v == 0))
             return fail(err, errlen, "%s: expected a duration such as 30s or 5m (at most 30d)%s", k, up ? "" : ", or 0");
         if (up) c->upgrade_timeout_ms = v;
-        else c->drain_timeout_ms = v;
+        else {
+            c->drain_timeout_ms = v;
+            c->drain_timeout_set = true;
+        }
     } else if (!strcmp(k, "deny_page")) {
         if (strstr(val, "://"))
             return fail(err, errlen, "deny_page '%.64s': expected a local file", shown(val));
@@ -568,6 +690,23 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         if (u.kind != SRC_FILE && !FEAT_netsrc)
             return fail(err, errlen, "%s '%.64s': this titer was built without netsrc (make FEATURES=...)", k, shown(val));
         return path_arg(val, strcmp(k, "proxy_users") ? c->proxy_user_features : c->proxy_users, k, err, errlen);
+    } else if (!strcmp(k, "proxy_role")) {
+        if (n != 3 || strlen(val) >= PX_ROLE_NAME_MAX || !http_via_name_ok(val))
+            return fail(err, errlen, "proxy_role: expected a 1-31 character name and a feature list");
+        if (c->n_proxy_roles == CFG_MAX_PROXY_ROLES)
+            return fail(err, errlen, "proxy_role: at most %d roles", CFG_MAX_PROXY_ROLES);
+        for (uint32_t i = 0; i < c->n_proxy_roles; i++)
+            if (!strcmp(c->proxy_roles[i].name, val))
+                return fail(err, errlen, "proxy_role: a role name is given twice");
+        unsigned mask, word;
+        bool empty;
+        if (!px_features_parse(a[2], &mask, &word, &empty))
+            return fail(err, errlen, "proxy_role: unknown feature, word %u%s", word, empty ? " (empty)" : "");
+        if (word > 6)
+            return fail(err, errlen, "proxy_role: expected at most six features");
+        px_role *role = &c->proxy_roles[c->n_proxy_roles++];
+        strcpy(role->name, val);
+        role->features = mask;
     } else if (!strcmp(k, "open_proxy")) {
         if (strcmp(val, "yes") && strcmp(val, "no"))
             return fail(err, errlen, "open_proxy: expected yes or no");
@@ -694,7 +833,14 @@ static bool system_word(const char *w, size_t n)
 }
 
 /* the next line from *pp on whose first word is a directive of titer system apply: [*ls, *le); false at the end */
+static bool next_line_of(const char **pp, const char **ls, const char **le, bool (*word)(const char *, size_t));
+
 static bool next_system_line(const char **pp, const char **ls, const char **le)
+{
+    return next_line_of(pp, ls, le, system_word);
+}
+
+static bool next_line_of(const char **pp, const char **ls, const char **le, bool (*word)(const char *, size_t))
 {
     for (const char *p = *pp; *p;) {
         const char *nl = strchr(p, '\n');
@@ -703,7 +849,7 @@ static bool next_system_line(const char **pp, const char **ls, const char **le)
         size_t wl;
         const char *s = p;
         p = nl ? nl + 1 : e;
-        if (line_word(s, e, &w, &wl) && system_word(w, wl)) {
+        if (line_word(s, e, &w, &wl) && word(w, wl)) {
             *pp = p;
             *ls = s;
             *le = e;
@@ -717,6 +863,13 @@ bool config_has_system_directive(const char *text)
 {
     const char *p = text, *ls, *le;
     return next_system_line(&p, &ls, &le);
+}
+
+static bool no_system_changes;
+
+void config_disable_system_changes(void)
+{
+    no_system_changes = true;
 }
 
 bool config_parse(const char *text, const char *origin, config *c, char *err, size_t errlen)
@@ -758,11 +911,55 @@ bool config_parse(const char *text, const char *origin, config *c, char *err, si
         char msg[300];
         if (!directive(a, n, c, seen, msg, sizeof msg))
             return fail(err, errlen, "%s:%u: %s", origin, lineno, msg);
+        for (int i = 1; i < n; i++) {               /* the password files, read once the whole file is read */
+            char pf[CFG_PATH_MAX];
+            uint32_t k = 0;
+            if (!src_url_pwfile(a[i], pf))
+                continue;
+            while (k < c->n_pwfiles && strcmp(c->pwfiles[k], pf))
+                k++;
+            if (k == c->n_pwfiles && c->n_pwfiles == CFG_MAX_PWFILES)
+                return fail(err, errlen, "%s:%u: more than %d password files", origin, lineno, CFG_MAX_PWFILES);
+            if (k == c->n_pwfiles)
+                strcpy(c->pwfiles[c->n_pwfiles++], pf);
+            char key[CFG_PWKEY_MAX];
+            unsigned kf;
+            int kr = src_url_pwkey(a[i], key, &kf);
+            if (kr < 0)
+                return fail(err, errlen, "%s:%u: a Redis URL with password_file whose server, user and file are not "
+                            "read whole: refused", origin, lineno);
+            if (kr == 0)
+                continue;
+            c->pw_tls |= (kf & FETCH_PWKEY_TLS) != 0;
+            c->pw_names |= (kf & FETCH_PWKEY_NAME) != 0;
+            for (k = 0; k < c->n_pwkeys && strcmp(c->pwkeys[k], key);)
+                k++;
+            if (k == c->n_pwkeys && c->n_pwkeys == CFG_MAX_PWKEYS)
+                return fail(err, errlen, "%s:%u: more than %d Redis URLs with password_file that differ in server, "
+                            "user or file", origin, lineno, CFG_MAX_PWKEYS);
+            if (k == c->n_pwkeys)
+                strcpy(c->pwkeys[c->n_pwkeys++], key);
+        }
+        if (no_system_changes && (c->firewall || c->forwarding))
+            return fail(err, errlen, "%s:%u: firewall and forwarding cannot be enabled with --no-system-changes",
+                        origin, lineno);
     }
     if (c->n_listeners == 0)
         return fail(err, errlen, "%s: no 'listen' directive", origin);
     if (c->health_timeout_ms > c->health_interval_ms)
         return fail(err, errlen, "%s: health_timeout is longer than health_interval", origin);
+    /* a protocol bypassed as a whole (firewall_bypass gre, proto/N) only means something under deny strict, which
+     * refuses it: deny and allow pass it without an entry (checked with or without firewall yes) */
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++) {
+        uint8_t pr = c->fw_bypass[i].proto;
+        if (pr != IPPROTO_TCP && pr != IPPROTO_UDP && !(c->fw_forward_deny && c->fw_forward_strict)) {
+            const char *nm = fw_proto_name(pr);
+            char num[16];
+            snprintf(num, sizeof num, "proto/%u", pr);
+            return fail(err, errlen, "%s: firewall_bypass %s: only firewall_forward deny strict refuses protocols "
+                        "other than TCP and UDP (deny and allow pass them without an entry)", origin, nm ? nm : num);
+        }
+    }
     /* an explicit proxy that anyone on the internet could use without a login is almost always a
      * mistake: only on loopback or a private network, unless asked for */
     for (uint32_t i = 0; i < c->n_listeners && !c->proxy_users[0] && !c->open_proxy; i++)
@@ -808,6 +1005,21 @@ static bool on_port_here(const struct sockaddr_storage *own, const struct sockad
     /* sin_port and sin6_port are at the same offset */
     return own->ss_family && ((const struct sockaddr_in *)own)->sin_port == ((const struct sockaddr_in *)dst)->sin_port &&
            addr_is_local(dst);
+}
+
+void config_keepalive(int fd, int fam, const config *c)
+{
+    if ((fam != AF_INET && fam != AF_INET6) || !c->keepalive_cnt)
+        return;                                 /* off: the kernel's defaults, as before keepalive existed */
+    int on = 1, idle = (int)c->keepalive_idle_s, intvl = (int)c->keepalive_intvl_s, cnt = (int)c->keepalive_cnt;
+    /* no TCP_USER_TIMEOUT: since Linux 5.11 it also ends a connection whose receiver keeps its window closed
+     * (a client that stopped reading) although it answers the window probes, so a paused download was cut
+     *. A peer that is gone while data waits for it is noticed by the relay (ka_check in
+     * src/proxy.c) from the socket's TCP_INFO. */
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
 }
 
 const char *config_own_socket(const config *c, const struct sockaddr_storage *dst, bool udp)
@@ -924,8 +1136,16 @@ bool config_load_text(const char *text, const char *path, config *c, char *err, 
                     strlen(c->admin_unix));
     if (FEAT_dns && !config_dns_upstreams(c, path, "/etc/resolv.conf", err, errlen))
         return false;
+    /* the passwords of the redis URLs: read at every reading (the start, -t, a reload), as the other files */
+    if (c->n_pwfiles && !fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])c->pwfiles, c->n_pwfiles, priv_uid(c), err,
+                                            errlen))
+        return false;
+    /* how their host names are looked up: not through titer's own dns listener (dns_upstream as read from disk) */
+    fetch_resolver_plan(c, true);
     if (FEAT_explicit && c->proxy_user_features[0] && !c->proxy_users[0])
         return fail(err, errlen, "%s: proxy_user_features without proxy_users", path);
+    if (FEAT_explicit && c->n_proxy_roles && !c->proxy_user_features[0])
+        return fail(err, errlen, "%s: proxy_role without proxy_user_features", path);
     /* files read now, so that titer -t finds their mistakes; a network source is fetched by
      * sources_users (titer -t, the start, every reload) */
     if (FEAT_explicit && c->proxy_users[0] && !strstr(c->proxy_users, "://")) {
@@ -935,7 +1155,7 @@ bool config_load_text(const char *text, const char *path, config *c, char *err, 
         char *t = c->proxy_user_features[0] && !strstr(c->proxy_user_features, "://") ?
                   read_text_file(c->proxy_user_features, (size_t)1 << 20, err, errlen) : NULL;
         bool ok = !c->proxy_user_features[0] || strstr(c->proxy_user_features, "://") ||
-                  (t && px_users_features(u, t, c->proxy_user_features, err, errlen));
+                  (t && px_users_features(u, t, c->proxy_user_features, c->proxy_roles, c->n_proxy_roles, err, errlen));
         free(t);
         px_users_free(u);
         if (!ok)

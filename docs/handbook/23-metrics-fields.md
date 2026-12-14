@@ -59,6 +59,9 @@ From [MONITORING.md "/metrics"](../MONITORING.md#metrics):
 | `titer_bytes_total{direction,proto}` | counter | with a quic listener: the bytes of its flows as they move, `proto` `quic` or `udp`; the samples without `proto` stay the TCP connections' |
 | `titer_quic_flows_total{listener,result}` | counter | with a quic listener: flows ended, per listener (its name, or its address) and access-log result (`closed`, `denied`, `refused`, `loop`, `no-destination`, `bad-hello`, `hello-timeout`, `resolve-failed`, `resolve-timeout`, `drained`, `stopped`, `killed`) |
 | `titer_quic_flows_active{listener}` | gauge | flows open now, per quic listener |
+| `titer_forward_dropped_total{proto,port}` | counter | with feature firewall and `firewall_forward deny` (titer.conf(5)): forwarded packets of the clients of `firewall_interfaces` that titer did not take, dropped by the chain `forward_deny`, per protocol (`tcp` or `udp`, and with `firewall_forward deny strict` every other protocol but ICMP and ICMPv6: `gre`, `esp`, `sctp`, `ipv6` for IPv6 in IPv4, ... or the number) and destination port (a later IP fragment counts as port `0`); 128 protocol and port pairs apart, the rest of each protocol as `port="other"`; counted through NFLOG, at most 1000 drops a second (more are dropped but not counted) |
+| `titer_forward_drop_log{reason}` | gauge | 1 while titer reads the drops (NFLOG group 29801 bound, `reason="counting"`), 0 when it cannot: `restart_needed` (started without `CAP_NET_ADMIN`, or deny turned on by a reload: the group is bound only at a start, before the user switch, or handed over by a binary upgrade), `busy` (the group held by another process), `module_missing` (the kernel module nfnetlink_log is not loaded: `titer system apply` loads it; a titer that kept `CAP_NET_ADMIN` binds the group within a second, any other at its next restart), `sandbox` (a sandbox refuses netlink sockets: a unit's `RestrictAddressFamilies=` without `AF_NETLINK`), `error`, `off` (deny no longer asked for); present with `firewall yes` and `firewall_forward deny`, or after drops were counted |
+| `titer_forward_drop_log_lost_total` | counter | times the kernel discarded drop messages because titer read them too slowly (the drops themselves still happened) |
 | `titer_dns_queries_total{listener,answer}` | counter | with a dns listener: queries answered, per listener (its name, or its address) and answer kind (`answered`, `blocked`, `nodata`, `forwarded`, `servfail`, `refused`; see docs/ADMIN.md "Queries in the access log and the metrics") |
 | `titer_dns_forward_failures_total` | counter | with a dns listener: tries of forwarded queries that got no usable reply; the next server of `dns_upstream` is asked, SERVFAIL after the last |
 | `titer_rules` | gauge | rules in use, `titerctl rules add` included |
@@ -105,6 +108,22 @@ From [MONITORING.md "/stats"](../MONITORING.md#stats):
 | `connections.refused_loop` | number | refused as a loop |
 | `bytes.up` | number | bytes relayed client to server by TCP connections |
 | `bytes.down` | number | bytes relayed server to client by TCP connections |
+| `forward_drops.bound` | boolean | with feature firewall: titer reads the drops of `firewall_forward deny` (`titer_forward_drop_log`) |
+| `forward_drops.reason` | string | `counting`, `restart_needed`, `busy`, `module_missing`, `sandbox`, `error` or `off`, as the label of `titer_forward_drop_log` |
+| `forward_drops.lost` | number | times drop messages were lost (`titer_forward_drop_log_lost_total`) |
+| `forward_drops.dropped[].proto` | string | the protocol of dropped packets, as in `titer_forward_dropped_total` |
+| `forward_drops.dropped[].port` | number or string | the destination port (`"other"` for the ports beyond the 128 pairs counted apart) |
+| `forward_drops.dropped[].packets` | number | packets dropped since titer started |
+| `forward_drops.flows` | number | flows (client, protocol, destination address and port) whose refusals titer keeps for the access log, at most 4096 |
+| `forward_drops.flows_evicted` | number | flows dropped from that table to make room (the least recently refused) |
+| `forward_drops.unlogged` | number | refusals of flows dropped before a line named them, waiting for their one line of client `-` |
+| `forward_drops.top[].client` | string | the 16 flows refused most, most first: the client, as `client_address` writes it |
+| `forward_drops.top[].dst` | string | the destination address, with `:PORT` (`[ADDR]:PORT` for IPv6) for TCP, UDP and SCTP |
+| `forward_drops.top[].proto` | string | the protocol (`tcp`, `udp`, `gre`, `esp`, `sctp`, `ipv6`, ... or its number) |
+| `forward_drops.top[].port` | number | the destination port (TCP, UDP and SCTP only) |
+| `forward_drops.top[].packets` | number | refusals of the flow since it was seen first |
+| `forward_drops.top[].first` | number | when the flow was refused first (Unix time) |
+| `forward_drops.top[].last` | number | when it was refused last (Unix time) |
 | `quic.bytes.quic.{up,down}` | number | bytes of quic listeners' flows decided as QUIC, each way (zero without a quic listener) |
 | `quic.bytes.udp.{up,down}` | number | bytes of quic listeners' flows decided as plain UDP, each way |
 | `quic.flows[].listener` | string | a quic listener: its name, or its address without one |
@@ -112,7 +131,7 @@ From [MONITORING.md "/stats"](../MONITORING.md#stats):
 | `quic.flows[].total.{closed,denied,refused,loop,no-destination,bad-hello,hello-timeout,resolve-failed,resolve-timeout,drained,stopped,killed}` | number | flows of that listener ended, per access-log result |
 | `accounting` | boolean | accounting is on (`account_max` is not 0) |
 | `account_clients` | boolean | the per-client table is kept (`account_clients yes`) |
-| `hosts[].host` | string | a host name; `(none)` for connections without one, `(other)` for names beyond `account_max` |
+| `hosts[].host` | string | a host name; for a connection without one its destination's address (or the name its client looked up for that address through a dns listener of this titer), `(none)` without a destination, `(other)` for names beyond `account_max` |
 | `hosts[].conns` | number | finished connections of that name, denied ones included |
 | `hosts[].denied` | number | denied connections of that name |
 | `hosts[].up` | number | bytes client to server |
@@ -147,7 +166,7 @@ From [MONITORING.md "titerctl stats, top and conns"](../MONITORING.md#titerctl-s
 
 | field | meaning |
 |---|---|
-| ID | the number `titerctl kill` takes; connections and flows share one counter |
+| ID | the number `titerctl kill` takes; connections and flows share one counter, counted from 1 when titer starts, each accepted connection or new flow taking the next, never reused while titer runs; a binary upgrade carries the counter on (the new process starts 2^24 above the old one's last id, so that the ids of both stay apart while the old one drains) |
 | listener | the listener's name, `-` without one |
 | client | as `client_address` says |
 | destination | address and port, `-` while the hello is read |

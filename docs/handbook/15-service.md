@@ -17,7 +17,7 @@ titer runs as a long-lived service under systemd (the packaged `titer.service`),
 | Landlock | every file outside titer's directories: `/home`, `/root`, `/var/lib` of other services, keys of others | `landlock yes` (default) | a file in a directory new since the start: the reload is refused, a restart takes the directory in |
 | the unit's sandbox | writing outside `/run/titer`, `/var/lib/titer`, `/var/log/titer`; devices, kernel tunables, other address families | titer.service | `EROFS` or `EACCES` for a path outside them (a drop-in adds `ReadWritePaths=`) |
 
-**What the service changes on the machine.** The daemon changes nothing outside its own files. What a configuration asks of the machine (the nftables redirects and the policy routing of `firewall yes`, the forwarding of `forwarding`, chapters 6 and 7) is made as root by `titer system apply` before titer starts and in a reload (`ExecStartPre=+`, `ExecReload=+`; OpenRC's `start_pre` and `reload`; procd's start), and the redirects and routing are taken back by `titer system undo --stop` after it stops (`ExecStopPost=+`, `stop_post`, procd's stop). Each change is recorded first, with its value before, in /var/lib/titer/changes.json; `titerctl changes` lists it, `titerctl undo` takes everything back (forwarding to its value before). The removal of the package (deb `remove`, `dnf remove`, `apk del`, `opkg remove`) does the same, and purge removes the journal: the ruleset, the policy rules and routes and the sysctls are as before the installation. titer writes into the nftables table `inet titer` only; every other table stays as it is. Root acts on `firewall`, `firewall_*` and `forwarding` only in a titer.conf of root's, in a directory of root's, neither writable by others, with every directory above it root's and not writable by others: in a file titer's user owns they stop the start, while a titer.conf without them starts whoever owns it (`titer system apply` then changes nothing and leaves the journal as it is), as long as the owner of a directory root may not trust also owns the file: a titer.conf of root's in /etc/titer of titer's user is refused unread. Of titer.conf root reads only the text; the files it names (keys, users, pages) are titer's to read as its user and are checked by `titer -t` run as that user, not by `titer system apply`. The take-back after the stop and at the removal reads only the journal, which is root's, and works whatever titer.conf has become.
+**What the service changes on the machine.** The daemon changes nothing outside its own files. What a configuration asks of the machine (the nftables redirects and the policy routing of `firewall yes`, the forwarding of `forwarding`, chapters 6 and 7) is made as root by `titer system apply` before titer starts and in a reload (`ExecStartPre=+`, `ExecReload=+`; OpenRC's `start_pre` and `reload`; procd's start), and the redirects and routing are taken back by `titer system undo --stop` when the service stops, not when it restarts (the `ExecStop=` of titer-system.service, a oneshot unit that titer.service pulls in and that stops with it, `PartOf=`, while its own job is a stop, as `systemctl list-jobs` shows it; `stop_post` and procd's stop except for a restart): `systemctl restart`, a crash that `Restart=always` answers and a package upgrade (the binary handover, then a reload that loads the new version's ruleset in one nft transaction) keep the table, so that no connection passes outside titer in the gap; `systemctl stop`, `disable --now`, the shutdown and the removal take it back, also when titer has failed for good or waits for its next start after a crash. Under OpenRC and procd a start that fails after `titer system apply` (titer not ready within `TITER_WAIT` tenths of a second of /etc/conf.d/titer or `start_wait` seconds of /etc/config/titer, as when a listener cannot be opened) takes the changes back, and so does a stop of a titer that crashed; neither touches them while another titer of the same titer.conf runs (one started by hand). Each change is recorded first, with its value before, in /var/lib/titer/changes.json; `titerctl changes` lists it, `titerctl undo` takes everything back (forwarding to its value before). The removal of the package (deb `remove`, `dnf remove`, `apk del`, `opkg remove`) does the same, and purge removes the journal: the ruleset, the policy rules and routes and the sysctls are as before the installation. titer writes into the nftables table `inet titer` only; every other table stays as it is. Root acts on `firewall`, `firewall_*` and `forwarding` only in a titer.conf of root's, in a directory of root's, neither writable by others, with every directory above it root's and not writable by others: in a file titer's user owns they stop the start, while a titer.conf without them starts whoever owns it (`titer system apply` then changes nothing and leaves the journal as it is), as long as the owner of a directory root may not trust also owns the file: a titer.conf of root's in /etc/titer of titer's user is refused unread. Of titer.conf root reads only the text; the files it names (keys, users, pages) are titer's to read as its user and are checked by `titer -t` run as that user, not by `titer system apply`. The take-back after the stop and at the removal reads only the journal, which is root's, and works whatever titer.conf has become.
 
 The service setup is the same for every way titer is put in the path (Part II): the listeners and rules of titer.conf change, the service does not. A titer that is only tried out (chapter 3) runs in the foreground; a titer that serves a network runs as described here.
 
@@ -34,21 +34,25 @@ The service setup is the same for every way titer is put in the path (Part II): 
 
 ## Files
 
-**The packaged unit.** `titer.service` (installed by the packages under /usr/lib/systemd/system, by `make install-systemd` under `$(PREFIX)/lib/systemd/system`: /usr/local/lib/systemd/system by default, /usr/lib/systemd/system with `PREFIX=/usr` as chapter 2 installs) starts titer as the user `titer` with CAP_NET_BIND_SERVICE alone and a sandbox; its settings, as shipped:
+**The packaged unit.** `titer.service` (installed by the packages under /usr/lib/systemd/system, by `make install-systemd` under `$(PREFIX)/lib/systemd/system`: /usr/local/lib/systemd/system by default, /usr/lib/systemd/system with `PREFIX=/usr` as chapter 2 installs, together with the oneshot units `titer-system.service` and `titer-system@.service` that take the firewall back after a stop) starts titer as the user `titer` with CAP_NET_BIND_SERVICE alone and a sandbox; its settings, as shipped:
 
 ```sh doctest
 d=$(mktemp -d); make -s install-systemd DESTDIR="$d" > /dev/null; make -s install-systemd DESTDIR="$d" PREFIX=/usr > /dev/null
-(cd "$d" && find . -name 'titer*.service' | sort); rm -rf "$d"
+(cd "$d" && find . -name 'titer*.service' | LC_ALL=C sort); rm -rf "$d"
 ```
 ```
+./usr/lib/systemd/system/titer-system.service
+./usr/lib/systemd/system/titer-system@.service
 ./usr/lib/systemd/system/titer.service
 ./usr/lib/systemd/system/titer@.service
+./usr/local/lib/systemd/system/titer-system.service
+./usr/local/lib/systemd/system/titer-system@.service
 ./usr/local/lib/systemd/system/titer.service
 ./usr/local/lib/systemd/system/titer@.service
 ```
 
 ```sh doctest
-grep -E '^(Type|ExecStartPre|Restart|WatchdogSec|User|AmbientCapabilities|CapabilityBoundingSet|RuntimeDirectory|StateDirectory|LogsDirectory|NoNewPrivileges|ProtectSystem|PrivateTmp|SystemCallFilter|MemoryDenyWriteExecute)=' packaging/systemd/titer.service
+grep -E '^(Type|ExecStartPre|Restart|WatchdogSec|User|AmbientCapabilities|CapabilityBoundingSet|RuntimeDirectory|StateDirectory|LogsDirectory|NoNewPrivileges|ProtectSystem|PrivateTmp|RestrictAddressFamilies|SystemCallFilter|MemoryDenyWriteExecute)=' packaging/systemd/titer.service
 ```
 ```
 Type=notify
@@ -65,22 +69,25 @@ LogsDirectory=titer
 NoNewPrivileges=yes
 ProtectSystem=strict
 PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 MemoryDenyWriteExecute=yes
-SystemCallFilter=@system-service
+SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp
 ```
 
 | Setting | What it does |
 |---|---|
 | `Type=notify` | `systemctl start` returns once the workers run and the listeners accept; `stop` and `titerctl drain` send `STOPPING=1` first |
 | `ExecStartPre=... -t` | a configuration with an error does not start; the error is in `journalctl -u titer` |
-| `ExecStartPre=+... system apply` | the firewall and forwarding of titer.conf made as root before titer starts (`firewall`, `forwarding`; nothing without them); `ExecStopPost=+... system undo --stop` takes the redirects back after the stop |
+| `ExecStartPre=+... system apply` | the firewall and forwarding of titer.conf made as root before titer starts (`firewall`, `forwarding`; nothing without them) |
+| `Wants=titer-system.service` | the oneshot unit whose `ExecStop=... system undo --stop` takes the redirects back after a stop of titer (`PartOf=titer.service`), also of a failed titer, not after a restart or a crash (it runs only while `systemctl list-jobs` shows a stop job of titer-system.service); titer@NAME.service pulls in titer-system@NAME.service |
 | `ExecReload=` | `titerctl reload`: `systemctl reload` returns once titer applied the change, and fails with titer's reason (chapter 13); SIGHUP where titer.conf has no `admin_socket` |
 | `Restart=always` | titer started again after a crash, a watchdog kill, a seccomp kill or `titerctl drain` |
 | `WatchdogSec=20s` | titer sends `WATCHDOG=1` every 10 s, each time only after every worker answered; a stuck worker stops the pings and systemd restarts titer (`Watchdog timeout` in the journal) |
 | `User=titer` | titer starts as its user (no `user` directive needed) |
 | `AmbientCapabilities=` | ports below 1024; tproxy, `keep_client_ip`, quic and `mark` add CAP_NET_ADMIN, `dev` CAP_NET_RAW (drop-in below) |
 | `RuntimeDirectory=`, `StateDirectory=`, `LogsDirectory=` | /run/titer (pid file, admin socket), /var/lib/titer (lists), /var/log/titer (access log), owned by titer, the only writable paths |
-| `ProtectSystem=strict` ... `SystemCallFilter=` | the sandbox: /etc/titer read-only, no devices, no kernel tunables, the system-service calls only (titer's own filter is narrower; both apply) |
+| `ProtectSystem=strict` ... `SystemCallFilter=` | the sandbox: /etc/titer read-only, no devices, no kernel tunables, the system-service calls and Landlock's and `seccomp` (named one by one: systemd before 254, that of Debian 12 and EL9, ignores the group `@sandbox` that holds them; without them titer could not set its file system rules) only (titer's own filter is narrower; both apply) |
+| `RestrictAddressFamilies=` | sockets of IPv4, IPv6, Unix and netlink only; netlink for the NFLOG group of `firewall_forward deny`, from which the drops are counted and every refused flow is logged (chapter 6; without `AF_NETLINK`, as in the units of revision 42 and earlier, `forward_drops.reason` is `sandbox`). The family is allowed always, not only with `deny`: a unit's settings are fixed at its start, before `titer system apply` reads titer.conf, and what a netlink socket may change is bounded by `CapabilityBoundingSet=` (without CAP_NET_ADMIN only reads, such as the routing table, which /proc shows anyway) |
 
 **Capabilities for tproxy, quic, `mark` and `dev`**, a drop-in (`systemctl edit titer` writes it), only on a machine that uses one of these (CAP_NET_ADMIN lets titer change the network configuration; `dev` needs CAP_NET_RAW instead, named the same way):
 
@@ -228,7 +235,7 @@ That is a defect of titer (a call missing from its list; the number and the arch
 | capabilities | only CAP_NET_BIND_SERVICE by default; CAP_NET_ADMIN only for tproxy, `keep_client_ip`, quic listeners and `mark` rules, CAP_NET_RAW only for `dev` rules (`CapEff` in `/proc/PID/status`) | this chapter, "Files" |
 | seccomp | `titer[info]: seccomp: system call filter in place` at the start, `Seccomp: 2` in `/proc/PID/status` | this chapter, "Checks" |
 | Landlock | `titer[info]: landlock: file system access restricted to N directories`; a kernel without it logs a warning (`cat /sys/kernel/security/lsm`) | this chapter, "Checks" |
-| open files | titer raises its open-file limit to about 6 descriptors per `max_connections` (8 with quic listeners), up to the hard limit; below that it warns at the start: `open-file limit N is low for max_connections M (needs about K)`. systemd's default hard limit is 524288; a higher one is `LimitNOFILE=` in a drop-in | chapter 25 |
+| open files | titer raises its open-file limit to about 6 descriptors per `max_connections` (8 with quic listeners), up to the hard limit; below that it warns at the start: `open-file limit N is low for max_connections M (needs about K)`. The shipped units set `LimitNOFILE=1024:1048576` (the OpenRC script `TITER_NOFILE`, default 1048576), above the 525888 the default 65536 needs with quic and dns listeners and 4 workers; systemd's own default hard limit, 524288, is below that. A higher one is `LimitNOFILE=` in a drop-in | chapter 25 |
 | inotify | one inotify instance per titer process, one watch per directory of a rule file or list; `fs.inotify.max_user_instances` (512 per user on the test machine, Ubuntu 24.04) is far above what a few instances need | chapter 13 |
 | admin endpoint | off in the packaged titer.conf (`titerctl` uses the control socket); when on, `admin` with `admin_users`, on loopback too (every local user reaches loopback) or on a management address; never reachable by proxy clients: a proxy listener on a LAN address with the admin endpoint on loopback needs a `dst` rule that denies loopback destinations (below) | chapters 17, 18 |
 | open proxy | a proxy or socks listener on a public address (or all addresses) does not start without `proxy_users` unless `open_proxy yes`; on a LAN address titer starts without logins, so `proxy_users` is set there as well when not everyone on the LAN may use it | chapter 4 |
@@ -298,6 +305,8 @@ An alert on restarts: `resets(titer_uptime_seconds[1h]) > 0` counts the times th
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| the LAN's web connections fail while titer restarts, or for good after titer failed (`systemctl status titer`: failed, start limit hit) | the table `inet titer` stays across a restart and a crash, and while titer is failed (titer-system.service still active), so the redirected connections find no listener until titer is back | the cause in `journalctl -u titer`, then `systemctl start titer`; to let the clients go directly meanwhile, `systemctl stop titer` (titer-system.service takes the table back) |
+| `systemctl stop titer` leaves the table `inet titer` loaded | titer-system.service is not active (`systemctl is-active titer-system.service`): titer.service started before an upgrade from a version without it, and the upgrade's `systemctl start titer-system.service` failed (the package's message names it) | `systemctl start titer-system.service` once, or `titerctl undo` as root |
 | `seccomp: system call N is not allowed` in the journal, titer stopped | a system call titer's filter misses | a report with N and the architecture; meanwhile `seccomp log` and a restart |
 | `not reloaded ... Permission denied (titer.conf(5) landlock: outside the file system rules ...)` | a rules file or list in a directory new since the start | `systemctl restart titer`, or the file beneath a directory titer.conf named at the start |
 | `not reloaded ...: Permission denied` without `landlock` | titer's user may not read the file or a directory on the way | `chmod`/`chgrp` so that titer's user reads it |
@@ -309,7 +318,9 @@ An alert on restarts: `resets(titer_uptime_seconds[1h]) > 0` counts the times th
 | a file titer should write in /srv fails with `Read-only file system` | the unit's `ProtectSystem=strict` | `ReadWritePaths=/srv/...` in a drop-in |
 | `accept: Too many open files; new connections wait (at most one such line a second)` | accept failing for want of descriptors or memory: the listener pauses 100 ms and tries again (`ulimit -n` of the service, `titer_connections_active` against `max_connections` show which) | `LimitNOFILE=` in a drop-in, or a smaller `max_connections` |
 | `socket: Too many open files (at most one such line a second; N more since the last one)`, the same with `pipe2:` | connections accepted that found no descriptor left for their upstream socket or their pipes: each fails (`error` in the access log); one line a second at most per worker, which counts the failures since the line before; once the failures stop, the last count follows within two seconds as `socket failed N more times since the last line (Too many open files)` | as for the `accept:` line above |
-| `landlock: this kernel has no Landlock` | a kernel before 5.13, or `landlock` not in `lsm=` | a kernel with it, or accepted as a warning |
+| `landlock: this kernel has no Landlock` | a kernel before 5.13 | a kernel with it, or accepted as a warning |
+| `landlock: this kernel has Landlock turned off` | `landlock` not in the kernel's `lsm=` (`cat /sys/kernel/security/lsm`) | `lsm=` with landlock on the kernel's command line, or accepted as a warning |
+| `landlock: a system call filter refuses Landlock's calls` | a unit of revision 6 or earlier: its `SystemCallFilter=@system-service` lacks Landlock's calls; or an earlier unit of revision 7 or later that names the group (`SystemCallFilter=@system-service @sandbox`) under systemd before 254 (Debian 12, EL9: `systemd-analyze verify` prints `Unknown system call group, ignoring: @sandbox`); or a container's seccomp profile | the unit of the package (`systemctl cat titer`: `SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp`), a drop-in of one's own updated alike, `systemctl daemon-reload`, a restart |
 | the start fails at `titer system apply` (`ExecStartPre=`) | the firewall cannot be loaded: nft missing, a policy rule or routing table of another program in the way | `journalctl -u titer`; `titer system show -c /etc/titer/titer.conf`; chapters 6 and 7 |
 | `titer system apply: ... the file belongs to root, its directory /etc/titer to titer: not read` | titer.conf of root's in /etc/titer of titer's user (a partial `chown`): in a directory root may not trust only the directory owner's file is read, firewall directives or not | `ls -ld /etc/titer /etc/titer/titer.conf` shows the owners; one owner for both: `chown root:titer` on both, or `chown titer:` on both (chapter 18) |
 | `titer system ...: ... refused (it is not titer's journal)` | /var/lib/titer/changes.json is not root's, is writable by others, is a link or names something titer never changes | the file examined and removed as root; what it names undone by hand |

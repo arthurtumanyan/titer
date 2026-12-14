@@ -319,8 +319,9 @@ check("http smuggling form: refused, server never sees it", r.stdout.strip() == 
 
 # hellos titer cannot read are refused, not decided without a name: the server could still
 # read the name, and rules on names would be bypassed (an incomplete TLS hello, one with more
-# extensions than titer reads, an HTTP head unfinished within hello_timeout, a target and a
-# Host naming different hosts)
+# extensions than titer reads, an alert record before a hello, an HTTP head or method unfinished
+# within hello_timeout, a target and a Host naming different hosts, requests that servers read
+# but titer does not: an empty line first, a method in lower case or with '_')
 UNREAD = r"""
 import socket, struct, sys, time
 def hello(n_ext):
@@ -334,7 +335,12 @@ cases = {"half": (8002, bytes([22, 3, 1, 1, 0, 1, 0, 0]), False),
          "halffin": (8002, bytes([22, 3, 1, 1, 0, 1, 0, 0]), True),
          "nottls": (8002, b"\x16\x00" + bytes(10), False),
          "head": (80, b"GET / HTTP/1.1\r\nHost: a.origin.test\r\n", False),
-         "differs": (80, b"GET http://a.origin.test/ HTTP/1.1\r\nHost: b.origin.test\r\n\r\n", False)}
+         "differs": (80, b"GET http://a.origin.test/ HTTP/1.1\r\nHost: b.origin.test\r\n\r\n", False),
+         "alert": (8002, bytes([21, 3, 1, 0, 2, 1, 90]) + hello(1), False),
+         "method": (80, b"GE", False),
+         "crlf": (80, b"\r\nGET / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
+         "lower": (80, b"get / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
+         "odd": (80, b"GET_X / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False)}
 for k, (port, data, fin) in cases.items():
     s = socket.create_connection(("10.2.0.2", port), timeout=10)
     s.sendall(data)
@@ -362,12 +368,19 @@ check("unreadable hello: an HTTP head unfinished within hello_timeout is closed,
       "head" in res and res["head"][1] == "b''" and 1.8 <= res["head"][0] <= 3.0, r.stdout + r.stderr)
 check("unreadable hello: an absolute-form target with another Host is refused at once",
       "differs" in res and res["differs"][1] == "b''" and res["differs"][0] < 1.0, r.stdout + r.stderr)
+check("unreadable hello: an alert record before the ClientHello is refused at once",
+      "alert" in res and res["alert"][1] == "b''" and res["alert"][0] < 1.0, r.stdout + r.stderr)
+check("unreadable hello: an HTTP method unfinished within hello_timeout is closed, not forwarded",
+      "method" in res and res["method"][1] == "b''" and 1.8 <= res["method"][0] <= 3.0, r.stdout + r.stderr)
+for k in ("crlf", "lower", "odd"):
+    check(f"unreadable hello: an HTTP request servers read but titer does not ({k}) is refused at once",
+          k in res and res[k][1] == "b''" and res[k][0] < 1.0, r.stdout + r.stderr)
 check("unreadable hello: the servers saw only the two passed on (8 and 12 bytes), none of the refused ones",
       sorted((x.get("port"), x.get("received")) for x in server_log()[before:]) == [(8002, 8), (8002, 12)],
       server_log()[before:])
 alog = open(os.path.join(work, "access.log")).read()
-check("unreadable hello: logged as bad-hello (4) and malformed-http (1)",
-      alog.count(" bad-hello ") >= 4 and alog.count(" malformed-http ") >= 2, alog[-1500:])
+check("unreadable hello: logged as bad-hello and malformed-http",
+      alog.count(" bad-hello ") >= 6 and alog.count(" malformed-http ") >= 5, alog[-1500:])
 
 # data that is neither TLS nor an HTTP request line (a lowercase first byte, as in many text
 # protocols) is decided at once, not held until hello_timeout

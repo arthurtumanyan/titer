@@ -9,7 +9,8 @@
 
 /* every result of docs/MONITORING.md "Access log"; anything else counts as "other" */
 static const char *const RESULTS[] = {
-    "ok", "denied", "client-closed", "client-reset", "upstream-reset", "connect-failed", "connect-timeout",
+    "ok", "denied", "client-closed", "client-reset", "upstream-reset", "client-gone", "upstream-gone",
+    "connect-failed", "connect-timeout",
     "via-failed", "idle-timeout", "malformed-http", "bad-hello", "bad-proxy-header", "loop", "no-destination",
     "no-upstream", "resolve-failed", "resolve-timeout", "shutdown", "drained", "killed", "error",
     "bad-request", "auth-required", "user-feature", "user-revoked",

@@ -18,6 +18,8 @@ typedef struct {
 
 void sbuf_init(sbuf *b, size_t max);
 void sbuf_free(sbuf *b);
+/* sbuf_free with the bytes overwritten first: for an answer that may hold a secret (a new token, a session). */
+void sbuf_free_wipe(sbuf *b);
 void sbuf_add(sbuf *b, const char *s, size_t n);
 void sbuf_printf(sbuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* s as the inside of a JSON string ("..." added by the caller): ", \ and control bytes escaped */

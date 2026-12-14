@@ -165,7 +165,7 @@ A board with a 64-bit system takes the arm64 or aarch64 package of its distribut
 | Alpine (aarch64) | `titer-VERSION-r0.aarch64.apk` of a release |
 | OpenWrt on an ARM router | the feed of a release (section "OpenWrt") for the aarch64 (mediatek-filogic) and armv7 (armsr-armv7) packages |
 
-The deb needs libc6 2.38 or later, so Raspberry Pi OS of Debian 12 (bookworm) and 32-bit Raspberry Pi OS (armhf) have no published package: there titer is built from the source tree (`make && make install`, docs/DEVELOPER.md; a C compiler and make are all it needs). A Raspberry Pi 3, 4, 5 or Zero 2 W runs a 64-bit system.
+The deb needs libc6 2.38 or later, so Raspberry Pi OS of Debian 12 (bookworm) and 32-bit Raspberry Pi OS (armhf) have no published package: there titer is built from the source tree (`make && make install`, docs/DEVELOPER.md; a compiler (gcc or clang) and make are all it needs). A Raspberry Pi 3, 4, 5 or Zero 2 W runs a 64-bit system.
 
 Tested on a board with an Allwinner H618 (aarch64, Linux 6.12 of Armbian) on 2026-12-01, in containers of `debian:13`: the arm64 deb of the release 1.0.0 installs, `titer -V` names the full feature set, `titer -t` accepts the shipped configuration, titer runs in the foreground with an HTTP proxy listener and passes a request with curl, and the package is purged; in a privileged container with a network namespace of its own on the board's kernel, `titer system apply` of a transparent configuration with `firewall yes` loads the table `inet titer`, and `titer system undo`, the package's removal and its purge leave `nft list ruleset`, the policy rules, the routes and the forwarding sysctls as they were. On that kernel titer 1.0.0 refused `forwarding yes` (`titer system apply: sysctl net.ipv6.conf.all.forwarding=1: No such file or directory`): the kernel took the number of `1\n` and left the newline, which 1.0.0 counted as a failed write. Later versions write the number alone and read the key back (CHANGELOG.md); with 1.0.0, `forwarding ipv4` avoids it where IPv6 is not routed.
 
@@ -181,14 +181,14 @@ rc-service titer start
 
 The files of a release name the architecture (section "Getting the packages"): `apk add --allow-untrusted ./titer-1.0.0-r0.x86_64.apk ./titer-openrc-1.0.0-r0.x86_64.apk ./titer-doc-1.0.0-r0.x86_64.apk`.
 
-The OpenRC script (`/etc/init.d/titer`) checks the configuration before every start and reload, creates the directories above, and starts titer with `start-stop-daemon` as the user `titer` with the ambient capability `cap_net_bind_service` only and no_new_privs; titer stays in the foreground and writes its own pid file, which a binary upgrade rewrites with the new process, so the script follows the upgrade. titer's own messages (stderr) go to syslog through `logger` (tag `titer`), the access log of the shipped configuration to syslog as well (`/var/log/messages` with busybox syslogd, which the script starts first when it is in a runlevel). Commands:
+The OpenRC script (`/etc/init.d/titer`) checks the configuration before every start and reload, as the user of `TITER_USER` whom titer runs as (so the files of that user that titer.conf names, such as a key, pass as they do for the service), creates the directories above, and starts titer with `start-stop-daemon` as the user `titer` with the ambient capability `cap_net_bind_service` only and no_new_privs; titer stays in the foreground and writes its own pid file, which a binary upgrade rewrites with the new process, so the script follows the upgrade. titer's own messages (stderr) go to syslog through `logger` (tag `titer`), the access log of the shipped configuration to syslog as well (`/var/log/messages` with busybox syslogd, which the script starts first when it is in a runlevel). Commands:
 
 | Command | What |
 |---|---|
 | `rc-service titer start`, `stop`, `restart`, `status` | as for every OpenRC service; a stop sends SIGTERM (titer closes its listeners and connections and ends) and SIGKILL after 60 s; `titerctl drain` instead ends titer once its connections have finished |
 | `rc-service titer reload` | `titer -t`, then `titerctl reload`: configuration and rules again, the process stays; it returns once titer has applied them and fails when titer refused them (SIGHUP, which does not wait, where titer.conf has no `admin_socket`) |
 | `rc-service titer upgrade` | SIGUSR2: the new binary takes over the listening sockets, no connection is dropped; waits up to 30 s for the new process |
-| `rc-service titer checkconfig` | `titer -t -c /etc/titer/titer.conf` |
+| `rc-service titer checkconfig` | `titer -t -c /etc/titer/titer.conf` as the user of `TITER_USER` |
 
 `titer-openrc` needs `titer-bin`, which `titer` provides, so apk removes it (its pre-deinstall script stops the service) before the program: `apk del titer` removes `titer-openrc` and `titer-doc` with it where apk added them for `titer` (`openrc` and `docs` installed), and keeps both packages where `titer-openrc` was added by name (apk names the dependency then). A titer that the pid file `/run/titer/titer.pid` names and that OpenRC does not run (started by hand) ends once the apk transaction that removed the package is over (SIGTERM, up to 60 s for its connections).
 
@@ -256,7 +256,7 @@ The procd script checks the configuration (`titer -t`) before every start and re
 
 | Command | What |
 |---|---|
-| `/etc/init.d/titer start`, `stop`, `restart`, `enable`, `disable` | as for every OpenWrt service; a stop sends SIGTERM and SIGKILL after `term_timeout` seconds |
+| `/etc/init.d/titer start`, `stop`, `restart`, `enable`, `disable` | as for every OpenWrt service; a start waits for titer at most `start_wait` seconds and fails, the changes of `titer system apply` taken back, when titer is not ready by then; a stop sends SIGTERM and SIGKILL after `term_timeout` seconds and takes those changes back, also of a titer that crashed, unless another titer of the same titer.conf runs (one started by hand) |
 | `/etc/init.d/titer reload` | `titer -t`, the redirect set up again from `/etc/config/titer`, then `titerctl reload` (SIGHUP for the variants without titerctl and a configuration without `admin_socket`): configuration and rules again, the process stays; a configuration with errors is refused (logged) and the running titer is left as it is |
 | `uci commit titer && reload_config` | the same reload after a change of `/etc/config/titer` |
 
@@ -270,6 +270,7 @@ The procd script checks the configuration (`titer -t`) before every start and re
 | `redirect_iface` | `br-lan` | the interface of the clients |
 | `redirect_port` | `8443` | the port of the transparent listener in titer.conf |
 | `term_timeout` | `30` | seconds titer gets to end on stop |
+| `start_wait` | `30` | seconds a start waits for titer to be ready (its `pid_file` names procd's instance; without `pid_file`, `titerctl status` reaches it at the `admin_socket`); titer not ready by then (a listener it cannot open, so that it ends at each respawn) is a failed start: the instance is deleted, the changes of `titer system apply` are taken back and the start fails. `0`, or a titer.conf with neither `pid_file` nor `admin_socket`: the start is not waited for |
 
 With the redirect on, every LAN client's HTTP and HTTPS connection goes through titer's rules without settings on the clients (handbook chapter 6 shows the same with a plain nftables script):
 
@@ -450,16 +451,16 @@ An upgrade keeps changed files of `/etc/titer-monitoring` (dpkg conffiles, `%con
 
 ## Upgrades
 
-An upgrade of the package keeps the service running: the package tells the running titer to start the new binary (SIGUSR2, docs/ADMIN.md "Binary upgrade and configuration changes without dropped connections"; on Alpine the post-upgrade script runs `rc-service titer upgrade`). The new process takes over the listening sockets and the old one ends when its connections have; no connection is refused or cut, and neither systemd nor OpenRC restarts the service. Running instances of `titer@.service` are handed the new binary the same way, and removal stops them. A changed `/etc/titer/titer.conf` or `rules.conf` is kept (RPM writes the new default next to it as `.rpmnew`, dpkg asks or keeps the old one, apk writes `.apk-new`). OpenWrt is the exception: there an upgrade restarts titer (section "OpenWrt").
+An upgrade of the package keeps the service running: the package tells the running titer to start the new binary (SIGUSR2, docs/ADMIN.md "Binary upgrade and configuration changes without dropped connections"; on Alpine the post-upgrade script runs `rc-service titer upgrade`). The new process takes over the listening sockets and the old one ends when its connections have; no connection is refused or cut, and neither systemd nor OpenRC restarts the service. Running instances of `titer@.service` are handed the new binary the same way, and removal stops them. Under systemd a unit started from other unit files than those installed now (the package changed the unit or a drop-in, or the start predates the record of its files in `/run/titer-unit`) is restarted instead (`systemctl try-restart`), since systemd applies a unit's sandbox, capabilities and limits only at a start; a configuration the new binary refuses keeps the running titer (handbook chapter 16, "A changed unit"; RPM: from upgrades away from a version with this rule). A changed `/etc/titer/titer.conf` or `rules.conf` is kept (RPM writes the new default next to it as `.rpmnew`, dpkg asks or keeps the old one, apk writes `.apk-new`). OpenWrt is the exception: there an upgrade restarts titer (section "OpenWrt").
 
 ## Removal
 
 | | Fedora | Debian, Ubuntu | Alpine |
 |---|---|---|---|
 | purge | (none) | `apt purge titer`: also the package's files in `/etc/titer`, `/var/lib/titer` and `/var/log/titer`; files made in `/etc/titer` by hand (such as `NAME.conf` of an instance) are kept | (none) |
-| remove | `dnf remove titer`: service stopped, program and units removed; changed configuration files are kept as `.rpmsave` | `apt remove titer`: service stopped, program and units removed, `/etc/titer` kept; `apt remove titer-doc` for the documentation | `apk del titer titer-openrc titer-doc`: service stopped, program and script removed; changed configuration files kept, unchanged ones removed |
+| remove | `dnf remove titer`: service stopped, program and units removed, `/var/lib/titer` and `/var/log/titer` removed; changed configuration files are kept as `.rpmsave` | `apt remove titer`: service stopped, program and units removed, `/etc/titer` kept; `apt remove titer-doc` for the documentation | `apk del titer titer-openrc titer-doc`: service stopped, program and script removed, `/var/lib/titer` and `/var/log/titer` removed once the apk transaction is over; changed configuration files kept, unchanged ones removed |
 
-OpenWrt: `opkg remove titer` (24.10) or `apk del titer` (25.12) stops titer and removes the program and the script; changed configuration files are kept, unchanged ones removed.
+OpenWrt: `opkg remove titer` (24.10) or `apk del titer` (25.12) stops titer and removes the program, the script, `/var/lib/titer`, `/var/log/titer` and the package's directories once empty; changed configuration files are kept, unchanged ones removed. An upgrade keeps all of it.
 
 Every removal also takes back the system changes titer recorded in /var/lib/titer/changes.json (`titer system undo`, titer(8) "SYSTEM CHANGES"): the nftables table `inet titer` and the policy routing of `firewall yes`, forwarding to its value before. The journal itself goes with the purge (Debian, Ubuntu) or with the removal (Fedora; Alpine and OpenWrt: once it is empty). `titerctl changes` lists them beforehand.
 

@@ -1,0 +1,24 @@
+# The system changes of titer.service (titer(8) "SYSTEM CHANGES"): this unit is started with titer.service
+# (Wants= there) and stopped with it (PartOf=), before it (After=: a stop runs in the reverse order, so that
+# systemctl stop titer returns once the changes are taken back). titer.service makes the changes (ExecStartPre=,
+# ExecReload=); this unit takes them back. A stop job of titer.service reaches this unit even when titer.service
+# has already failed (the start limit) or waits for its next start (Restart=, RestartSec=), states in which
+# systemd runs none of titer.service's own stop commands. A restart of titer.service, by systemctl or by Restart=
+# after a crash, reaches it as a restart job: the table inet titer stays, so that no connection passes outside
+# titer in the gap. The job of this unit is read with systemctl list-jobs while ExecStop runs: "stop" (systemctl
+# stop or disable --now of titer.service, the shutdown, the removal of the package) or "restart".
+# Not enabled on its own; local changes go into a drop-in (systemctl edit titer-system).
+[Unit]
+Description=titer system changes
+Documentation=man:titer(8)
+# no start limit of its own: each restart of titer (a crash loop too, which titer's own start limit ends)
+# restarts this unit, and a unit stopped by its start limit would leave the table behind at titer's stop
+StartLimitIntervalSec=0
+PartOf=titer.service
+After=titer.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c 'case " $$(systemctl list-jobs --plain --no-legend %n) " in *" stop "*) exec /usr/sbin/titer system undo --stop -c /etc/titer/titer.conf ;; esac'

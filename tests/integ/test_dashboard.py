@@ -6,7 +6,8 @@ Prometheus scraping its admin endpoint every second with a login, Grafana provis
 packaging/monitoring (the data source pointed at this Prometheus), and traffic of every kind the dashboard
 shows: HTTP proxy requests, denied hosts (some denied once before the dashboard's range begins), a
 refused loop, an upstream list with an address that is down, QUIC datagrams, DNS queries (blocked and
-forwarded to a server that is not there), deny events, accounting pushes to Redis and a failed admin login.
+forwarded to a server that is not there), deny events, accounting pushes to Redis, a failed admin login and
+forwarded traffic past titer dropped by firewall_forward deny (drop messages lost while titer is stopped).
 
 Every panel of the dashboard is then read through Grafana's query API (/api/ds/query, as the browser
 does) for the time since the traffic began, and compared with titer's own /metrics:
@@ -24,7 +25,7 @@ Prometheus and Grafana: the binaries of the images packaging/monitoring uses, ex
 usage: tests/integ/test_dashboard.py [path/to/titer]     (exit 77 = skipped)
 proves: F-DASHBOARD F-LOG-METRICS
 """
-import atexit, base64, json, os, re, shutil, socket, ssl, struct, subprocess, sys, tempfile, time
+import atexit, base64, json, math, os, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,7 +42,7 @@ TITER = os.path.abspath(args[0] if args else os.path.join(ROOT, "titer"))
 MON = os.environ.get("TITER_MONITORING_DIR") or os.path.expanduser("~/.cache/titer/monitoring")
 PROM, GRAFANA = os.path.join(MON, "prometheus"), os.path.join(MON, "grafana")
 FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split("features:", 1)[-1].split()
-NEED = ("dns", "quic", "httpproxy", "socks", "balance", "account", "events", "admin")
+NEED = ("dns", "quic", "httpproxy", "socks", "balance", "account", "events", "admin", "firewall")
 if any(f not in FEATURES for f in NEED):
     print("SKIP: titer was built without " + ", ".join(f for f in NEED if f not in FEATURES))
     sys.exit(77)
@@ -134,11 +135,28 @@ open(P("titer.conf"), "w").write(
     f"admin 127.0.0.1:9681\nadmin_users {P('admin.users')}\naccount_max 1000\n"
     f"account_redis redis://:{RPW}@10.2.0.2:6379/2/titer:acct\naccount_interval 1s\nevents unix:{EVSOCK}\n"
     "hello_timeout 1s\n")
+# firewall_forward deny: forwarded traffic of the client that titer does not take is dropped and counted (the panel
+# "Forwarded traffic dropped"); the client sends nothing else past the router
+open(P("titer.conf"), "a").write("firewall yes\nfirewall_forward deny\nfirewall_interfaces c0\n")
 r = subprocess.run([TITER, "-t", "-c", P("titer.conf")], capture_output=True, text=True)
 check("the test's configuration passes titer -t", r.returncode == 0, r.stdout + r.stderr)
+# the table titer system show prints for it, loaded as it stands (titer system apply itself, with its routes and
+# its journal: tests/integ/test_fw_forward.py)
+r = subprocess.run([TITER, "system", "show", "-c", P("titer.conf")], capture_output=True, text=True)
+_m = re.search(r"^nft -f - <<'EOF'\n(.*?)^EOF$", r.stdout, re.S | re.M)
+_n = subprocess.run(["nft", "-f", "-"], input=_m.group(1), capture_output=True, text=True) if _m else None
+check("the table of firewall_forward deny (titer system show) is loaded", _n is not None and _n.returncode == 0,
+      (r.stdout + r.stderr)[-1500:] + (_n.stderr if _n else ""))
 titer = lab.start(None, TITER, "-c", P("titer.conf"), stderr=open(P("titer.err"), "w"))
-netlab.wait_port(None, "10.1.0.1", 3910)
+try:
+    netlab.wait_port(None, "10.1.0.1", 3910)
+except RuntimeError:
+    check("titer starts", False, open(P("titer.err"), errors="replace").read()[-2000:])
+    raise
 AUTH = "Basic " + base64.b64encode(f"prometheus:{APW}".encode()).decode()
+check("titer binds the NFLOG group of the drops of firewall_forward deny",
+      wait_for(lambda: "the drops are counted" in open(P("titer.err"), errors="replace").read(), 10),
+      open(P("titer.err"), errors="replace").read()[-1500:])
 
 
 def titer_metrics():
@@ -179,8 +197,11 @@ ds = open(os.path.join(ROOT, "packaging/monitoring/grafana/provisioning/datasour
 check("the provisioned data source is the Prometheus of packaging/monitoring", "url: http://127.0.0.1:9090" in ds, ds)
 open(P("gprov/datasources/prometheus.yml"), "w").write(ds.replace("127.0.0.1:9090", "127.0.0.1:9690"))
 dp = open(os.path.join(ROOT, "packaging/monitoring/grafana/provisioning/dashboards/titer.yml")).read()
-open(P("gprov/dashboards/titer.yml"), "w").write(
-    dp.replace("/var/lib/grafana/dashboards", os.path.join(ROOT, "packaging/monitoring/grafana/dashboards")))
+# titer.json alone, as a package installs it: the directory of the tree also holds titer-free.json with the same
+# uid, and Grafana took either of the two (the free one on some checkouts: its panels only were checked)
+os.makedirs(P("dashboards"))
+shutil.copyfile(os.path.join(ROOT, "packaging/monitoring/grafana/dashboards/titer.json"), P("dashboards/titer.json"))
+open(P("gprov/dashboards/titer.yml"), "w").write(dp.replace("/var/lib/grafana/dashboards", P("dashboards")))
 GPW = "grafana-pw"
 genv = dict(os.environ, GF_PATHS_DATA=P("gdata"), GF_PATHS_PROVISIONING=P("gprov"), GF_PATHS_LOGS=work,
             GF_SERVER_HTTP_ADDR="127.0.0.1", GF_SERVER_HTTP_PORT="3690", GF_SECURITY_ADMIN_PASSWORD=GPW,
@@ -209,7 +230,9 @@ def prom(expr):
 
 
 dash = wait_for(lambda: grafana("/api/dashboards/uid/titer"), 90, 0.5)
-check("Grafana provisions the titer dashboard from packaging/monitoring", dash and dash["dashboard"]["uid"] == "titer",
+WANT_PANELS = len(json.load(open(P("dashboards/titer.json")))["panels"])
+check("Grafana provisions the titer dashboard from packaging/monitoring (titer.json, all %d panels)" % WANT_PANELS,
+      dash and dash["dashboard"]["uid"] == "titer" and len(dash["dashboard"]["panels"]) == WANT_PANELS,
       open(P("grafana.out")).read()[-2000:])
 check("Prometheus scrapes titer's /metrics with the login", wait_for(lambda: prom('up{job="titer"} == 1'), 30),
       open(P("prom.log")).read()[-1500:])
@@ -253,6 +276,47 @@ T0 = time.time()
 time.sleep(1)
 
 # ---- traffic -----------------------------------------------------------------------------------------
+# past titer (firewall_forward deny): a TCP connection to 10.2.0.2:8081 (reset) and datagrams to 10.2.0.2:9, counted
+# per protocol and port; then datagrams of 512 bytes for 15 s while titer is stopped (SIGSTOP): the messages of some
+# 16000 drops (the log rule's burst of 1000 and 1000 a second; 128 bytes of each packet copied, the kernel batching
+# them) overflow its NFLOG socket (2 MiB, which held 7000 of them in a trial) and the kernel drops the rest, which
+# titer counts once it reads again (titer_forward_drop_log_lost_total)
+FWD = r'''
+import socket, sys, time
+try:
+    socket.create_connection(("10.2.0.2", 8081), timeout=3).close()
+except OSError:
+    pass
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+end = time.monotonic() + float(sys.argv[1])
+n = 0
+while n < 3 or time.monotonic() < end:
+    try:
+        u.sendto(b"past titer".ljust(512, b"."), ("10.2.0.2", 9))
+    except OSError:
+        pass
+    n += 1
+    time.sleep(0.0002)
+'''
+lab.client.run(sys.executable, "-I", "-c", FWD, "0", check=False)
+os.kill(titer.pid, signal.SIGSTOP)
+try:
+    lab.client.run(sys.executable, "-I", "-c", FWD, "15", check=False, timeout=40)
+finally:
+    os.kill(titer.pid, signal.SIGCONT)
+
+
+def fw_counted():
+    """titer's drops of firewall_forward deny: (tcp/8081, udp/9, lost)"""
+    m = titer_metrics() or {}
+    n = lambda f, **lb: sum(v for x, v in m.get(f) or [] if all(x.get(k) == y for k, y in lb.items()))  # noqa: E731
+    return (n("titer_forward_dropped_total", proto="tcp", port="8081"), n("titer_forward_dropped_total", proto="udp",
+            port="9"), n("titer_forward_drop_log_lost_total"))
+
+
+_fw = wait_for(lambda: (c := fw_counted())[0] >= 1 and c[1] >= 3 and c[2] >= 1 and c, 15, 0.5)
+check("drops past titer counted per port (tcp/8081, udp/9) and the messages the kernel dropped while titer was stopped",
+      _fw, fw_counted())
 for _ in range(3):
     curl("-x", PXL, "http://10.2.0.2/hello")         # allowed, bytes for host 10.2.0.2
 curl("-x", PXL, "http://denied.test/")
@@ -323,11 +387,11 @@ time.sleep(1.2)                                 # accounting takes an open conne
 tun.sendall(b"y")
 time.sleep(0.3)
 m2 = metrics_settled()
-# a CONNECT to an address whose bytes are neither TLS nor HTTP names no host: its row is "(none)", while it
-# lasts and when it ends (the name is fixed when the connection is decided, before any byte is relayed)
-hb = by_legend(m2, "titer_host_up_bytes_total", {"host": ("=", "(none)")}, "x").get("x", 0) - \
-    by_legend(m0, "titer_host_up_bytes_total", {"host": ("=", "(none)")}, "x").get("x", 0)
-check("the host's bytes are counted while its connection is open (accounting once a second)", hb >= 262144,
+# a CONNECT to an address whose bytes are neither TLS nor HTTP names no host: its row is that address (10.2.0.2),
+# while it lasts and when it ends (the row is fixed when the connection first counts)
+hb = by_legend(m2, "titer_host_up_bytes_total", {"host": ("=", "10.2.0.2")}, "x").get("x", 0) - \
+    by_legend(m0, "titer_host_up_bytes_total", {"host": ("=", "10.2.0.2")}, "x").get("x", 0)
+check("the host's bytes are counted while its connection is open (the accounting of an open connection)", hb >= 262144,
       (hb, (m2 or {}).get("titer_host_up_bytes_total")))
 events = 0
 while True:
@@ -400,7 +464,21 @@ for p in panels:
                 before = {h: before.get(h, 0) + before2.get(h, 0) for h in set(before) | set(before2)}
             want = {h: v - before.get(h, 0) for h, v in now.items() if v - before.get(h, 0) > 0}
             have = {n: round(v[-1]) for n, v in got.items() if v}
-            if have != {h: round(v) for h, v in want.items()}:
+            want = {h: round(v) for h, v in want.items()}
+            # a series that existed before the range and grew in it is shown as increase(), which Prometheus
+            # extrapolates to the range's edges (up to half a scrape interval each, never less than the samples'
+            # difference): up to 5 % more, rounded; a series new in the range is shown with its whole value, exactly
+            grown = {h for h in want if h in before}
+            same = lambda h, v: (want.get(h) == v or (h in grown and want.get(h) is not None and  # noqa: E731
+                                                       want[h] <= v <= math.ceil(want[h] * 1.05)))
+            k = int(re.match(r"topk\((\d+),", e).group(1)) if e.startswith("topk(") else len(want)
+            if len(want) > k:                   # topk: the k largest; of those tied with the k-th any may be shown
+                kth = sorted(want.values(), reverse=True)[k - 1]
+                ok = (len(have) == k and all(same(h, v) for h, v in have.items())
+                      and all(h in have for h, v in want.items() if v > kth))
+            else:
+                ok = set(have) == set(want) and all(same(h, v) for h, v in have.items())
+            if not ok:
                 problems.append(f"shown {have}, titer counted {want}")
             if not want:
                 problems.append("titer counted nothing for this panel: the test does not exercise it")
@@ -420,6 +498,9 @@ for p in panels:
                     problems.append(f"{t['refId']} {fam}: no series is 1 in titer")
             have = {n: v[-1] for n, v in got.items() if v}
             tol = 30 if fam == "titer_uptime_seconds" else 0
+            if re.match(r"^\(\w+ - time\(\)\) / 86400\b", e):   # days left: the panel's arithmetic, at the range's end
+                want = {k: (v - T1) / 86400 for k, v in want.items()}
+                tol = 60 / 86400
             if p["type"] == "stat" and fam == "titer_build_info":
                 ok = set(have) == set(want)
             else:

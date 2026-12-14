@@ -21,7 +21,7 @@ import subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 REDIS_IMAGE = "redis:7.4.12-alpine"
-RIAK_IMAGE = "titer-test-riak:2.2.3"
+RIAK_IMAGE = os.environ.get("TITER_RIAK_IMAGE", "titer-test-riak:2.2.3")   # titer-test-riak:3.x: Riak KV 3.2.6
 
 argv = sys.argv[1:]
 TITER = os.path.abspath(argv[0] if argv else os.path.join(ROOT, "titer"))
@@ -240,11 +240,22 @@ set_users()
 admin = Resp(RP, None, PW)
 # a bucket type of Riak 2.x has allow_mult=true unless made without: a second PUT without the vclock would
 # make siblings (titer refuses them, and keeps its last copy)
+# (Riak 2.x: riak-admin; Riak 3.x: riak admin, its riak-admin finds no node. A type is activated once it has spread
+# over the ring: activate is tried until the status says active)
+RIAK_ADMIN = ["riak-admin"] if "Usage: riak" in docker("exec", RIAK, "riak", "admin", "bucket-type", "list",
+                                                       check=False) else ["riak", "admin"]
+
+
+def bucket_type(t, props):
+    docker("exec", RIAK, *RIAK_ADMIN, "bucket-type", "create", t, props)
+    check(f"Riak bucket type {t} active", wait_for(
+        lambda: docker("exec", RIAK, *RIAK_ADMIN, "bucket-type", "activate", t, check=False) is not None and
+        "is active" in docker("exec", RIAK, *RIAK_ADMIN, "bucket-type", "status", t, check=False), 30, 0.5))
+
+
 for t in ("logs", "conf"):
-    docker("exec", RIAK, "riak-admin", "bucket-type", "create", t, '{"props":{"allow_mult":false}}')
-    docker("exec", RIAK, "riak-admin", "bucket-type", "activate", t)
-docker("exec", RIAK, "riak-admin", "bucket-type", "create", "sib", '{"props":{"allow_mult":true}}')
-docker("exec", RIAK, "riak-admin", "bucket-type", "activate", "sib")
+    bucket_type(t, '{"props":{"allow_mult":false}}')
+bucket_type("sib", '{"props":{"allow_mult":true}}')
 
 
 def riak_put(path, body, ctype="text/plain"):

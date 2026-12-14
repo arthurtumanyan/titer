@@ -382,11 +382,23 @@ static void built_packets(void)
         quic_hello_init(&st);
         CHECK_EQ(feed(&st, d, n), QUIC_MORE);
         CHECK_EQ(feed(&st, d2, n2), QUIC_IGNORED);             /* packet number 0 again */
-        n2 = build(d2, ver, NULL, 0, 64, 2, fr, fl);
-        CHECK_EQ(feed(&st, d2, n2), QUIC_IGNORED);             /* packet number 64 */
         n2 = build(d2, ver, NULL, 0, 63, 2, fr, fl);
         CHECK_EQ(feed(&st, d2, n2), QUIC_OK);                  /* 63 is new */
         CHECK_STR(h.sni, "example.com");
+        /* packet number 64 and above: a server reads it, titer cannot track it, so the hello is
+         * refused, never skipped (skipped, a hello behind it could differ from the one read) */
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_MORE);
+        n2 = build(d2, ver, NULL, 0, 64, 2, fr, fl);
+        CHECK_EQ(feed(&st, d2, n2), QUIC_MALFORMED);
+        fl = crypto_frame(fr, 0, hello, hello_len);
+        n = build(d, ver, NULL, 0, 100, 2, fr, fl);
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);             /* alone in the first datagram */
+        CHECK_EQ(st.version, ver);                             /* authenticated: QUIC, refused */
+        n2 = build(d + n, ver, NULL, 0, 0, 2, fr, fl);         /* a valid one behind it */
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n + n2), QUIC_MALFORMED);
         /* the 4-byte handshake header alone, then the rest */
         fl = crypto_frame(fr, 0, hello, 2);
         n = build(d, ver, NULL, 0, 0, 1, fr, fl);
@@ -465,6 +477,29 @@ static void built_packets(void)
         memcpy(d + n, d2, zr);
         quic_hello_init(&st);
         CHECK_EQ(feed(&st, d, n + zr), QUIC_OK);
+        /* an Initial behind a packet of another connection ID: servers that follow RFC 9000
+         * section 12.2 ignore it, others read it; either reading could be the server's, so the
+         * datagram is refused */
+        {
+            static const uint8_t junk_dcid[8] = { 7, 7, 7, 7, 7, 7, 7, 7 };
+            fl = crypto_frame(fr, 0, hello, 4);
+            n = build(d, ver, junk_dcid, sizeof junk_dcid, 0, 2, fr, fl);
+            d[n - 1] ^= 1;                                     /* does not authenticate */
+            fl = crypto_frame(fr, 0, hello, hello_len);
+            n += build(d + n, ver, NULL, 0, 0, 2, fr, fl);
+            quic_hello_init(&st);
+            CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);
+            /* the same behind a valid Initial of the flow, in a later datagram */
+            fl = crypto_frame(fr, 0, hello, 50);
+            n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+            quic_hello_init(&st);
+            CHECK_EQ(feed(&st, d, n), QUIC_MORE);
+            fl = crypto_frame(fr, 0, hello, 4);
+            n = build(d, ver, junk_dcid, sizeof junk_dcid, 0, 2, fr, fl);
+            fl = crypto_frame(fr, 50, hello + 50, hello_len - 50);
+            n += build(d + n, ver, NULL, 0, 1, 2, fr, fl);
+            CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);
+        }
 
         /* a later datagram for another DCID is ignored; the first DCID's keys stay */
         uint8_t other[8] = { 9, 9, 9, 9, 9, 9, 9, 9 };

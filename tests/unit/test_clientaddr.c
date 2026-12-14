@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "t.h"
 #include "clientaddr.h"
@@ -109,7 +110,7 @@ static void modes(void)
 
 static char dir[] = "/tmp/titer-ca-XXXXXX", path[64];
 
-static bool init_with(const char *content, char *err, size_t errlen)
+static bool init_mode(const char *content, mode_t mode, char *err, size_t errlen)
 {
     config c = { .client_address = CA_HASH, .client_v4_bits = 24, .client_v6_bits = 48 };
     snprintf(c.client_key, sizeof c.client_key, "%s", path);
@@ -117,11 +118,14 @@ static bool init_with(const char *content, char *err, size_t errlen)
         FILE *f = fopen(path, "w");
         fputs(content, f);
         fclose(f);
+        chmod(path, mode);
     } else {
         unlink(path);
     }
     return clientaddr_init(&c, err, errlen);
 }
+
+static bool init_with(const char *content, char *err, size_t errlen) { return init_mode(content, 0600, err, errlen); }
 
 static void keyfile(void)
 {
@@ -149,6 +153,24 @@ static void keyfile(void)
     CHECK(strstr(err, "expected 32 hex digits"));
     CHECK(!init_with(NULL, err, sizeof err));
     CHECK(strstr(err, "client_address hash: ") && strstr(err, "/key: No such file or directory"));
+    /* the key is a secret: refused when its group or others may read or write it, the reason named (not the key) */
+    static const mode_t open_modes[] = { 0644, 0640, 0604, 0620 };
+    for (size_t i = 0; i < sizeof open_modes / sizeof open_modes[0]; i++) {
+        err[0] = '\0';
+        CHECK(!init_mode("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\n", open_modes[i], err, sizeof err));
+        CHECK(strstr(err, "client_address hash: key file ") && strstr(err, "/key: readable or writable by others"));
+        CHECK(!strstr(err, "a0a1a2a3"));
+    }
+    CHECK(init_mode("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\n", 0400, err, sizeof err));     /* owner only: taken */
+    CHECK_STR(text(v4("10.1.0.2", 4000), true), want);
+    char link[80];
+    snprintf(link, sizeof link, "%s/link", dir);
+    CHECK(symlink(path, link) == 0);                                    /* a link is not followed */
+    config lc = { .client_address = CA_HASH, .client_v4_bits = 24, .client_v6_bits = 48 };
+    snprintf(lc.client_key, sizeof lc.client_key, "%s", link);
+    CHECK(!clientaddr_init(&lc, err, sizeof err));
+    CHECK(strstr(err, "client_address hash: key file ") && strstr(err, "/link: "));
+    unlink(link);
 
     config c = { .client_address = CA_HASH, .client_v4_bits = 24, .client_v6_bits = 48 };   /* no file: random */
     char a[CLIENTADDR_LEN], b[CLIENTADDR_LEN];

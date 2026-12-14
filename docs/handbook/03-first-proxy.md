@@ -69,6 +69,7 @@ titer.conf holds one directive per line, its words separated by spaces or tabs, 
 | `default allow` | the verdict when no rule holds (the `*` rule makes it unused here) | |
 | `connect_timeout 10s` | how long titer tries to reach a site before giving up (default 5 s, per address) | |
 | `idle_timeout 15m` | a connection with no byte either way for this long is closed (default 5 m) | |
+| (`keepalive`, not written) | the default `keepalive 60s 10s 3` probes a quiet client after 60 s; a client that vanished without a close (a pulled cable) is gone after about 90 s, before `idle_timeout`, logged as `client-gone`; `keepalive off` turns it off | |
 | `admin 127.0.0.1:9180`, `admin_users none` | metrics and statistics on loopback, without logins: every user of this machine reaches it, and without the `dst` rule every client of the proxy as well | |
 | `access_log` | one line per connection when it ends | |
 

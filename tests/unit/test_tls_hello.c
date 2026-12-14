@@ -130,6 +130,18 @@ static void hostile(void)
     /* ServerHello instead of ClientHello */
     uint8_t sh[] = { 22, 3, 3, 0, 4, 2, 0, 0, 0 };
     CHECK_EQ(tls_hello_parse(sh, sizeof sh, &h), TLS_HELLO_NOT_TLS);
+    /* an alert or change_cipher_spec record before the hello: some servers skip it and read the
+     * hello after it, so it is refused, never passed as another protocol */
+    uint8_t alert[] = { 21, 3, 1, 0, 2, 1, 90, 22, 3, 1, 0, 4, 1, 0, 0, 0 };
+    CHECK_EQ(tls_hello_parse(alert, sizeof alert, &h), TLS_HELLO_MALFORMED);
+    CHECK_EQ(tls_hello_parse(alert, 2, &h), TLS_HELLO_MALFORMED);
+    CHECK_EQ(tls_hello_parse(alert, 1, &h), TLS_HELLO_MORE);
+    uint8_t ccs[] = { 20, 3, 3, 0, 1, 1 };
+    CHECK_EQ(tls_hello_parse(ccs, sizeof ccs, &h), TLS_HELLO_MALFORMED);
+    uint8_t notrec[] = { 21, 'x', 'y' };      /* 0x15 without a TLS record after it */
+    CHECK_EQ(tls_hello_parse(notrec, sizeof notrec, &h), TLS_HELLO_NOT_TLS);
+    uint8_t appdata[] = { 23, 3, 3, 0, 1, 0 };
+    CHECK_EQ(tls_hello_parse(appdata, sizeof appdata, &h), TLS_HELLO_NOT_TLS);
 
     /* SNI longer than 253 bytes and SNI with bad characters: parsed, but not valid */
     size_t len = load("tests/golden/curl-tls12.bin", buf, sizeof buf);

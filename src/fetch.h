@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "config.h"
 
@@ -23,16 +24,57 @@ typedef struct {
     char     host[256];             /* IP address or host name (resolved when fetching) */
     uint16_t port;
     char     user[64], pass[128];   /* Redis AUTH; empty = none */
+    char     pwfile[CFG_PATH_MAX];  /* ?password_file=PATH (pass empty): AUTH with the password last read from PATH
+                                       by fetch_pwfiles_load; "" none */
     uint32_t db;                    /* Redis SELECT */
     char     key[512];              /* Redis key; Riak: the object's path, from "/types/" or "/buckets/" */
     size_t   limit;                 /* with FETCH_LOGINS: the largest text (0: FETCH_LOGINS_MAX) */
 } src_url;
 
-/* "redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]/KEY" (port 6379), or
+/* "redis://[[USER]:PASSWORD@]HOST[:PORT][/DB]/KEY[?password_file=PATH]" (port 6379; with password_file, USER@ or
+ * no credentials, never an inline password), or
  * "riak://HOST[:PORT]/BUCKET/KEY", "riak://HOST[:PORT]/types/TYPE/buckets/BUCKET/keys/KEY" (port 8098).
  * Anything not starting with redis:// or riak:// is a file path (kind SRC_FILE). Returns false
  * with a message only for a malformed URL. HOST: an IPv4 address, [IPv6] or a name. */
 bool src_url_parse(const char *s, src_url *u, char *err, size_t errlen);
+
+/* An inline password may contain '@'. The final '@' in the authority separates credentials from the host. */
+static inline const char *src_url_userinfo_end(const char *authority)
+{
+    const char *at = NULL;
+    for (const char *p = authority; *p && *p != '/'; p++)
+        if (*p == '@')
+            at = p;
+    return at;
+}
+
+/* The password_file of a store URL as a text, unchecked (src_url_parse checks it): true and PATH in
+ * out (CFG_PATH_MAX bytes) when the URL has one. */
+bool src_url_pwfile(const char *url, char *out);
+
+/* What the host name of a URL with a password_file is looked up through, from a configuration read (from_disk:
+ * read from titer.conf at the start, a reload or -t, not a text checked for a writer): once one with a dns
+ * listener is read, such a name is looked up in /etc/hosts, then by asking the servers of dns_upstream of the
+ * titer.conf read last from disk, or else those of resolv.conf that are no address of this machine, never through
+ * titer's own dns listener; with none left the connection is refused. */
+void fetch_resolver_plan(const config *c, bool from_disk);
+/* tests: other files in place of /etc/resolv.conf and /etc/hosts (kept by pointer) */
+void fetch_resolver_files(const char *resolv, const char *hosts);
+
+/* For a store URL with a password_file: 1 and in out (CFG_PWKEY_MAX bytes) where its password goes, the scheme
+ * (TLS or not), the user, the host (lower case), the port and the file, "redis://USER@HOST:PORT?password_file=PATH"
+ * (no secret in it), and in flags FETCH_PWKEY_TLS (over TLS) and FETCH_PWKEY_NAME (the host a name, resolved when
+ * connecting, not an address); -1 when the URL is not read whole (never a key cut short); 0 for any other text. */
+#define FETCH_PWKEY_TLS  1u
+#define FETCH_PWKEY_NAME 2u
+int src_url_pwkey(const char *url, char *out, unsigned *flags);
+
+/* Read the password files paths[0..n) (a regular file, mode 0600 or stricter, owned by root, owner or the user titer
+ * runs as: secret_file_read; one line of 1-127 bytes, its line break taken off) and make their passwords the ones
+ * of every later AUTH of a URL naming them. Nothing changes when one cannot be read: false with a message naming
+ * the file, never the password. */
+#define FETCH_PWFILE_LEN 127
+bool fetch_pwfiles_load(const char (*paths)[CFG_PATH_MAX], uint32_t n, uid_t owner, char *err, size_t errlen);
 
 /* "http://HOST[:PORT]/PATH" (port 80; kind SRC_HTTP, key = "/PATH"), for webhooks. PATH:
  * letters, digits and / . _ - ~ ? = & % + : , only. False with a message when malformed. */
@@ -49,6 +91,13 @@ bool send_all(int fd, const char *b, size_t n, uint64_t timeout_ms, uint64_t dea
 /* ---- RESP (Redis protocol version 2) ---- */
 /* A command as an array of bulk strings. Returns its length, 0 if cap is too small. */
 size_t resp_command(char *out, size_t cap, int argc, const char *const *argv);
+/* The AUTH command of u: AUTH [USER] PASSWORD with its inline password or the one last read from its
+ * password_file. Its length; 0 when u has no password (or cap is too small). */
+size_t resp_auth(char *out, size_t cap, const src_url *u);
+
+/* The login header of a Riak URL: none (riak:// carries no login), 0 and out "". */
+#define RIAK_AUTH_MAX 320
+size_t riak_auth(char *out, size_t cap, const src_url *u);
 
 enum { RESP_MORE = 0, RESP_BAD = -1 };
 typedef enum { RT_SIMPLE, RT_ERROR, RT_INT, RT_BULK, RT_NIL, RT_ARRAY } resp_type;

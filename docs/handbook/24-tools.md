@@ -31,6 +31,10 @@ The options of titer(8):
 
 Configuration file; default /etc/titer/titer.conf.
 
+`--no-system-changes`
+
+An unprivileged configuration is used in a service without privileged network setup. Root execution and configurations that enable the firewall or forwarding are refused. The restriction applies to configuration checks, edits, reloads and binary upgrades.
+
 `-t, --test`
 
 The configuration and all rule files are read, the first error is reported with file and line, and titer exits.
@@ -75,7 +79,7 @@ A table of the N largest rows (default: hosts, 20, ordered by bytes; conns order
 
 `titerctl conns`
 
-One line per open connection: ID LISTENER CLIENT DESTINATION HOST STATE up=N down=N age=Ns. STATE is hello, classify, connect, via or relay; on proxy and socks listeners also request, socks (the SOCKS5 or SOCKS 4 handshake), udp (a SOCKS5 UDP association; the destination is its relay address) and resolve; closing after a last answer (a refusal, 403, 407 or a TLS alert), while titer waits up to 1 s for the client to close. The destination is - while the hello is read. The flows of quic listeners are listed the same way, with proto=quic or proto=udp at the end of the line; their STATE is hello (the ClientHello is being read), resolve (an upstream name is being looked up), flow (relayed) or dropped (denied: its datagrams are dropped until it is idle). Connections and flows share one sequence of IDs.
+One line per open connection: ID LISTENER CLIENT DESTINATION HOST STATE up=N down=N age=Ns. STATE is hello, classify, connect, via or relay; on proxy and socks listeners also request, socks (the SOCKS5 or SOCKS 4 handshake), udp (a SOCKS5 UDP association; the destination is its relay address) and resolve; closing after a last answer (a refusal, 403, 407 or a TLS alert), while titer waits up to 1 s for the client to close. The destination is - while the hello is read. The flows of quic listeners are listed the same way, with proto=quic or proto=udp at the end of the line; their STATE is hello (the ClientHello is being read), resolve (an upstream name is being looked up), flow (relayed) or dropped (denied or refused: its datagrams are dropped until none came for hello\_timeout). Connections and flows share one sequence of IDs.
 
 `titerctl kill ID`
 
@@ -87,7 +91,7 @@ The configuration file and every rule source are read again, as on SIGHUP, and t
 
 `titerctl drain [DURATION]`
 
-No more connections are accepted (the listening sockets are closed); titer exits when the open connections have ended, or after DURATION (e.g. 30s, 5m; without one, drain\_timeout of titer.conf(5)), when the rest are closed (access log result drained). titer exits with status 0. A SIGTERM during the drain waits for it (see titer(8), SIGNALS).
+No more connections are accepted (the listening sockets are closed); titer exits when the open connections have ended, or after DURATION (e.g. 30s, 5m; without one, drain\_timeout of titer.conf(5), 30 s unless it is set), when the rest are closed (access log result drained). titer exits with status 0. A SIGTERM during the drain waits for it (see titer(8), SIGNALS).
 
 `titerctl upgrade`
 
@@ -95,7 +99,7 @@ A binary upgrade, as on SIGUSR2 (see titer(8)): answered at once with upgrade st
 
 `titerctl rules show`
 
-Every rule in use, in order, as it was written: N ORIGIN:LINE: RULE.
+Every rule in use, in order, as it was written: N ORIGIN:LINE: RULE. Control characters (a carriage return or a terminal escape in a comment of a rule from a network source) are shown as \\xHH.
 
 `titerctl rules add RULE`
 

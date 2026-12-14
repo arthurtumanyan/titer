@@ -17,15 +17,96 @@ fi
 
 #DEBHELPER#
 
-# an upgrade replaces the running binary without dropping connections
+# an upgrade replaces the running binary without dropping connections; the new process takes over within
+# 20 s (its MainPID), or refuses (it logs why and the old one goes on): the refusal is shown here, since apt
+# would report the upgrade done while the binary before still runs
+titer_upgrade() {
+    old=$(systemctl show -p MainPID --value "$1" 2> /dev/null || echo 0)
+    t0=$(date +%s)
+    systemctl kill --kill-whom=main -s SIGUSR2 "$1" 2> /dev/null || return 0
+    i=0
+    while [ $i -lt 40 ]; do
+        sleep 0.5
+        now=$(systemctl show -p MainPID --value "$1" 2> /dev/null || echo 0)
+        if [ -n "$now" ] && [ "$now" != 0 ] && [ "$now" != "$old" ]; then
+            return 0
+        fi
+        if journalctl -q -u "$1" --since "@$t0" -o cat 2> /dev/null | grep -q 'upgrade: the new titer exited'; then
+            break
+        fi
+        i=$((i + 1))
+    done
+    echo "titer: $1 still runs the binary before this upgrade (pid $old); the new one did not take over:" >&2
+    # the new process ends before journald ties it to the unit: its messages are read by its pid, which the old one logs
+    up=$(journalctl -q -u "$1" --since "@$t0" -o cat 2> /dev/null | grep 'upgrade: ' |
+        awk '/upgrade: starting/ { b = "" } { b = b $0 "\n" } END { printf "%s", b }' || true)
+    child=$(echo "$up" | sed -n 's/.*upgrade: starting .* (pid \([0-9]*\)).*/\1/p' | tail -n 1)
+    { [ -z "$child" ] || journalctl -q "_PID=$child" --since "@$t0" -o cat 2> /dev/null | tail -n 6; echo "$up"; } |
+        sed 's/^/  /' >&2 || true
+    echo "titer: once the cause is fixed (titer -t as titer's user names it), systemctl restart $1 starts the new binary" >&2
+}
+# the unit files a running unit was started from against those installed now: its ExecStartPost= leaves a hash of
+# them with the invocation in /run/titer-unit; the binary upgrade keeps the sandbox, capabilities and limits of the
+# start (systemd applies them only at a start), so a unit started from other files, or without that record (started
+# by a version before it), is restarted instead (docs/ADMIN.md "Binary upgrade")
+titer_unit_changed() {
+    f=$(systemctl show -p FragmentPath -p DropInPaths --value "$1" 2> /dev/null) || return 0
+    [ "$(cat "/run/titer-unit/$1" 2> /dev/null)" != "$(systemctl show -p InvocationID --value "$1") $(cat $f | sha256sum)" ]
+}
+# the restart in place of the binary upgrade, after the new binary has checked the unit's configuration as the unit's
+# user (its ExecStart= with -t): a configuration the new version refuses keeps the running titer (status 1: the
+# binary upgrade is tried, which refuses it alike and prints why)
+titer_restart() {
+    cmd=$(systemctl show -p ExecStart --value "$1" 2> /dev/null | sed -n 's/.*argv\[\]=\([^;]*\) ;.*/\1/p' | head -n 1)
+    user=$(systemctl show -p User --value "$1" 2> /dev/null)
+    if [ -n "$cmd" ] && [ -n "$user" ] && command -v runuser > /dev/null 2>&1 &&
+            ! out=$(runuser -u "$user" -- ${cmd%% *} -t ${cmd#* } 2>&1); then
+        echo "titer: $1 was started from other unit files (or before their record), but the new binary refuses its configuration:" >&2
+        echo "$out" | tail -n 6 | sed 's/^/  /' >&2
+        echo "titer: once the cause is fixed, systemctl restart $1 starts the new binary with the unit's sandbox" >&2
+        return 1
+    fi
+    echo "titer: $1 was started from other unit files (or before their record): restarted, systemd applies a unit's sandbox only at a start"
+    systemctl try-restart "$1" 2> /dev/null ||
+        echo "titer: systemctl try-restart $1 failed (journalctl -u $1 names why)" >&2
+    return 0
+}
+# the firewall of the new version (titer system apply, made by the new binary): the handover keeps the table inet
+# titer the version before loaded, so a unit whose firewall is loaded gets a reload (ExecReload= applies it as root:
+# the table is replaced in one nft transaction, without a gap)
+titer_reapply() {
+    /usr/sbin/titer system status 2> /dev/null | grep -q 'nftables table inet titer ' || return 0
+    systemctl reload "$1" 2> /dev/null ||
+        echo "titer: systemctl reload $1 failed; the firewall of this version is loaded at its next reload or start" >&2
+}
+# the unit that takes the system changes back (titer-system.service, titer-system@NAME.service for titer@NAME.service),
+# new with the forward guard fix: a unit that runs since an earlier version gets it started now, or its next stop
+# would leave the table inet titer loaded
+titer_companion() {
+    systemctl start "titer-system${1#titer}" 2> /dev/null ||
+        echo "titer: systemctl start titer-system${1#titer} failed; the next stop of $1 may leave its firewall loaded" >&2
+}
+# a running unit: its companion, then the restart (other unit files) or the binary upgrade and the new firewall
+titer_update() {
+    titer_companion "$1"
+    if titer_unit_changed "$1" && titer_restart "$1"; then
+        return 0
+    fi
+    titer_upgrade "$1"
+    titer_reapply "$1"
+}
+# the unit files of this version loaded (the snippet above does it too): the comparison reads their paths
+if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload 2> /dev/null || true
+fi
 if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ] \
         && systemctl is-active -q titer.service 2> /dev/null; then
-    systemctl kill --kill-whom=main -s SIGUSR2 titer.service || true
+    titer_update titer.service
 fi
 # and of every running instance of titer@.service
 if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
     for u in $(systemctl list-units --state=active --plain --no-legend 'titer@*.service' 2> /dev/null | cut -d' ' -f1); do
-        systemctl kill --kill-whom=main -s SIGUSR2 "$u" || true
+        titer_update "$u"
     done
 fi
 exit 0

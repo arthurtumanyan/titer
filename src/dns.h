@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "feature.h"
 #include "hostname.h"
 
 #define DNS_PENDING 1024                /* queries forwarded and not answered yet */
@@ -87,5 +88,16 @@ size_t dns_build(const uint8_t *query, const dns_question *q, int rcode, const d
 /* reply (n bytes) answers query (qn bytes, its question ending at qend), whose ID is id: a
  * response with that ID and the same question (names compared without case). */
 bool dns_reply_matches(const uint8_t *query, size_t qend, uint16_t id, const uint8_t *reply, size_t n);
+/* The A and AAAA records of the answer section of reply[0..n) (its question ends at qend, as dns_reply_matches
+ * checked): each address (16 bytes, IPv4 as IPv4-mapped IPv6) with its TTL to cb, in order; the walk stops at the first
+ * record that does not fit in the message. Records of other types and classes (a CNAME chain) are skipped. Returns
+ * how many went to cb. */
+/* A query's source is taken as proven for the names of accounting (account_name_put): it came over TCP, or its full
+ * address completed a TCP handshake with titer within the last hour (account_tcp_proven). A datagram whose source was
+ * forged by a third party therefore puts no name on an address that made no TCP connection; a forger who can send as an
+ * address that did still can (a datagram proves no source). */
+bool dns_source_proven(const struct sockaddr_storage *peer, bool tcp);
+size_t dns_reply_addrs(const uint8_t *reply, size_t n, size_t qend,
+                       void (*cb)(const uint8_t addr[16], uint32_t ttl, void *arg), void *arg);
 
 #endif

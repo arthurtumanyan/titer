@@ -14,17 +14,32 @@
 #include <sys/socket.h>
 
 #include "logfmt.h"
+#include "users.h"
 
 #define CFG_MAX_LISTENERS 32
 #define CFG_MAX_RULE_FILES 16
 #define CFG_MAX_LISTS 64
+#define CFG_MAX_PROXY_ROLES 64
 #define CFG_MAX_EVENTS 4
 #define CFG_MAX_DNS_UPSTREAMS 4
 #define CFG_MAX_ANSWERS 4           /* addresses of each family in a dns listener's answer= */
 #define CFG_PATH_MAX 256
+#define CFG_MAX_PWFILES 16         /* the files of password_file= of the redis URLs */
+#define CFG_MAX_PWKEYS 64          /* the servers, users and files of the redis URLs with password_file= */
+#define CFG_PWKEY_MAX 640          /* "redis[s]://USER@HOST:PORT?password_file=PATH" */
 #define CFG_FILE_MAX (256u << 20)      /* largest file read: 256 MiB */
 #define CFG_MAX_FW_IFACES 16           /* firewall_interfaces */
+#define DRAIN_TIMEOUT_DEFAULT 30000u   /* drain_timeout when titer.conf has none (ms): an old process after an upgrade exits */
 #define CFG_MAX_FW_PORTS 32            /* firewall_ports, firewall_quic_ports */
+#define CFG_MAX_FW_BYPASS 32           /* firewall_bypass */
+#define FW_NFLOG_GROUP 29801           /* the NFLOG group of the drops of firewall_forward deny */
+
+/* an entry of firewall_bypass: IPPROTO_TCP or IPPROTO_UDP with the ports lo-hi, or another IP protocol (any but ICMP
+ * and ICMPv6, which always pass) as a whole, lo and hi 0: what firewall_forward deny strict refuses */
+typedef struct { uint8_t proto; uint16_t lo, hi; } fw_bypass_t;
+/* the name of IP protocol p (tcp, gre, ipv6-icmp, ...) or NULL; the number of a name (6in4: 41, icmpv6: 58) or -1 */
+const char *fw_proto_name(uint8_t p);
+int fw_proto_lookup(const char *name);
 
 enum listen_mode { LM_TRANSPARENT, LM_TPROXY, LM_REVERSE, LM_PROXY, LM_SOCKS, LM_SNI, LM_DNS, LM_QUIC };
 enum log_level { LOG_ERROR, LOG_WARN, LOG_INFO, LOG_DEBUG };
@@ -64,8 +79,12 @@ typedef struct {
     uint32_t  max_connections;
     uint32_t  max_connections_per_client;   /* 0 = unlimited */
     uint64_t  hello_timeout_ms, connect_timeout_ms, idle_timeout_ms;
+    /* TCP keepalive of client and upstream TCP sockets (keepalive): seconds idle, between probes, probes;
+     * keepalive_cnt 0 = off */
+    uint32_t  keepalive_idle_s, keepalive_intvl_s, keepalive_cnt;
     uint64_t  upgrade_timeout_ms;   /* a binary upgrade: how long the new process may take to start */
     uint64_t  drain_timeout_ms;     /* a drain (also the old process after an upgrade); 0 = no limit */
+    bool      drain_timeout_set;    /* drain_timeout written in titer.conf, not the default */
     uint32_t  hello_max;            /* bytes buffered while waiting for the hello */
     char      deny_page[CFG_PATH_MAX]; /* the template of the page denied HTTP requests get ("" the built-in) */
     char      error_page[CFG_PATH_MAX];   /* the template of the page of failed HTTP requests ("" the built-in) */
@@ -110,6 +129,8 @@ typedef struct {
     uint32_t  proxy_users_max;      /* the most logins of proxy_users (PX_USERS_MAX by default) */
     char      proxy_user_features[CFG_PATH_MAX];  /* "user:feature,..." lines (a file, redis:// or riak://);
                                                    "" = every login has every feature */
+    px_role   proxy_roles[CFG_MAX_PROXY_ROLES];
+    uint32_t  n_proxy_roles;
     bool      open_proxy;           /* a proxy listener without login on a public address is allowed */
     char      proxy_name[64];       /* titer's name in Via; "" = a random one per process */
     char      events[CFG_MAX_EVENTS][CFG_PATH_MAX];   /* redis://, unix:/path or http:// */
@@ -128,12 +149,30 @@ typedef struct {
     uint32_t  n_fw_ports;
     uint16_t  fw_quic_ports[CFG_MAX_FW_PORTS];  /* UDP ports taken for quic listeners (default 443) */
     uint32_t  n_fw_quic_ports;
+    bool      fw_ports_all;         /* firewall_ports all: every TCP port */
+    bool      fw_quic_all;          /* firewall_quic_ports all: every UDP port */
+    bool      fw_forward_deny;      /* firewall_forward deny: forwarded traffic of the LAN titer did not take dropped */
+    bool      fw_forward_strict;    /* firewall_forward deny strict: every IP protocol but ICMP, ICMPv6 dropped too */
+    fw_bypass_t fw_bypass[CFG_MAX_FW_BYPASS];   /* firewall_bypass: forwarded past titer, never taken nor dropped */
+    uint32_t  n_fw_bypass;
     uint32_t  fw_mark;              /* the packet mark of TPROXY (default 0x7469) */
     uint32_t  fw_table;             /* the policy routing table of TPROXY (default 29801) */
     uint8_t   forwarding;           /* bit 0: net.ipv4.ip_forward=1, bit 1: net.ipv6.conf.all.forwarding=1 */
+    /* the password_file= of every Redis URL, once each; read by config_load (fetch_pwfiles_load) */
+    char      pwfiles[CFG_MAX_PWFILES][CFG_PATH_MAX];
+    uint32_t  n_pwfiles;
+    /* where each password goes: src_url_pwkey of every Redis URL with a password_file, once each (a write of
+     * titer.conf from outside names only those the configuration in use or the titer.conf in place has) */
+    char      pwkeys[CFG_MAX_PWKEYS][CFG_PWKEY_MAX];
+    uint32_t  n_pwkeys;
+    bool      pw_tls;               /* one of them over TLS: its password trusts the CAs of the TLS settings */
+    bool      pw_names;             /* one of them names its host (resolved when connecting): dns_upstream may answer */
 } config;
 
 void config_defaults(config *c);
+
+/* Only configurations without a system network plan are accepted after this is set at startup. */
+void config_disable_system_changes(void);
 
 /* Parse configuration text. origin names it in errors ("file:line: ..."). */
 bool config_parse(const char *text, const char *origin, config *c, char *err, size_t errlen);
@@ -154,6 +193,12 @@ bool config_has_system_directive(const char *text);
  * socks, transparent and quic destinations are refused with it: a client would reach titer's own
  * endpoints from titer's address, or make titer connect to itself. */
 const char *config_own_socket(const config *c, const struct sockaddr_storage *dst, bool udp);
+/* keepalive of c on the TCP socket fd of address family fam (AF_INET or AF_INET6; anything else is left
+ * alone): SO_KEEPALIVE with TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT, so a peer that is gone while the
+ * connection is idle ends it with ETIMEDOUT (with data waiting, the relay's ka_check notices it); keepalive off
+ * sets nothing. No TCP_USER_TIMEOUT (it would end a receiver that keeps its window closed). A failed
+ * setsockopt changes nothing else: the connection goes on without it. */
+void config_keepalive(int fd, int fam, const config *c);
 
 /* A dns listener without dns_upstream forwards to the nameserver lines of resolv_conf (at most
  * CFG_MAX_DNS_UPSTREAMS), leaving out titer's own dns listeners; dns_upstream naming one of them

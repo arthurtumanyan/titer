@@ -29,6 +29,14 @@ ln -s titer "$T/titerctl"
 if command -v "${CC:-cc}" > /dev/null 2>&1 && ! file -L "$BIN" 2> /dev/null | grep -q 'statically linked'; then
     "${CC:-cc}" -shared -fPIC -o "$T/short.so" "$ROOT/tests/cli/sysctl_short.c" -ldl 2> /dev/null || rm -f "$T/short.so"
 fi
+# a titer built with AddressSanitizer (make asan) refuses to start when a preloaded library comes before the ASan
+# runtime; the shim intercepts write() only, so the runtime's check of the order is turned off for those runs
+PRELOAD_ENV=
+if grep -qa __asan_init "$BIN"; then
+    PRELOAD_ENV="ASAN_OPTIONS=${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0"
+    echo "note: titer built with AddressSanitizer: the runs with the preloaded shim set verify_asan_link_order=0"
+fi
+export PRELOAD_ENV
 
 cat > "$T/in.sh" << 'EOF'
 set -u
@@ -37,6 +45,7 @@ pass=0 fail=0
 ok()  { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; }
 check() { name=$1; shift; if "$@" > "$T/out" 2>&1; then ok; else bad "$name"; sed 's/^/    /' "$T/out" | head -20; fi; }
+dg() { sha256sum "$1" | cut -c1-64; }
 export TITER_JOURNAL=$T/state/changes.json PATH="$T:$PATH"
 J=$TITER_JOURNAL
 mkdir -m 755 "$T/state"
@@ -78,10 +87,20 @@ check "show: QUIC on UDP 443" grep -q 'iifname "wlan\*" fib daddr type != local 
 check "show: this machine's own connections, titer's user (uid 0 here) left out" \
     grep -q 'meta skuid != 0 oifname != "lo" meta nfproto ipv4 tcp dport { 80, 443 } dnat ip to 127.0.0.1:8444' "$T/show"
 check "show: policy routing of both families" sh -c "grep -c 'rule add fwmark 0x7469 lookup 29801' $T/show | grep -qx 2"
+# the forward guard: forwarded connections of eth1 and wlan* to the redirected ports that were not
+# redirected get a reset (TCP) or a port unreachable (UDP to the quic ports), in both directions, both families
+check "show: the forward chain of the guard" grep -q 'chain forward {' "$T/show"
+check "show: DNATed connections leave the chain first, by a test of the bit (fwguard-1)" sh -c "sed -n '/chain forward {/{n;n;p}' $T/show | grep -qx '[[:space:]]*ct status dnat accept'"
+check "show: a TCP reset per interface and direction, one rule for both families, no conntrack direction" sh -c "grep -c '[io]ifname \"[^\"]*\" tcp \(dport\|sport\) { 80, 443 } counter reject with tcp reset\$' $T/show | grep -qx 4"
+check "show: the client's packets matched on its interface, the server's on the way out to it" sh -c \
+    "grep -q 'iifname \"wlan\\*\" tcp dport { 80, 443 } counter' $T/show && grep -q 'oifname \"eth1\" tcp sport { 80, 443 } counter' $T/show"
+check "show: UDP to the quic ports rejected per interface and direction" sh -c "grep -c '[io]ifname \"[^\"]*\" udp \(dport\|sport\) { 443 } counter reject\$' $T/show | grep -qx 4"
+check "show: one family alone: its rules name it" sh -c "sed 's/^listen \\[::\\]:.*//' $T/tproxy.conf > $T/v4.conf && titer system show -c $T/v4.conf | grep -c 'meta nfproto ipv4 [tu][cd]p [ds]port { [0-9, ]* } counter reject' | grep -qx 8"
 
 check "apply" titer system apply -c "$T/tproxy.conf"
 check "the table inet titer is loaded" nft list table inet titer
 check "its TPROXY rules" sh -c "nft list chain inet titer tproxy_prerouting | grep -c 'tproxy ip' | grep -qx 8"
+check "the forward chain is loaded, a filter chain at the forward stage (the DNAT exemption, 8 rejects)" sh -c "nft list chain inet titer forward > $T/fw && grep -q 'type filter hook forward priority filter; policy accept;' $T/fw && grep -qx '[[:space:]]*ct status dnat accept' $T/fw && grep -c 'counter packets [0-9]* bytes [0-9]* reject' $T/fw | grep -qx 8"
 check "IPv4 and IPv6 fwmark rules" sh -c "ip -4 rule | grep -q 'fwmark 0x7469 lookup 29801' && ip -6 rule | grep -q 'fwmark 0x7469 lookup 29801'"
 check "local default routes of table 29801" sh -c "ip -4 route show table 29801 | grep -q '^local default dev lo' && ip -6 route show table 29801 | grep -q '^local default dev lo'"
 check "forwarding on" sh -c "test \$(cat /proc/sys/net/ipv4/ip_forward) = 1 && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1"
@@ -124,10 +143,10 @@ if [ -e "$T/short.so" ]; then
     echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
     printf 'listen 127.0.0.1:3910 proxy\nforwarding ipv6\n' > "$T/fwd6.conf"
     check "forwarding ipv6 through a handler that leaves the newline unread: applied" sh -c \
-        "LD_PRELOAD=$T/short.so titer system apply -c $T/fwd6.conf && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1"
-    check "... and taken back" sh -c "LD_PRELOAD=$T/short.so titer system undo && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 0 && test ! -e $J"
+        "env $PRELOAD_ENV LD_PRELOAD=$T/short.so titer system apply -c $T/fwd6.conf && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1"
+    check "... and taken back" sh -c "env $PRELOAD_ENV LD_PRELOAD=$T/short.so titer system undo && test \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 0 && test ! -e $J"
 else
-    echo "skip: the short-write check (no shared shim: no C compiler, or a static titer)"
+    echo "skip: the short-write check (no shared shim: no compiler, or a static titer)"
 fi
 
 # transparent (NAT): a LAN listener on both families, specific addresses, every interface
@@ -143,6 +162,10 @@ check "transparent: apply" titer system apply -c "$T/nat.conf"
 check "transparent: redirect of both families on every interface" sh -c "nft list chain inet titer nat_prerouting | grep -c 'fib daddr type != local meta nfproto ipv[46] tcp dport { 80, 443, 8080 } redirect to :8443' | grep -qx 2"
 check "transparent: the machine's own IPv6 to [::1]:8444" sh -c "nft list chain inet titer nat_output | grep -q 'meta nfproto ipv6 tcp dport { 80, 443, 8080 } dnat ip6 to \\[::1\\]:8444'"
 check "transparent: no policy routing" sh -c "! ip -4 rule | grep -q fwmark"
+check "transparent, every interface: the guard of both families without an interface, no UDP without a quic listener" sh -c \
+    "nft list chain inet titer forward > $T/fw && grep -c '^[[:space:]]*tcp \(dport\|sport\) { 80, 443, 8080 } counter packets [0-9]* bytes [0-9]* reject with tcp reset\$' $T/fw | grep -qx 2 && ! grep -q udp $T/fw"
+printf 'listen 127.0.0.1:8444 transparent name=local\nfirewall yes\nuser root\n' > "$T/local.conf"
+check "only this machine's own connections taken: no forward chain (nothing forwarded is touched)" sh -c "titer system show -c $T/local.conf > $T/show2 && grep -q 'chain nat_output' $T/show2 && ! grep -q 'chain forward' $T/show2"
 # a table inet titer of another origin: titer owns the name and replaces it
 check "undo" titer system undo
 nft -f - << 'NFT'
@@ -153,6 +176,119 @@ NFT
 check "a table inet titer of a script is replaced" sh -c "titer system apply -c $T/nat.conf && nft list chain inet titer nat_prerouting > /dev/null && ! nft list chain inet titer prerouting 2> /dev/null"
 check "... and removed with titer's" titer system undo
 check "... as before" same
+
+# firewall_forward deny, firewall_ports all, firewall_quic_ports all and firewall_bypass (F-SYSCHANGE-FORWARD)
+cat > "$T/deny.conf" << 'C'
+listen *:8443 transparent name=lan
+listen 0.0.0.0:4433 quic name=quic
+firewall yes
+firewall_interfaces eth1 wlan*
+firewall_ports all
+firewall_quic_ports all
+firewall_forward deny
+firewall_bypass tcp/22 udp/51820 udp/60000-60010
+user root
+C
+check "deny: titer -t accepts it" titer -t -c "$T/deny.conf"
+check "deny: apply" sh -c "titer system apply -c $T/deny.conf > $T/o 2>&1 && nft list table inet titer > $T/dn"
+check "deny: every TCP port of both families redirected but the bypassed ones and DNS, unicast only" sh -c \
+    "grep -c 'iifname \"[^\"]*\" fib daddr type unicast meta nfproto ipv[46] tcp dport != @fw_excl_tcp redirect to :8443\$' $T/dn | grep -qx 4"
+check "deny: every UDP port to the quic listener but the bypassed ones and DNS" sh -c \
+    "grep -c 'fib daddr type unicast meta nfproto ipv4 udp dport != @fw_excl_udp tproxy ip to :4433' $T/dn | grep -qx 2"
+check "deny: the left-out sets: bypass and DNS (53, 853) of each protocol" sh -c \
+    "nft list set inet titer fw_excl_tcp | grep -q 'elements = { 22, 53, 853 }' && nft list set inet titer fw_excl_udp | grep -q 'elements = { 53, 853, 51820, 60000-60010 }'"
+check "deny: the forward chain jumps to forward_deny for each LAN interface, after the guard" sh -c \
+    "nft list chain inet titer forward > $T/fwd && test \$(grep -c 'iifname \"\\(eth1\\|wlan\\*\\)\" jump forward_deny' $T/fwd) = 2 && tail -3 $T/fwd | grep -q 'jump forward_deny'"
+check "deny: between the LAN's interfaces, every protocol but TCP and UDP, the bypass list, then NFLOG and the rejects" sh -c \
+    "nft list chain inet titer forward_deny | sed -n '/forward_deny {/,/^[[:space:]]*}\$/p' | sed 's/^[[:space:]]*//' | grep -v '^$' > $T/fd && diff - $T/fd" << 'X'
+chain forward_deny {
+oifname "eth1" return
+oifname "wlan*" return
+meta l4proto != { tcp, udp } return
+tcp dport @fw_bypass_tcp return
+udp dport @fw_bypass_udp return
+limit rate 1000/second burst 1000 packets log group 29801
+meta l4proto tcp counter packets 0 bytes 0 reject with tcp reset
+counter packets 0 bytes 0 reject with icmpx admin-prohibited
+}
+X
+check "deny: undo takes it all back" sh -c "titer system undo > /dev/null && ! nft list table inet titer 2> /dev/null"
+check "... as before" same
+printf 'listen *:8443 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_forward deny\nuser root\n' > "$T/deny2.conf"
+check "deny with explicit ports: the redirect keeps its ports, no left-out set, a forward chain with forward_deny" sh -c \
+    "titer system show -c $T/deny2.conf > $T/s2 && grep -q 'tcp dport { 80, 443 } redirect to :8443' $T/s2 && ! grep -q fw_excl $T/s2 && ! grep -q fw_bypass $T/s2 && grep -q 'iifname \"eth1\" jump forward_deny' $T/s2 && ! grep -q 'tcp dport @' $T/s2"
+check "firewall_forward allow (the default): no forward_deny chain" sh -c \
+    "sed 's/^firewall_forward deny/firewall_forward allow/' $T/deny2.conf > $T/allow.conf && titer system show -c $T/allow.conf > $T/s3 && ! grep -q forward_deny $T/s3 && grep -q 'chain forward {' $T/s3"
+printf 'listen *:8443 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_ports all\nuser root\n' > "$T/all.conf"
+check "all without deny or bypass: every TCP port, no set, DNS taken too" sh -c \
+    "titer system show -c $T/all.conf > $T/s4 && grep -q 'fib daddr type unicast meta nfproto ipv4 meta l4proto tcp redirect to :8443' $T/s4 && ! grep -q 'fw_excl' $T/s4 && grep -q 'iifname \"eth1\" meta l4proto tcp counter reject with tcp reset' $T/s4"
+for bad in "firewall_forward deny|firewall_interfaces any|needs a listener for the LAN and firewall_interfaces" \
+           "firewall_bypass tcp/443|firewall_interfaces eth1|firewall_bypass tcp/443: the port is one of firewall_ports" \
+           "firewall_bypass tcp/20-30 tcp/25|firewall_interfaces eth1|overlaps an earlier entry" \
+           "firewall_bypass udp/0|firewall_interfaces eth1|expected udp/PORT or udp/PORT-PORT" \
+           "firewall_bypass tcp/9-8|firewall_interfaces eth1|expected tcp/PORT or tcp/PORT-PORT" \
+           "firewall_bypass icmp/8|firewall_interfaces eth1|expected tcp/PORT, udp/PORT" \
+           "firewall_bypass gre|firewall_interfaces eth1|firewall_bypass gre: only firewall_forward deny strict refuses" \
+           "firewall_bypass icmp|firewall_interfaces eth1|ICMP and ICMPv6 always pass" \
+           "firewall_ports all 80|firewall_interfaces eth1|all stands alone" \
+           "firewall_forward maybe|firewall_interfaces eth1|expected allow, deny or deny strict" \
+           "firewall_forward allow strict|firewall_interfaces eth1|expected allow, deny or deny strict"; do
+    line=${bad%%|*}; rest=${bad#*|}; ifl=${rest%%|*}; msg=${rest#*|}
+    printf 'listen *:8443 transparent\nfirewall yes\n%s\n%s\nuser root\n' "$ifl" "$line" > "$T/bad.conf"
+    check "titer -t refuses '$line' ($msg)" sh -c "! titer -t -c $T/bad.conf 2> $T/err && grep -q '$msg' $T/err"
+done
+printf 'listen 127.0.0.1:8444 transparent\nfirewall yes\nfirewall_forward deny\nuser root\n' > "$T/bad.conf"
+check "titer -t refuses deny with this machine's own connections only (no LAN)" sh -c "! titer -t -c $T/bad.conf 2> $T/err && grep -q 'needs a listener for the LAN' $T/err"
+printf 'listen *:8443 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_bypass udp/443\nuser root\n' > "$T/ok.conf"
+check "bypass udp/443 without a quic listener: accepted (no UDP is taken)" titer -t -c "$T/ok.conf"
+# firewall_forward deny strict: every protocol but ICMP, ICMPv6 and the bypassed ones refused (F-SYSCHANGE-STRICT)
+cat > "$T/strict.conf" << 'C'
+listen *:8443 transparent name=lan
+firewall yes
+firewall_interfaces eth1
+firewall_forward deny strict
+firewall_bypass tcp/22 gre proto/253 6in4
+user root
+C
+check "strict: titer -t accepts it" titer -t -c "$T/strict.conf"
+export TITER_MODULES_DIR=$T/modules
+mkdir -m 755 "$T/modules"
+# the umask of titer.service (UMask=0027), which the "+" lines keep
+check "strict: apply" sh -c "umask 027; titer system apply -c $T/strict.conf > $T/o 2>&1 && nft list table inet titer > $T/sn"
+check "strict: ICMP and ICMPv6 return, then the bypassed protocols (a set of inet_proto), TCP ports, NFLOG, the rejects" sh -c \
+    "nft list chain inet titer forward_deny | sed -n '/forward_deny {/,/^[[:space:]]*}\$/p' | sed 's/^[[:space:]]*//' | grep -v '^$' > $T/sd && diff - $T/sd" << 'X'
+chain forward_deny {
+oifname "eth1" return
+meta l4proto { icmp, ipv6-icmp } return
+meta l4proto @fw_bypass_proto return
+tcp dport @fw_bypass_tcp return
+limit rate 1000/second burst 1000 packets log group 29801
+meta l4proto tcp counter packets 0 bytes 0 reject with tcp reset
+counter packets 0 bytes 0 reject with icmpx admin-prohibited
+}
+X
+check "strict: the set of the bypassed protocols holds GRE, IPv6 in IPv4 and 253" sh -c \
+    "nft list set inet titer fw_bypass_proto | tr -d ' \t\n' | grep -q 'elements={ipv6,gre,253}'"
+check "deny: the journal records the kernel module nfnetlink_log, without a boot (a file: it outlives the boot)" sh -c \
+    "grep -q '\"kind\": \"kernel-module\", \"owner\": \"titer\", \"name\": \"nfnetlink_log\", \"config\"' $J"
+check "deny: the module is loaded at boot by systemd-modules-load (its file, titer's text)" sh -c \
+    "test \"\$(cat $T/modules/titer.conf)\" = \"\$(printf '# titer: firewall_forward deny hands its drops to titer through NFLOG (titer system apply)\\nnfnetlink_log')\""
+check "... root's, mode 0644 as the other files there, also under the unit's UMask=0027" sh -c \
+    "test \"\$(stat -c '%u %a' $T/modules/titer.conf)\" = '0 644'"
+check "deny: titer system show names the module load" sh -c \
+    "titer system show -c $T/strict.conf | grep -qx 'modprobe nfnetlink_log; echo nfnetlink_log > $T/modules/titer.conf'"
+check "strict: undo takes it all back" sh -c "titer system undo > /dev/null && ! nft list table inet titer 2> /dev/null"
+check "... the module's file too" test ! -e "$T/modules/titer.conf"
+check "a module file changed since stays at the undo (someone else's now)" sh -c \
+    "titer system apply -c $T/strict.conf > /dev/null 2>&1 && echo nfnetlink_log > $T/modules/titer.conf && titer system undo > /dev/null && test -f $T/modules/titer.conf && rm $T/modules/titer.conf"
+check "a module file of another program is left alone and not taken over" sh -c \
+    "echo mine > $T/modules/titer.conf && titer system apply -c $T/strict.conf > /dev/null 2>&1 && titer system undo > /dev/null && test \"\$(cat $T/modules/titer.conf)\" = mine && rm $T/modules/titer.conf"
+check "allow plans no module" sh -c "! titer system show -c $T/allow.conf | grep -q modprobe"
+check "... as before" same
+check "strict without a protocol bypassed: no fw_bypass_proto set, ICMP returns" sh -c \
+    "sed '/^firewall_bypass/d' $T/strict.conf > $T/strict2.conf && titer system show -c $T/strict2.conf > $T/s5 && ! grep -q fw_bypass_proto $T/s5 && grep -q 'meta l4proto { 1, 58 } return' $T/s5 && ! grep -q 'l4proto != { tcp, udp }' $T/s5"
+check "plain deny keeps passing every protocol but TCP and UDP" sh -c \
+    "sed 's/^firewall_forward deny strict/firewall_forward deny/; /^firewall_bypass/d' $T/strict.conf > $T/deny3.conf && titer system show -c $T/deny3.conf > $T/s6 && grep -q 'meta l4proto != { tcp, udp } return' $T/s6 && ! grep -q 'l4proto { 1, 58 }' $T/s6"
 
 # a policy rule or a table in use by another program: refused, not taken over, nothing half made
 sed -e 's/^firewall no$/firewall yes/' "$T/tproxy.conf" > "$T/tp2.conf"

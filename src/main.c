@@ -22,6 +22,9 @@
 #include "quicrelay.h"
 #include "events.h"
 #include "feature.h"
+#if FEAT_firewall
+#include "fwlog.h"
+#endif
 #include "live.h"
 #include "log.h"
 #include "priv.h"
@@ -42,10 +45,11 @@
 static void usage(FILE *f, const char *argv0)
 {
     fprintf(f,
-        "usage: %s [-c FILE] [-t] [-m FACTS] [-V] [--licences] [-h]\n"
+        "usage: %s [-c FILE] [--no-system-changes] [-t] [-m FACTS] [-V] [--licences] [-h]\n"
         "       %s ctl [-s SOCKET | -c CONFIG] COMMAND [ARGS...]   (the same as titerctl)\n"
         "       %s system show|apply|undo|status [OPTIONS]   (the system changes; titer system --help)\n"
         "  -c, --config FILE   configuration file (default " DEFAULT_CONFIG ")\n"
+        "      --no-system-changes  require a non-root user and refuse firewall or forwarding changes\n"
         "  -t, --test          check the configuration and rules, then exit\n"
         "  -m, --match FACTS   print the rule that decides a connection with these facts,\n"
         "                      e.g. \"host www.example.com client 10.0.0.5 time wed 10:00\"\n"
@@ -94,8 +98,15 @@ static void raise_fd_limit(const config *c)
     rlim_t need = (rlim_t)c->max_connections * (quic ? 8 : 6) + (dns ? DNS_PENDING + DNS_TCP_CLIENTS : 0) +
                   workers * PROXY_PIPE_POOL * 2 + 64;
     rlim_t want = need + 960;
-    if (want > rl.rlim_max)
-        want = rl.rlim_max;
+    if (want > rl.rlim_max) {
+        /* started as root (OpenWrt's procd, a container's titer as root): the hard limit raised too, before the user
+         * switch; otherwise (EPERM) up to the hard limit the service manager set (LimitNOFILE= of titer.service) */
+        struct rlimit up = { want, want };
+        if (setrlimit(RLIMIT_NOFILE, &up) == 0)
+            rl = up;
+        else
+            want = rl.rlim_max;
+    }
     if (rl.rlim_cur < want) {
         rl.rlim_cur = want;
         setrlimit(RLIMIT_NOFILE, &rl);
@@ -124,8 +135,10 @@ static void on_config(const config *c)
 
 int main(int argc, char **argv)
 {
+    enum { OPT_NO_SYSTEM_CHANGES = 256 };
     static const struct option longopts[] = {
         { "config",  required_argument, NULL, 'c' },
+        { "no-system-changes", no_argument, NULL, OPT_NO_SYSTEM_CHANGES },
         { "test",    no_argument,       NULL, 't' },
         { "match",   required_argument, NULL, 'm' },
         { "version", no_argument,       NULL, 'V' },
@@ -140,12 +153,14 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "system"))        /* the system changes and their journal, as root */
         return sys_main(argc - 1, argv + 1);
     const char *conf_path = DEFAULT_CONFIG;
+    bool no_system_changes = false;
     bool test_only = false;
     const char *match = NULL;
     int o;
     while ((o = getopt_long(argc, argv, "c:tm:Vh", longopts, NULL)) != -1) {
         switch (o) {
         case 'c': conf_path = optarg; break;
+        case OPT_NO_SYSTEM_CHANGES: no_system_changes = true; break;
         case 't': test_only = true; break;
         case 'm': match = optarg; break;
         case 'V':
@@ -166,6 +181,13 @@ int main(int argc, char **argv)
         usage(stderr, argv[0]);
         return 2;
     }
+    if (no_system_changes) {
+        if (geteuid() == 0) {
+            fprintf(stderr, "titer: --no-system-changes requires a non-root user\n");
+            return 1;
+        }
+        config_disable_system_changes();
+    }
 
     static config cfg;
     char err[1536];
@@ -173,6 +195,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "titer: %s\n", err);
         return 1;
     }
+    (void)proxy_started();                      /* the service's start: now, unless the titer before handed it over */
     if (!config_load(conf_path, &cfg, err, sizeof err)) {
         fprintf(stderr, "titer: %s\n", err);
         return 1;
@@ -279,6 +302,9 @@ int main(int argc, char **argv)
     /* everything that may need root is open: switch the user, restrict the file system access and
      * install the system call filter before any thread starts */
     ruleset *now = rules_acquire();
+#if FEAT_firewall
+    fwlog_open(&cfg);                                   /* NFLOG needs CAP_NET_ADMIN: before the user switch */
+#endif
     bool dropped = admin_open(&cfg, err, sizeof err);
     upgrade_close_rest();                               /* what the previous titer handed over and is not used */
     dropped = dropped && priv_drop(&cfg, now, err, sizeof err) &&

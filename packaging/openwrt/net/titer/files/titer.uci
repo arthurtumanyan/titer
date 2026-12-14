@@ -10,3 +10,6 @@ config titer 'main'
 	option redirect_port '8443'
 	# seconds titer gets to close its connections on stop before it is killed
 	option term_timeout '30'
+	# seconds a start waits for titer to be ready (pid_file, or admin_socket and titerctl, in titer.conf); not ready
+	# by then: the start fails and the changes of titer system apply are taken back ('0': not waited for)
+	option start_wait '30'

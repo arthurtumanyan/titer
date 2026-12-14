@@ -37,6 +37,17 @@ int main(void)
     CHECK(!r.host_differs);
     CHECK_EQ(P("CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n\r\n"), HTTP_HOST_OK);
     CHECK_STR(r.host, "tunnel.example"); CHECK_EQ(r.port, 443);
+    /* target_auth: a request addressed to a proxy (CONNECT, absolute-form), its port the target's even where Host names
+     * another (a transparent listener catching it on its way to a proxy counts that port, not the proxy's) */
+    CHECK(r.target_auth);
+    CHECK_EQ(P("CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:3910\r\n\r\n"), HTTP_HOST_OK);
+    CHECK(r.target_auth); CHECK_EQ(r.port, 443);
+    CHECK_EQ(P("GET http://abs.example/x HTTP/1.1\r\nHost: abs.example\r\n\r\n"), HTTP_HOST_OK);
+    CHECK(r.target_auth); CHECK_EQ(r.port, 0);
+    CHECK_EQ(P("GET http://abs.example:8080/x HTTP/1.1\r\nHost: abs.example:8080\r\n\r\n"), HTTP_HOST_OK);
+    CHECK(r.target_auth); CHECK_EQ(r.port, 8080);
+    CHECK_EQ(P("GET /x HTTP/1.1\r\nHost: origin.example:8080\r\n\r\n"), HTTP_HOST_OK);
+    CHECK(!r.target_auth); CHECK_EQ(r.port, 8080);
 
     /* IP literal and missing Host: valid request, no hostname */
     CHECK_EQ(P("GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n"), HTTP_HOST_OK); CHECK(!r.host_valid);
@@ -54,6 +65,36 @@ int main(void)
     CHECK_EQ(P("get / HTTP/1.1\r\n\r\n"), HTTP_HOST_NOT_HTTP);
     CHECK_EQ(P("GET / HTTP/2.0\r\n\r\n"), HTTP_HOST_NOT_HTTP);
     CHECK_EQ(P("AAAAAAAAAAAAAAAAAAAAAAAAAAAA"), HTTP_HOST_NOT_HTTP);
+
+    /* requests http_host_parse does not read that a server may: refused by the caller */
+#define L(s) http_request_like((const uint8_t *)(s), strlen(s))
+    CHECK_EQ(L("\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("get / HTTP/1.1\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("get / HTTP/1.1"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET_X / HTTP/1.1\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("ADMIN-GET / HTTP/1.1\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("ABCDEFGHIJKLMNOPQ / HTTP/1.1\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / HTTP/1.1\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / HTTP/1.1 \r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(P("GET / HTTP/1.1\nHost: a\r\n\r\n"), HTTP_HOST_NOT_HTTP);   /* why the caller asks */
+    CHECK_EQ(L("GET_X /secret"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("hello there"), HTTP_LIKE_NO);
+    CHECK_EQ(L("ge"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("x"), HTTP_LIKE_NO);
+    CHECK_EQ(L("xy"), HTTP_LIKE_NO);
+    CHECK_EQ(L("get /"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("get hT"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("GET_X"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), HTTP_LIKE_NO);
+    CHECK_EQ(L("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3\r\n"), HTTP_LIKE_NO);
+    CHECK_EQ(L("EHLO mail.example\r\n"), HTTP_LIKE_NO);
+    CHECK_EQ(L("PING\r\n"), HTTP_LIKE_NO);
+    CHECK_EQ(L("\x16\x03\x01"), HTTP_LIKE_NO);
+    CHECK_EQ(L(""), HTTP_LIKE_NO);
+    CHECK_EQ(L("x HTTP/1.1"), HTTP_LIKE_YES);
+    CHECK_EQ(L("x\n HTTP/1.1"), HTTP_LIKE_NO);         /* after the first line: another protocol */
+#undef L
 
     /* smuggling-shaped input is rejected */
     CHECK_EQ(P("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"), HTTP_HOST_MALFORMED);

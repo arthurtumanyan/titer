@@ -39,6 +39,11 @@ int sys_ctl(int argc, char **argv);
  * their mistakes); false with the reason in err. */
 bool sys_config_check(const config *c, const char *origin, char *err, size_t errlen);
 
+/* whether firewall_bypass names protocol proto (IPPROTO_*) and, for TCP and UDP, port; whether it names the
+ * protocol at all */
+bool sys_bypassed(const config *c, uint8_t proto, uint16_t port);
+bool sys_bypassed_any(const config *c, uint8_t proto);
+
 /* At the start of the daemon: a warning when c asks for a firewall that titer system apply has not loaded in this
  * boot (a titer started by hand or by a service script without it). */
 void sys_start_check(const config *c);

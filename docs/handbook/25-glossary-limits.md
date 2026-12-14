@@ -56,6 +56,7 @@ From [ARCHITECTURE.md "Limits and their reasons"](../ARCHITECTURE.md#limits-and-
 | QUIC datagrams held before the decision | 16 per flow, 64 KiB (`QUIC_HOLD`, `QUIC_HOLD_BYTES`) | the same |
 | `connect_timeout` | 5 s (configurable), per upstream tried | a dead destination fails fast; failover stays quick |
 | `idle_timeout` | 5 m (configurable) | connections abandoned without a close are reclaimed |
+| `keepalive` | 60 s idle, 3 probes 10 s apart (configurable, or off) | a TCP peer gone without a close (a pulled cable) ends after about 90 s idle, with data waiting up to 20 s later (the relay's check every 10 s from TCP_INFO; up to 2 minutes more for a peer gone while its window was closed), not at `idle_timeout`; a client that stops reading but answers the window probes is not ended |
 | resolver | 8 threads, 1024 jobs queued, 4 addresses kept per name | a few slow names do not hold up others; a full queue fails the connection as `resolve-failed` instead of growing |
 | entries in one rule list | 16 (`RULE_MAX_LIST`) | rules stay readable; larger sets belong in a host list |
 | rules in one rule set | 2^24 (`RULES_MAX`) | index sizes fit their types |

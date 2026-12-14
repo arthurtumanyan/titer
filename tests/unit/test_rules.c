@@ -1051,8 +1051,8 @@ static void mismatch(void)
     CHECK(rules_have_cmismatch(rs));
     rules_free(rs);
 
-    /* FINDINGS 674: a destination address not checked yet (cm_unknown) stops the matching at the first rule
-     * with connect_mismatch whose other conditions hold, for a lookup; rules before it decide without one */
+    /* a destination address not checked yet (cm_unknown) stops the matching at the first rule with connect_mismatch
+     * whose other conditions hold, for a lookup; rules before it decide without one */
     rs = R("host deny.example -> deny\nhost ok.example connect_mismatch yes -> deny\nhost ok.example -> allow\n"
            "* -> deny\n");
     bool need;
@@ -1094,6 +1094,17 @@ static void show(void)
                    "3 two.conf:1: host b.example -> deny\n"
                    "4 two.conf:2: host c.example -> deny\n"
                    "5 two.conf:5: host d.example -> deny\n");
+    sbuf_free(&b);
+    rules_free(rs);
+    /* control bytes in a comment (a carriage return, a terminal escape, a C1 control) are shown
+     * escaped: from a network source they could hide the rule in force; UTF-8 text stays */
+    rs = rules_new();
+    CHECK(rs && rules_add_text(rs, "host x.example -> allow #\rhost x.example -> deny\x1b]0;t\x07 \xc2\x9b" "2J\t\xd5\xa9\n",
+                               "net", err, sizeof err));
+    CHECK(rules_finish(rs, err, sizeof err));
+    sbuf_init(&b, 1 << 20);
+    rules_show(rs, &b);
+    CHECK_STR(b.p, "1 net:1: host x.example -> allow #\\x0dhost x.example -> deny\\x1b]0;t\\x07 \\xc2\\x9b2J\t\xd5\xa9\n");
     sbuf_free(&b);
     rules_free(rs);
 }

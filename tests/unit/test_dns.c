@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include "t.h"
 #include "dns.h"
+#include "account.h"
+#include "clientaddr.h"
+#include "util.h"
 #include "rules.h"
 
 /* A query for the name in dotted form ("" = the root) with the header words given. */
@@ -255,8 +258,111 @@ static void scope(void)
     rules_free(rs);
 }
 
+static void addr_cb(const uint8_t a[16], uint32_t ttl, void *arg)
+{
+    uint8_t (*out)[20] = arg;
+    size_t i = 0;
+    while (out[i][16] || out[i][17])
+        i++;
+    memcpy(out[i], a, 16);
+    out[i][16] = (uint8_t)(ttl >> 8), out[i][17] = (uint8_t)(ttl | 1);  /* | 1: never all zero */
+    out[i][18] = (uint8_t)ttl;
+}
+
+/* dns_reply_addrs: the A and AAAA records of a relayed answer, a CNAME before them skipped, owner names compressed or
+ * not; a record cut short ends the walk, a label of a reserved type too */
+static void reply_addrs(void)
+{
+    uint8_t q[300], r[600], got[8][20];
+    size_t n = mkq(q, 0x2222, 0x0100, 1, 0, 0, 0, "peer.test", DNS_A, DNS_IN);
+    memcpy(r, q, n);
+    r[2] |= 0x80;
+    size_t p = n;
+    /* CNAME: peer.test (pointer to the question name) -> x.cdn (5 bytes rdata) */
+    static const uint8_t cname[] = { 0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 7, 1, 'x', 3, 'c', 'd', 'n', 0 };
+    memcpy(r + p, cname, sizeof cname), p += sizeof cname;
+    /* A x.cdn 10.2.0.2, owner name written out, TTL 0x0102 */
+    static const uint8_t a4[] = { 1, 'x', 3, 'c', 'd', 'n', 0, 0, 1, 0, 1, 0, 0, 1, 2, 0, 4, 10, 2, 0, 2 };
+    memcpy(r + p, a4, sizeof a4), p += sizeof a4;
+    /* AAAA fd02::2 (pointer), TTL 7 */
+    static const uint8_t a6[] = { 0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 7, 0, 16, 0xfd, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    memcpy(r + p, a6, sizeof a6), p += sizeof a6;
+    /* an A of class CH: skipped */
+    static const uint8_t ch[] = { 0xc0, 12, 0, 1, 0, 3, 0, 0, 0, 7, 0, 4, 1, 1, 1, 1 };
+    memcpy(r + p, ch, sizeof ch), p += sizeof ch;
+    r[7] = 4;                                                   /* ANCOUNT */
+    memset(got, 0, sizeof got);
+    CHECK_EQ(dns_reply_addrs(r, p, n, addr_cb, got), 2);
+    static const uint8_t v4[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 2, 0, 2 };
+    static const uint8_t v6[16] = { 0xfd, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    CHECK(!memcmp(got[0], v4, 16) && got[0][16] == 1 && got[0][18] == 2);
+    CHECK(!memcmp(got[1], v6, 16) && got[1][18] == 7);
+    /* the last record cut by one byte: the first two still count, the walk stops there */
+    memset(got, 0, sizeof got);
+    CHECK_EQ(dns_reply_addrs(r, p - sizeof ch - 1, n, addr_cb, got), 1);
+    /* more records announced than there are: the walk stops at the message's end */
+    memset(got, 0, sizeof got);
+    r[7] = 9;
+    CHECK_EQ(dns_reply_addrs(r, p, n, addr_cb, got), 2);
+    /* a label of a reserved type (0x40) as the first owner name: nothing */
+    r[n] = 0x40;
+    CHECK_EQ(dns_reply_addrs(r, p, n, addr_cb, got), 0);
+    r[n] = 0xc0;
+    /* an A whose rdata length is not 4 (the last record, its length 5 taken): skipped */
+    r[7] = 1;
+    r[n + 3] = 1, r[n + 11] = 5;                                /* the CNAME made an A of 5 bytes */
+    memset(got, 0, sizeof got);
+    CHECK_EQ(dns_reply_addrs(r, n + 12 + 5, n, addr_cb, got), 0);
+    r[n + 11] = 4;                                              /* 4 bytes: the same record counts */
+    CHECK_EQ(dns_reply_addrs(r, n + 12 + 4, n, addr_cb, got), 1);
+    /* bounds of the question */
+    CHECK_EQ(dns_reply_addrs(r, p, p + 1, addr_cb, got), 0);
+    CHECK_EQ(dns_reply_addrs(r, 11, 11, addr_cb, got), 0);
+}
+
+/* dns_source_proven: a TCP query proves its source; a datagram only from a full address that completed a TCP
+ * handshake (account_tcp_seen). A client row made by a UDP flow proves nothing, nor does an address that the records
+ * name like a proven one (client_address truncate) */
+static void source_proven(void)
+{
+    struct sockaddr_storage cl, mapped, other;
+    socklen_t l;
+    memset(&cl, 0, sizeof cl);
+    memset(&mapped, 0, sizeof mapped);
+    memset(&other, 0, sizeof other);
+    CHECK(parse_ip("10.1.0.4", &cl, &l) && parse_ip("::ffff:10.1.0.4", &mapped, &l) && parse_ip("10.1.0.5", &other, &l));
+    CHECK(account_init(16, true));
+    CHECK(dns_source_proven(&cl, true));
+    CHECK(!dns_source_proven(&cl, false));
+    account_add(NULL, "10.1.0.4", 44, 28, false);                 /* a UDP flow of that source: a client row */
+    CHECK(!dns_source_proven(&cl, false));                      /* proves nothing */
+    /* the records name clients by their /24 (client_address truncate): 10.1.0.4 and 10.1.0.5 share a row */
+    clientaddr_set(CA_TRUNCATE, 24, 64, NULL);
+    account_tcp_seen(&cl);                                      /* 10.1.0.4 connected over TCP */
+    char k4[CLIENTADDR_LEN], k5[CLIENTADDR_LEN];
+    clientaddr_text(&cl, false, k4, sizeof k4);
+    clientaddr_text(&other, false, k5, sizeof k5);
+    CHECK(!strcmp(k4, k5));                                     /* one key in the records */
+    account_add("a.example", k4, 1, 1, false);
+    CHECK(dns_source_proven(&cl, false));
+    CHECK(dns_source_proven(&mapped, false));                   /* over a dual-stack socket: the same address */
+    CHECK(!dns_source_proven(&other, false));                   /* the same key, not the proven address */
+    clientaddr_set(CA_FULL, 0, 0, NULL);
+    account_free();
+    CHECK(account_init(16, false));                             /* without the client table: the same */
+    account_tcp_seen(&cl);
+    CHECK(dns_source_proven(&cl, false) && !dns_source_proven(&other, false));
+    account_free();
+    CHECK(account_init(0, true));                               /* accounting off: nothing kept */
+    account_tcp_seen(&cl);
+    CHECK(!dns_source_proven(&cl, false));
+    account_free();
+}
+
 int main(void)
 {
+    source_proven();
+    reply_addrs();
     parse();
     build();
     matches();

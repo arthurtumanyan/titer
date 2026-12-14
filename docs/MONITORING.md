@@ -103,6 +103,9 @@ The answer is the Prometheus text format 0.0.4 (`# HELP` and `# TYPE` before eac
 | `titer_bytes_total{direction,proto}` | counter | with a quic listener: the bytes of its flows as they move, `proto` `quic` or `udp`; the samples without `proto` stay the TCP connections' |
 | `titer_quic_flows_total{listener,result}` | counter | with a quic listener: flows ended, per listener (its name, or its address) and access-log result (`closed`, `denied`, `refused`, `loop`, `no-destination`, `bad-hello`, `hello-timeout`, `resolve-failed`, `resolve-timeout`, `drained`, `stopped`, `killed`) |
 | `titer_quic_flows_active{listener}` | gauge | flows open now, per quic listener |
+| `titer_forward_dropped_total{proto,port}` | counter | with feature firewall and `firewall_forward deny` (titer.conf(5)): forwarded packets of the clients of `firewall_interfaces` that titer did not take, dropped by the chain `forward_deny`, per protocol (`tcp` or `udp`, and with `firewall_forward deny strict` every other protocol but ICMP and ICMPv6: `gre`, `esp`, `sctp`, `ipv6` for IPv6 in IPv4, ... or the number) and destination port (a later IP fragment counts as port `0`); 128 protocol and port pairs apart, the rest of each protocol as `port="other"`; counted through NFLOG, at most 1000 drops a second (more are dropped but not counted) |
+| `titer_forward_drop_log{reason}` | gauge | 1 while titer reads the drops (NFLOG group 29801 bound, `reason="counting"`), 0 when it cannot: `restart_needed` (started without `CAP_NET_ADMIN`, or deny turned on by a reload: the group is bound only at a start, before the user switch, or handed over by a binary upgrade), `busy` (the group held by another process), `module_missing` (the kernel module nfnetlink_log is not loaded: `titer system apply` loads it; a titer that kept `CAP_NET_ADMIN` binds the group within a second, any other at its next restart), `sandbox` (a sandbox refuses netlink sockets: a unit's `RestrictAddressFamilies=` without `AF_NETLINK`), `error`, `off` (deny no longer asked for); present with `firewall yes` and `firewall_forward deny`, or after drops were counted |
+| `titer_forward_drop_log_lost_total` | counter | times the kernel discarded drop messages because titer read them too slowly (the drops themselves still happened) |
 | `titer_dns_queries_total{listener,answer}` | counter | with a dns listener: queries answered, per listener (its name, or its address) and answer kind (`answered`, `blocked`, `nodata`, `forwarded`, `servfail`, `refused`; see docs/ADMIN.md "Queries in the access log and the metrics") |
 | `titer_dns_forward_failures_total` | counter | with a dns listener: tries of forwarded queries that got no usable reply; the next server of `dns_upstream` is asked, SERVFAIL after the last |
 | `titer_rules` | gauge | rules in use, `titerctl rules add` included |
@@ -123,7 +126,7 @@ Which series exist:
 
 - The quic and dns families appear only when titer has a listener of that mode; `titer_quic_flows_total` then has a sample for every listener and result, zeros included, and so has `titer_dns_queries_total` for every listener and answer kind.
 - `titer_backend_*` has one series per upstream address of an `upstream` list with more than one entry, from its first health check or the first connection sent to it (with `health_check off`: the first connection).
-- The per-host series exist only while accounting is on; there is one per accounting row, up to the 10000 host names with the most bytes (with more rows `/metrics` would be too large to scrape; `/stats` and `titerctl top` show the others). The rows `(none)` (connections without a host name) and `(other)` (names beyond `account_max`) are series too.
+- The per-host series exist only while accounting is on; there is one per accounting row, up to the 10000 host names with the most bytes (with more rows `/metrics` would be too large to scrape; `/stats` and `titerctl top` show the others). The rows of addresses (connections without a host name), `(none)` (without a destination) and `(other)` (names beyond `account_max`) are series too.
 - Per-client totals are not exported as metrics (they can be many, and they are personal data); they are in `/stats` and `titerctl top clients`, named as `client_address` says, or left out with `account_clients no`.
 
 Queries that answer the usual questions:
@@ -148,6 +151,7 @@ Queries that answer the usual questions:
  "version": "1.0.0", "uptime": 2, "rules": 3, "proxy_name": "edge-office", "roles": ["proxy"],
  "connections": {"accepted": 5, "active": 0, "closed": 5, "denied": 1, "refused_limit": 0, "refused_loop": 0},
  "bytes": {"up": 476, "down": 2196},
+ "forward_drops": {"bound": false, "reason": "off", "lost": 0, "dropped": [], "flows": 0, "flows_evicted": 0, "unlogged": 0, "top": []},
  "quic": {"bytes": {"quic": {"up": 0, "down": 0}, "udp": {"up": 0, "down": 0}}, "flows": []},
  "accounting": true, "account_clients": true,
  "hosts": [
@@ -183,6 +187,22 @@ Every key is always present (lists may be empty); numbers are unsigned integers.
 | `connections.refused_loop` | number | refused as a loop |
 | `bytes.up` | number | bytes relayed client to server by TCP connections |
 | `bytes.down` | number | bytes relayed server to client by TCP connections |
+| `forward_drops.bound` | boolean | with feature firewall: titer reads the drops of `firewall_forward deny` (`titer_forward_drop_log`) |
+| `forward_drops.reason` | string | `counting`, `restart_needed`, `busy`, `module_missing`, `sandbox`, `error` or `off`, as the label of `titer_forward_drop_log` |
+| `forward_drops.lost` | number | times drop messages were lost (`titer_forward_drop_log_lost_total`) |
+| `forward_drops.dropped[].proto` | string | the protocol of dropped packets, as in `titer_forward_dropped_total` |
+| `forward_drops.dropped[].port` | number or string | the destination port (`"other"` for the ports beyond the 128 pairs counted apart) |
+| `forward_drops.dropped[].packets` | number | packets dropped since titer started |
+| `forward_drops.flows` | number | flows (client, protocol, destination address and port) whose refusals titer keeps for the access log, at most 4096 |
+| `forward_drops.flows_evicted` | number | flows dropped from that table to make room (the least recently refused) |
+| `forward_drops.unlogged` | number | refusals of flows dropped before a line named them, waiting for their one line of client `-` |
+| `forward_drops.top[].client` | string | the 16 flows refused most, most first: the client, as `client_address` writes it |
+| `forward_drops.top[].dst` | string | the destination address, with `:PORT` (`[ADDR]:PORT` for IPv6) for TCP, UDP and SCTP |
+| `forward_drops.top[].proto` | string | the protocol (`tcp`, `udp`, `gre`, `esp`, `sctp`, `ipv6`, ... or its number) |
+| `forward_drops.top[].port` | number | the destination port (TCP, UDP and SCTP only) |
+| `forward_drops.top[].packets` | number | refusals of the flow since it was seen first |
+| `forward_drops.top[].first` | number | when the flow was refused first (Unix time) |
+| `forward_drops.top[].last` | number | when it was refused last (Unix time) |
 | `quic.bytes.quic.{up,down}` | number | bytes of quic listeners' flows decided as QUIC, each way (zero without a quic listener) |
 | `quic.bytes.udp.{up,down}` | number | bytes of quic listeners' flows decided as plain UDP, each way |
 | `quic.flows[].listener` | string | a quic listener: its name, or its address without one |
@@ -190,7 +210,7 @@ Every key is always present (lists may be empty); numbers are unsigned integers.
 | `quic.flows[].total.{closed,denied,refused,loop,no-destination,bad-hello,hello-timeout,resolve-failed,resolve-timeout,drained,stopped,killed}` | number | flows of that listener ended, per access-log result |
 | `accounting` | boolean | accounting is on (`account_max` is not 0) |
 | `account_clients` | boolean | the per-client table is kept (`account_clients yes`) |
-| `hosts[].host` | string | a host name; `(none)` for connections without one, `(other)` for names beyond `account_max` |
+| `hosts[].host` | string | a host name; for a connection without one its destination's address (or the name its client looked up for that address through a dns listener of this titer), `(none)` without a destination, `(other)` for names beyond `account_max` |
 | `hosts[].conns` | number | finished connections of that name, denied ones included |
 | `hosts[].denied` | number | denied connections of that name |
 | `hosts[].up` | number | bytes client to server |
@@ -245,7 +265,7 @@ $ titerctl conns
 
 | field | meaning |
 |---|---|
-| ID | the number `titerctl kill` takes; connections and flows share one counter |
+| ID | the number `titerctl kill` takes; connections and flows share one counter, counted from 1 when titer starts, each accepted connection or new flow taking the next, never reused while titer runs; a binary upgrade carries the counter on (the new process starts 2^24 above the old one's last id, so that the ids of both stay apart while the old one drains) |
 | listener | the listener's name, `-` without one |
 | client | as `client_address` says |
 | destination | address and port, `-` while the hello is read |
@@ -306,7 +326,7 @@ With `access_log FILE json` the same fields are written as one JSON object per l
 {"time":"2026-11-05T10:15:02Z","listener":"lan","client":"10.1.0.2:51234","dst":"10.2.0.2:443","host":"www.example.com","proto":"tls","rule":3,"result":"ok","up":517,"down":48211,"ms":840}
 ```
 
-Results of TCP connections: `ok`, `denied`, `client-closed`, `client-reset`, `upstream-reset`, `connect-failed`, `connect-timeout`, `via-failed`, `idle-timeout`, `malformed-http`, `bad-hello`, `bad-proxy-header`, `loop`, `no-destination`, `no-upstream`, `resolve-failed`, `resolve-timeout` (a name titer looks up: sni listeners, names in `upstream` and `via`), `shutdown`, `drained` (still open when a drain ended at `drain_timeout`), `killed` (ended by `titerctl kill`), `error`, and on proxy and socks listeners `bad-request`, `auth-required`, `user-feature` (a login without the feature `proxy_user_features` gives it), `user-revoked` (an open connection ended because its login left `proxy_users` or lost the feature it uses), `client-error` (the client's connection failed while titer read its request or answered it), and for rules with `header` `bad-request` and `bad-response`. `client-reset` and `upstream-reset` mean that side reset the connection or was already gone when titer wrote to it (a browser that closes a tab); `error` is anything else, and its reason is logged (`relay: client side: ...`). On proxy and socks listeners, a client that sends nothing within `hello_timeout` (browsers open spare connections to their proxy ahead of time) ends as `idle-timeout`; a request that is incomplete then is a `bad-request`. A name that resolves to `0.0.0.0` or `::` (the answer of DNS blocklists) ends as `no-destination` without a connection: that address would reach titer's own machine. What the client sees for each refusal is in docs/handbook/11-rule-model.md "deny, and what each client sees".
+Results of TCP connections: `ok`, `denied`, `client-closed`, `client-reset`, `upstream-reset`, `client-gone`, `upstream-gone`, `connect-failed`, `connect-timeout`, `via-failed`, `idle-timeout`, `malformed-http`, `bad-hello`, `bad-proxy-header`, `loop`, `no-destination`, `no-upstream`, `resolve-failed`, `resolve-timeout` (a name titer looks up: sni listeners, names in `upstream` and `via`), `shutdown`, `drained` (still open when a drain ended at `drain_timeout`), `killed` (ended by `titerctl kill`), `error`, and on proxy and socks listeners `bad-request`, `auth-required`, `user-feature` (a login without the feature `proxy_user_features` gives it), `user-revoked` (an open connection ended because its login left `proxy_users` or lost the feature it uses), `client-error` (the client's connection failed while titer read its request or answered it), and for rules with `header` `bad-request` and `bad-response`. `client-reset` and `upstream-reset` mean that side reset the connection or was already gone when titer wrote to it (a browser that closes a tab); `client-gone` and `upstream-gone` mean that side vanished without a close (a pulled cable, a machine switched off): its keepalive probes, or data titer sent to it, stayed unanswered for the time of `keepalive` (default 60 s + 3 x 10 s); `error` is anything else, and its reason is logged (`relay: client side: ...`). On proxy and socks listeners, a client that sends nothing within `hello_timeout` (browsers open spare connections to their proxy ahead of time) ends as `idle-timeout`; a request that is incomplete then is a `bad-request`. A name that resolves to `0.0.0.0` or `::` (the answer of DNS blocklists) ends as `no-destination` without a connection: that address would reach titer's own machine. What the client sees for each refusal is in docs/handbook/11-rule-model.md "deny, and what each client sees".
 
 Connections refused at `max_connections` or `max_connections_per_client` get no line (they are counted in `titer_connections_refused_total{reason="limit"}`).
 
@@ -351,7 +371,7 @@ A message that the syslog socket cannot take at once (the daemon is behind) is d
 
 ## Accounting
 
-A connection is counted when it ends: in the row of its host name (`(none)` without one) and of its client address. Denied connections count too, with the bytes that went up (none: a denied connection never reaches a server). QUIC flows count as connections; a SOCKS5 UDP association counts as its TCP connection. When a table has `account_max` rows, further names count under `(other)`; a busy guest network may want a larger table, an embedded router a smaller one, and `account_max 0` turns accounting off. A table takes 144 to 288 bytes per row of `account_max` (its slots, kept at most half full, their number rounded up to a power of two) and up to 64 bytes per row for the names, which are written only as rows are used: about 210 KB per table for the default 1024 rows. Totals start at zero with each start of titer.
+A connection is counted when it ends: in the row of its host name and of its client address. A connection or flow without a host name (plain UDP, TLS without a server name, other TCP) counts in the row of its destination's address (`203.0.113.7`, `2001:db8::7`), or of the name its client looked up for that address through a dns listener of this titer: the A and AAAA records of the answers it relays are kept per client address (at most 1024 entries, about 300 KB made at the first answer, each for its TTL, at least 5 minutes and at most an hour), only the asking client's connections take the name, and a connection keeps the row it took first; only answers to a query over TCP, or over UDP from an address that completed a TCP handshake with titer within the last hour (the full address, whatever `client_address` makes of it in the records; at most 1024 addresses, about 24 KB, kept only while a dns listener runs), give names, so a datagram or a UDP flow with a forged source names nothing for an address that never connected over TCP (one forged as such an address still can: a datagram proves no source), and the entries' places come from a hash keyed anew at each start (SipHash-2-4), so that no entry can be aimed at another's place; `(none)` remains for a connection without a destination (a reverse or sni listener, reached at titer's own address). Denied connections count too, with the bytes that went up (none: a denied connection never reaches a server). QUIC flows count as connections; a SOCKS5 UDP association counts as its TCP connection. When a table has `account_max` rows, further names count under `(other)`; a busy guest network may want a larger table, an embedded router a smaller one, and `account_max 0` turns accounting off. A table takes 144 to 288 bytes per row of `account_max` (its slots, kept at most half full, their number rounded up to a power of two; 240 to 480 bytes with the build feature api) and up to 64 bytes per row for the names, which are written only as rows are used: about 210 KB per table for the default 1024 rows. Totals start at zero with each start of titer. With the build feature api the bytes of an open connection or QUIC flow are added to its rows every 250 ms (each worker keeps a list of the connections that moved bytes since), so a transfer shows in its rows within a quarter of a second after its last byte; each query of a dns listener counts in `dns_queries`, `dns_up` and `dns_down` of its client: in its client row where a connection or a query over TCP made it (a query over TCP also as a connection with its bytes, a UDP query in the DNS counters alone), else, for a UDP query, in a DNS-only table of `account_max` rows with its own `(other)` (the memory of a client table again), never moved into the client table, so that forged datagram sources take no client row; a query never makes a host row.
 
 The totals are read through `/stats`, `titerctl top` and, for hosts, the `titer_host_*` metrics.
 

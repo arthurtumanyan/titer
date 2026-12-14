@@ -232,6 +232,17 @@ journalctl -u titer -b --no-pager | grep -o 'Watchdog timeout' | head -n 1
 for i in $(seq 100); do q=$(systemctl show -p MainPID --value titer); [ "$q" != "$p" ] && [ "$q" != 0 ] && break; sleep 0.1; done
 [ "$q" != "$p" ] && echo restarted
 systemctl show -p LimitNOFILE titer
+cp /etc/titer/titer.conf /etc/titer/titer.conf.keep
+printf '[Service]\nAmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW\n' > /etc/systemd/system/titer.service.d/quic.conf
+printf 'listen 127.0.0.1:3910 proxy\nlisten 0.0.0.0:4433 quic\nlisten 127.0.0.1:5353 dns answer=10.9.9.9\nworkers 4\nrules /etc/titer/rules.quic\ndefault allow\nadmin_socket /run/titer/titer.sock\n' > /etc/titer/titer.conf
+printf '* -> allow\n' > /etc/titer/rules.quic
+systemctl daemon-reload
+since=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl restart titer && systemctl is-active titer > /dev/null && echo quic-active
+echo "fdwarn=$(journalctl -u titer --since "$since" --no-pager | grep -c 'open-file limit' || true)"
+mv /etc/titer/titer.conf.keep /etc/titer/titer.conf && rm /etc/systemd/system/titer.service.d/quic.conf /etc/titer/rules.quic
+# the two starts of this step leave the later chapters systemd's whole start limit (5 in 10 s)
+systemctl daemon-reload && systemctl reset-failed titer && systemctl restart titer
 DEBIAN_FRONTEND=noninteractive apt-get -qq install -y auditd > /dev/null 2>&1 && ausyscall x86_64 272
 """, timeout=400)
     o = r.stdout.split()
@@ -241,8 +252,10 @@ DEBIAN_FRONTEND=noninteractive apt-get -qq install -y auditd > /dev/null 2>&1 &&
           "active" in o and any(l.strip().isdigit() and int(l) > 0 for l in r.stdout.splitlines()[1:3]), r.stdout + r.stderr)
     check("chapter 15: a stopped worker: `Watchdog timeout` in the journal, titer restarted",
           "Watchdog" in r.stdout and "restarted" in o, r.stdout + r.stderr)
-    check("chapter 15: systemd's default hard limit of open files: 524288 (LimitNOFILE of the unit)",
-          "LimitNOFILE=524288" in r.stdout, r.stdout)
+    check("chapter 15: the shipped unit's hard limit of open files: 1048576 (LimitNOFILE=1024:1048576)",
+          "LimitNOFILE=1048576" in r.stdout, r.stdout)
+    check("chapter 15: the default max_connections with quic and dns listeners (4 workers) starts under the shipped "
+          "unit without the open-file warning", "quic-active" in o and "fdwarn=0" in o, r.stdout + r.stderr)
     check("chapter 15: `ausyscall 272` names the call (x86_64: unshare)", r.stdout.strip().endswith("unshare"),
           r.stdout + r.stderr)
 

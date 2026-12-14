@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan
- * AES-128-GCM (NIST SP 800-38D) with a 96-bit IV and a 128-bit tag, the AEAD of QUIC
- * Initial packets (RFC 9001 section 5.3).
+ * AES-GCM (NIST SP 800-38D) with a 96-bit IV and a 128-bit tag: AES-128-GCM, the AEAD of QUIC
+ * Initial packets (RFC 9001 section 5.3), and AES-256-GCM (the key size is the context's: aes128_init
+ * or aes256_init). GHASH multiplies without branches or lookups that depend on the hash key or the
+ * data.
  */
 #ifndef TITER_GCM_H
 #define TITER_GCM_H

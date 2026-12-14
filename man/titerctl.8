@@ -86,7 +86,7 @@ The flows of quic listeners are listed the same way, with
 or
 .BI proto= udp
 at the end of the line; their STATE is hello (the ClientHello is being read), resolve (an upstream name is being
-looked up), flow (relayed) or dropped (denied: its datagrams are dropped until it is idle). Connections and flows
+looked up), flow (relayed) or dropped (denied or refused: its datagrams are dropped until none came for hello_timeout). Connections and flows
 share one sequence of IDs.
 .TP
 .BI kill " ID"
@@ -110,7 +110,8 @@ No more connections are accepted (the listening sockets are closed); titer exits
 or after DURATION (e.g. 30s, 5m; without one,
 .B drain_timeout
 of
-.BR titer.conf (5)),
+.BR titer.conf (5),
+30 s unless it is set),
 when the rest are closed (access log result
 .BR drained ).
 titer exits with status 0. A SIGTERM during the drain waits for it (see
@@ -129,6 +130,8 @@ feature answers with exit status 1 and says so.
 .B rules show
 Every rule in use, in order, as it was written:
 .I N ORIGIN:LINE: RULE.
+Control characters (a carriage return or a terminal escape in a comment of a rule from a network source) are shown
+as \exHH.
 .TP
 .BI "rules add" " RULE"
 A rule is added ahead of all others, used at once by new connections. Added rules stay across reloads, until titer

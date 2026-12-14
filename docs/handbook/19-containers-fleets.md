@@ -365,6 +365,7 @@ systemctl enable --now titer@edge2
 | `redis_channel titer:reload` | a PUBLISH on it reloads every titer at once; without it each one polls every `source_interval` |
 | `account_redis redis://.../titer:acct` | every titer adds its totals to the same hashes: Redis holds the fleet's |
 | `titer-src`, `titer-acct` | titer's two Redis users: reading the policy (`GET`, `SMEMBERS`, `SUBSCRIBE`), and `HINCRBY` on `titer:acct:*` alone; neither may change the rules |
+| `titer-src@...?password_file=/etc/titer/redis.pw` | the same URLs with the passwords in files of titer's user (mode 0600) in place of titer.conf: titer.conf then holds no secret and can be deployed as it is; a new password is a new file and a reload (chapter 12, "The password from a file") |
 
 titer.conf itself stays a file on each machine (it holds the addresses of that machine), deployed by the fleet's configuration management; `titer -t` checks it before the reload the deployment triggers.
 

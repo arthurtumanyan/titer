@@ -192,6 +192,8 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
     if (s->result != QUIC_MORE)
         return s->result;
     bool first = s->version == 0, used = false, small = false;
+    const uint8_t *fdcid = NULL;     /* the connection ID of the datagram's first packet */
+    size_t fdcid_len = 0;
     rd_t r = rd_init(dgram, len);
     /* coalesced packets (RFC 9000 section 12.2); a short header runs to the datagram end */
     while (rd_left(&r)) {
@@ -209,6 +211,10 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
         }
         if (!rd_vec8(&r, &dcid) || dcid.len > QUIC_CID_MAX || !rd_vec8(&r, &scid) || scid.len > QUIC_CID_MAX)
             break;
+        if (!fdcid) {
+            fdcid = rd_ptr(&dcid);
+            fdcid_len = dcid.len;
+        }
         unsigned type = b0 >> 4 & 3, initial = ver == QUIC_V2 ? 1 : 0, retry = ver == QUIC_V2 ? 0 : 3;
         if (type == retry)            /* no Length field: nothing after it can be found */
             break;
@@ -236,16 +242,21 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
             continue;
         /* what a server discards titer must not read either, or the two could see different
          * ClientHellos: Initials in datagrams below 1200 bytes, a packet number used before
-         * (numbers from 64 on are not expected before the hello is complete) */
+         * (numbers from 64 on are not expected before the hello is complete: refused below) */
         if (len < QUIC_MIN_DGRAM) {
             small = true;
             continue;
         }
-        if (pn >= 64 || (s->pns >> pn & 1))
-            continue;
-        s->pns |= 1ull << pn;
         if (!s->version)
             s->version = ver;
+        /* an authenticated Initial that titer cannot place is refused, never skipped: a server
+         * reads an Initial whatever its packet number, and one behind a packet of another
+         * connection ID is read by a server that does not ignore it (RFC 9000 section 12.2) */
+        if (pn >= 64 || dcid.len != fdcid_len || memcmp(rd_ptr(&dcid), fdcid, fdcid_len) != 0)
+            return finish(s, QUIC_MALFORMED);
+        if (s->pns >> pn & 1)
+            continue;
+        s->pns |= 1ull << pn;
         used = true;
         int rc = frames(s, plain, n);
         if (rc != QUIC_MORE)

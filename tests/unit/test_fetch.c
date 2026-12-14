@@ -8,6 +8,9 @@
  */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -74,6 +77,151 @@ static void urls(void)
         CHECK((!ok && strstr(err, hl == 299 ? "host longer than 255" : "missing or too long host")) ||
               (fprintf(stderr, "  host of %d: '%s'\n", hl, ok ? "accepted" : err), 0));
     }
+}
+
+/* a file of mode m holding text, in dir */
+static void put_file(const char *path, const char *text, mode_t m)
+{
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fputs(text, f);
+    fclose(f);
+    chmod(path, m);
+}
+
+/* the AUTH command resp_auth makes for u, as text ("" for none) */
+static const char *auth_of(const src_url *u)
+{
+    static char b[512];
+    size_t n = resp_auth(b, sizeof b - 1, u);
+    b[n] = '\0';
+    return b;
+}
+
+static void pwfile_urls(void)
+{
+    /* proves: F-REDIS-PWFILE */
+    src_url u;
+    char pf[CFG_PATH_MAX];
+    CHECK(src_url_parse("redis://titer@10.0.0.5/0/titer:msg?password_file=/etc/titer/redis.pw", &u, err, sizeof err));
+    CHECK(u.kind == SRC_REDIS && !strcmp(u.user, "titer") && !u.pass[0] && !strcmp(u.pwfile, "/etc/titer/redis.pw") &&
+          !strcmp(u.key, "titer:msg") && u.db == 0 && !strcmp(u.host, "10.0.0.5"));
+    CHECK(src_url_parse("redis://h:7000/2/k?password_file=/p.pw", &u, err, sizeof err) && !u.user[0] && !u.pass[0] &&
+          !strcmp(u.pwfile, "/p.pw") && u.port == 7000 && u.db == 2 && !strcmp(u.key, "k"));
+    CHECK(src_url_parse("redis://:pw?x@h/k", &u, err, sizeof err) && !strcmp(u.pass, "pw?x") && !u.pwfile[0]);
+    CHECK(src_url_parse("redis://h/k", &u, err, sizeof err) && !u.pwfile[0]);
+    CHECK(src_url_pwfile("redis://titer@h/k?password_file=/a/b.pw", pf) && !strcmp(pf, "/a/b.pw"));
+    CHECK(src_url_pwfile("redis://h/k?maxlen=5&password_file=/a/c", pf) && !strcmp(pf, "/a/c"));
+    char key[CFG_PWKEY_MAX];                    /* where the password goes: scheme, user, host, port, file */
+    unsigned kf;
+    CHECK(src_url_pwkey("redis://titer@RedisHost/2/k?password_file=/a/b", key, &kf) == 1 && kf == FETCH_PWKEY_NAME &&
+          !strcmp(key, "redis://titer@redishost:6379?password_file=/a/b"));
+    CHECK(src_url_pwkey("redis://10.0.0.5:6380/k?maxlen=5&password_file=/a/c", key, &kf) == 1 && kf == 0 &&
+          !strcmp(key, "redis://@10.0.0.5:6380?password_file=/a/c"));
+    CHECK(src_url_pwkey("redis://u@[::1]:7000/k?password_file=/a/c", key, &kf) == 1 && kf == 0 &&
+          !strcmp(key, "redis://u@[::1]:7000?password_file=/a/c"));
+    CHECK(src_url_pwkey("redis://u:p@h/k", key, &kf) == 0 && src_url_pwkey("/etc/titer/rules.conf", key, &kf) == 0);
+    /* a URL not read whole has no key (never one cut short, which could equal another's): -1 */
+    CHECK(src_url_pwkey("redis://h:99999/k?password_file=/a/c", key, &kf) == -1 && !key[0] && !kf);
+    CHECK(src_url_pwkey("redis://u:@h/k?password_file=/a/c", key, &kf) == -1 && !key[0]);
+    {                                           /* the longest key there is fits whole */
+        char url[2048], pfl[CFG_PATH_MAX], usr[64], hst[256];
+        memset(usr, 'u', 63), usr[63] = '\0';
+        memset(hst, 'h', 253), hst[253] = '\0';
+        pfl[0] = '/', memset(pfl + 1, 'p', CFG_PATH_MAX - 2), pfl[CFG_PATH_MAX - 1] = '\0';
+        snprintf(url, sizeof url, "redis://%s@%s:65535/k?password_file=%s", usr, hst, pfl);
+        CHECK(src_url_pwkey(url, key, &kf) == 1 && strlen(key) == 9 + 63 + 1 + 253 + 6 + 15 + CFG_PATH_MAX - 1 - 1 &&
+              !strcmp(key + strlen(key) - 4, "pppp"));
+    }
+    CHECK(!src_url_pwfile("redis://h/k", pf) && !src_url_pwfile("riak://h/b/k?password_file=/x", pf) &&
+          !src_url_pwfile("/etc/rules?password_file=/x", pf));
+    CHECK(!src_url_pwfile("redis://:p@q?password_file=x@h/k", pf));
+    CHECK(src_url_parse("redis://:p@q?z@h/k", &u, err, sizeof err) && !strcmp(u.pass, "p@q?z"));
+    CHECK(!src_url_pwfile("redis://:p?password_file=x@h/k", pf));                /* inside an inline password */
+    CHECK(src_url_parse("redis://:p?password_file=x@h/k", &u, err, sizeof err) && !strcmp(u.pass, "p?password_file=x") &&
+          !u.pwfile[0]);
+    static const struct { const char *u, *e; } BADS[] = {
+        { "redis://:pw@h/k?password_file=/p", "together" },
+        { "redis://u:pw@h/k?password_file=/p", "together" },
+        { "redis://u@h/k", "credentials" },
+        { "redis://@h/k?password_file=/p", "empty user" },
+        { "redis://h/k?password_file=p", "absolute path" },
+        { "redis://h/k?password_file=", "absolute path" },
+        { "redis://h/k?password_file=/a b", "absolute path" },
+        { "redis://h/k?password_file=/a%20b", "absolute path" },
+        { "redis://h/k?password_file=/a&password_file=/b", "twice" },
+        { "redis://h/k?password_file=/a&", "trailing" },
+        { "redis://h/k?", "empty query" },
+        { "redis://h/k?maxlen=5", "unknown parameter" },
+        { "redis://h/k?pass=x", "unknown parameter" },
+        { "redis://h?password_file=/p", "expected a path" },
+        { "redis://h/?password_file=/p", "key" },
+    };
+    for (size_t i = 0; i < sizeof BADS / sizeof BADS[0]; i++) {
+        bool ok = src_url_parse(BADS[i].u, &u, err, sizeof err);
+        CHECK((!ok && strstr(err, BADS[i].e)) || (fprintf(stderr, "  '%s': %s '%s'\n", BADS[i].u, ok ? "accepted" : "error",
+                                                           ok ? "" : err), 0));
+    }
+
+    /* the files: read, checked, used by AUTH, read again, a failed reading changes nothing */
+    char dir[] = "/tmp/titer-pwfile-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char p[2][CFG_PATH_MAX];
+    snprintf(p[0], sizeof p[0], "%s/a.pw", dir);
+    snprintf(p[1], sizeof p[1], "%s/b.pw", dir);
+    put_file(p[0], "first-secret\n", 0600);
+    put_file(p[1], "other\r\n", 0400);
+    char url[400];
+    snprintf(url, sizeof url, "redis://titer@h/k?password_file=%s", p[0]);
+    CHECK(src_url_parse(url, &u, err, sizeof err));
+    CHECK_STR(auth_of(&u), "");                                         /* not read yet: no AUTH */
+    CHECK(fetch_dial(&u, 100, 0, err, sizeof err) < 0 && strstr(err, "not read"));
+    CHECK(fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 2, getuid(), err, sizeof err));
+    CHECK_STR(auth_of(&u), "*3\r\n$4\r\nAUTH\r\n$5\r\ntiter\r\n$12\r\nfirst-secret\r\n");
+    src_url v;
+    snprintf(url, sizeof url, "redis://h/k?password_file=%s", p[1]);
+    CHECK(src_url_parse(url, &v, err, sizeof err));
+    CHECK_STR(auth_of(&v), "*2\r\n$4\r\nAUTH\r\n$5\r\nother\r\n");      /* CRLF taken off, no user: AUTH PASSWORD */
+    put_file(p[0], "second-secret", 0600);                              /* changed: used after the next reading */
+    CHECK_STR(auth_of(&u), "*3\r\n$4\r\nAUTH\r\n$5\r\ntiter\r\n$12\r\nfirst-secret\r\n");
+    CHECK(fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err));
+    CHECK_STR(auth_of(&u), "*3\r\n$4\r\nAUTH\r\n$5\r\ntiter\r\n$13\r\nsecond-secret\r\n");
+    CHECK_STR(auth_of(&v), "*2\r\n$4\r\nAUTH\r\n$5\r\nother\r\n");      /* an older reading's file stays known */
+    static const struct { const char *text; mode_t m; const char *e; } REFUSED[] = {
+        { "third\n", 0644, "readable or writable by others" },
+        { "third\n", 0620, "readable or writable by others" },
+        { "two\nlines\n", 0600, "one line" },
+        { "\n", 0600, "one line" },
+        { "", 0600, "one line" },
+        { "a\r\rb\n", 0600, "one line" },
+    };
+    for (size_t i = 0; i < sizeof REFUSED / sizeof REFUSED[0]; i++) {
+        put_file(p[0], REFUSED[i].text, REFUSED[i].m);
+        bool ok = fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err);
+        CHECK((!ok && strstr(err, REFUSED[i].e) && strstr(err, p[0]) && !strstr(err, "third") && !strstr(err, "lines")) ||
+              (fprintf(stderr, "  file %zu: %s '%s'\n", i, ok ? "accepted" : "error", ok ? "" : err), 0));
+        CHECK_STR(auth_of(&u), "*3\r\n$4\r\nAUTH\r\n$5\r\ntiter\r\n$13\r\nsecond-secret\r\n");   /* the old one kept */
+    }
+    char longpw[200];
+    memset(longpw, 'x', 128);
+    strcpy(longpw + 128, "\n");                                          /* 128 bytes and the line break */
+    put_file(p[0], longpw, 0600);
+    CHECK(!fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err) && strstr(err, "limit"));
+    longpw[127] = '\n';
+    longpw[128] = '\0';                                                  /* 127 bytes: the longest */
+    put_file(p[0], longpw, 0600);
+    CHECK(fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err));
+    CHECK(strstr(auth_of(&u), "$127\r\nxxx") != NULL);
+    unlink(p[0]);
+    CHECK(!fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err) &&
+          strstr(err, "No such file"));
+    CHECK(symlink(p[1], p[0]) == 0);                                     /* a link is not followed */
+    CHECK(!fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err));
+    unlink(p[0]);
+    unlink(p[1]);
+    rmdir(dir);
 }
 
 static void resp(void)
@@ -271,6 +419,20 @@ static void url_bytes(void)
     src_url_parse("redis://:pw@[::1]/k", &u, err, sizeof err);
     src_url_name(&u, name, sizeof name);
     CHECK_STR(name, "redis://[::1]:6379/k");
+    /* a password with '@': the credentials end at the last '@' before the path, and no part of
+     * the password reaches the name (nor the messages that use it) */
+    CHECK(src_url_parse("redis://u:S3cr@tP@ss@h:7/k", &u, err, sizeof err));
+    CHECK_STR(u.user, "u");
+    CHECK_STR(u.pass, "S3cr@tP@ss");
+    CHECK_STR(u.host, "h");
+    src_url_name(&u, name, sizeof name);
+    CHECK_STR(name, "redis://h:7/k");
+    CHECK(!src_url_parse("redis://u:S3cr@tP@ss@h!/k", &u, err, sizeof err) && strstr(err, "'h!'") && !strstr(err, "tP"));
+    /* an HTTP URL is named without its query, which may hold a token */
+    CHECK(http_url_parse("http://c.example:8080/in?token=t0k3n&x=1", &u, err, sizeof err));
+    src_url_name(&u, name, sizeof name);
+    CHECK_STR(name, "http://c.example:8080/in");
+    CHECK_STR(u.key, "/in?token=t0k3n&x=1");
     src_url_parse("riak://h/b/k", &u, err, sizeof err);
     src_url_name(&u, name, sizeof name);
     CHECK_STR(name, "riak://h:8098/buckets/b/keys/k");
@@ -970,9 +1132,131 @@ static void dial_pending(void)
     close(l);
 }
 
+/* ---- a URL with a password_file whose host is a name: not looked up through titer's own dns listener ---- */
+static int g_dns_fd = -1;
+static uint8_t g_dns_addr[4];                   /* what the fake server answers for every A question */
+static volatile int g_dns_queries;
+
+static void *dns_serve(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint8_t m[512];
+        struct sockaddr_storage from;
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(g_dns_fd, m, sizeof m, 0, (struct sockaddr *)&from, &fl);
+        if (n < 17)
+            return NULL;
+        g_dns_queries++;
+        size_t qe = 12;
+        while (qe < (size_t)n && m[qe])
+            qe += 1 + m[qe];
+        qe += 5;
+        uint16_t type = (uint16_t)((m[qe - 4] << 8) | m[qe - 3]);
+        uint8_t r[600];
+        memcpy(r, m, qe);
+        /* a forged answer first (another id), then the real one */
+        r[2] = 0x81, r[3] = 0x80, r[6] = 0, r[7] = type == 1 ? 1 : 0, r[8] = r[9] = r[10] = r[11] = 0;
+        size_t o = qe;
+        if (type == 1) {
+            const uint8_t rr[] = { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 };
+            memcpy(r + o, rr, sizeof rr);
+            o += sizeof rr;
+            memcpy(r + o, g_dns_addr, 4);
+            o += 4;
+        }
+        uint8_t forged[600];
+        memcpy(forged, r, o);
+        forged[0] ^= 0x5A;
+        forged[o - 1] = 99;
+        sendto(g_dns_fd, forged, o, 0, (struct sockaddr *)&from, fl);
+        sendto(g_dns_fd, r, o, 0, (struct sockaddr *)&from, fl);
+    }
+}
+
+static void resolve_pwfile(void)
+{
+    if (!FEAT_netsrc || !FEAT_dns)
+        return;
+    char dir[] = "/tmp/titer-rs-XXXXXX", pw[64], resolv[64], hosts[64], text[512], e2[512];
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(pw, sizeof pw, "%s/redis.pw", dir);
+    snprintf(resolv, sizeof resolv, "%s/resolv.conf", dir);
+    snprintf(hosts, sizeof hosts, "%s/hosts", dir);
+    put_file(pw, "pw-of-redis\n", 0600);
+    put_file(hosts, "127.0.0.1 localhost\n", 0644);
+    put_file(resolv, "nameserver 127.0.0.1\nnameserver ::1\n", 0644);    /* this machine only (titer could be it) */
+    fetch_resolver_files(resolv, hosts);
+    const char(*p)[CFG_PATH_MAX] = (const char(*)[CFG_PATH_MAX])pw;
+    CHECK(fetch_pwfiles_load(p, 1, getuid(), e2, sizeof e2));
+    /* the fake DNS server (dns_upstream), the "Redis" server it names */
+    g_dns_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t al = sizeof a;
+    CHECK(bind(g_dns_fd, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(g_dns_fd, (struct sockaddr *)&a, &al) == 0);
+    uint16_t dport = ntohs(a.sin_port);
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in b = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7F000002) };
+    socklen_t bl = sizeof b;
+    CHECK(bind(ls, (struct sockaddr *)&b, sizeof b) == 0 && listen(ls, 4) == 0 &&
+          getsockname(ls, (struct sockaddr *)&b, &bl) == 0);
+    memcpy(g_dns_addr, (uint8_t[]){ 127, 0, 0, 2 }, 4);
+    pthread_t th;
+    pthread_create(&th, NULL, dns_serve, NULL);
+    char url[256];
+    snprintf(url, sizeof url, "redis://redis.lab.test:%u/0/k?password_file=%s", ntohs(b.sin_port), pw);
+    src_url u;
+    CHECK(src_url_parse(url, &u, e2, sizeof e2));
+    config *c = calloc(1, sizeof *c);
+    /* a configuration with a dns listener read from disk, without dns_upstream: resolv.conf names only this machine */
+    snprintf(text, sizeof text, "listen 127.0.0.1:5399 dns\n");
+    CHECK(c && config_parse(text, "c", c, e2, sizeof e2));
+    fetch_resolver_plan(c, true);
+    int fd = fetch_dial(&u, 2000, 0, e2, sizeof e2);
+    CHECK(fd < 0 && strstr(e2, "redis.lab.test: a URL with a password_file is not resolved through titer's own dns "
+                           "listener") && g_dns_queries == 0);
+    /* dns_upstream of a text not read from disk: not taken */
+    snprintf(text, sizeof text, "listen 127.0.0.1:5399 dns\ndns_upstream 127.0.0.1:%u\n", dport);
+    CHECK(config_parse(text, "c", c, e2, sizeof e2));
+    fetch_resolver_plan(c, false);
+    fd = fetch_dial(&u, 2000, 0, e2, sizeof e2);
+    CHECK(fd < 0 && strstr(e2, "not resolved through titer's own dns listener") && g_dns_queries == 0);
+    /* dns_upstream of titer.conf read from disk: asked directly, its answer (the forged one with another id left) */
+    fetch_resolver_plan(c, true);
+    fd = fetch_dial(&u, 2000, 0, e2, sizeof e2);
+    CHECK((fd >= 0 && g_dns_queries >= 1) || (fprintf(stderr, "  %s\n", e2), 0));
+    if (fd >= 0) {
+        int s = accept(ls, NULL, NULL);
+        CHECK(s >= 0);
+        if (s >= 0)
+            close(s);
+        close(fd);
+    }
+    /* the hosts file first: its address, no question asked */
+    int q0 = g_dns_queries;
+    put_file(hosts, "127.0.0.1 localhost\n127.0.0.2 other Redis.Lab.Test\n", 0644);
+    fd = fetch_dial(&u, 2000, 0, e2, sizeof e2);
+    CHECK(fd >= 0 && g_dns_queries == q0);
+    if (fd >= 0) {
+        int s = accept(ls, NULL, NULL);
+        if (s >= 0)
+            close(s);
+        close(fd);
+    }
+    free(c);
+    shutdown(g_dns_fd, SHUT_RDWR);
+    close(g_dns_fd);
+    pthread_join(th, NULL);
+    close(ls);
+    fetch_resolver_files("/etc/resolv.conf", "/etc/hosts");
+    unlink(pw), unlink(resolv), unlink(hosts), rmdir(dir);
+}
+
 int main(void)
 {
     urls();
+    pwfile_urls();
+    resolve_pwfile();
     url_bytes();
     resp();
     resp_edges();

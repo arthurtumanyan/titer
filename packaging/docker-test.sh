@@ -6,7 +6,11 @@
 # (packaging/test-installed.sh, packaging/test-installed-openrc.sh): the user, the files, the service
 # start, a request through the proxy, titerctl, reload, an upgrade by SIGUSR2, removal and purge. Then the system
 # changes of firewall yes and their removal with the package (packaging/test-journal.sh, JOURNAL=0 leaves it out),
-# in a container of its own. Then titer and
+# in a container of its own. For the apks, a start that fails after titer system apply (packaging/test-start-failure.sh,
+# STARTFAIL=0 leaves it out). For the debs of Debian 13, the upgrade of a running unit after a change of the unit files
+# (packaging/test-unit-restart.sh, UNITRESTART=0 leaves it out).
+# INSTALL=0 leaves out the install test.
+# Then titer and
 # titer-monitoring in a third container with Prometheus and Grafana of the distribution
 # (packaging/test-installed-monitoring.sh: enable, the scrape of titer, the dashboard, disable, removal).
 #
@@ -95,18 +99,35 @@ FAIL $image: package build"
     # the example sets the installed package is held to (packaging/test-installed.sh, test-installed-openrc.sh)
     make -s --no-print-directory -C "$ROOT" list-examples FEATURES=full > "$dir/examples-full.txt"
     name=titer-pkgtest-$tag-$$
+    : > "$dir/install.log"
+    if [ "${INSTALL:-1}" = 1 ]; then
     start "$image" "$name"
     rm -f "$dir"/installed-*.bin
     docker exec "$name" sh /src/packaging/$test 2>&1 | tee "$dir/install.log"
     docker rm -f "$name" > /dev/null
     # the binaries the packages installed (copied out by the test) are stripped
     "$ROOT"/packaging/check-stripped.sh "titer (installed)":"$dir/installed-titer.bin" | tee -a "$dir/install.log"
+    fi
+    # the upgrade of a running unit: a restart when the unit files changed, the binary upgrade otherwise
+    # (packaging/test-unit-restart.sh, its own container; the debs of Debian 13 only; UNITRESTART=0: not)
+    if [ "${UNITRESTART:-1}" = 1 ] && [ "$tag" = debian-13 ]; then
+        echo "=== $image: upgrade of a running unit"
+        "$ROOT"/packaging/test-unit-restart.sh "$dir" 2>&1 | tee -a "$dir/install.log"
+    fi
     # the system changes and their removal with the package, in a container of its own (JOURNAL=0: not)
     if [ "${JOURNAL:-1}" = 1 ]; then
         echo "=== $image: system changes and removal"
         start "$image" "$name-jrn"
         docker exec "$name-jrn" sh /src/packaging/test-journal.sh 2>&1 | tee -a "$dir/install.log"
         docker rm -f "$name-jrn" > /dev/null
+    fi
+    # a start that fails after titer system apply leaves the machine as before, under OpenRC (the apks; STARTFAIL=0:
+    # not; packaging/test-start-failure.sh, its own container)
+    if [ "${STARTFAIL:-1}" = 1 ] && ls "$dir"/titer-[0-9]*-r0.apk > /dev/null 2>&1; then
+        echo "=== $image: a failed start"
+        start "$image" "$name-sf"
+        docker exec "$name-sf" sh /src/packaging/test-start-failure.sh 2>&1 | tee -a "$dir/install.log"
+        docker rm -f "$name-sf" > /dev/null
     fi
     # titer-monitoring in a container of its own: Prometheus and Grafana of the distribution (MONITORING=0: not)
     if [ "${MONITORING:-1}" = 1 ]; then

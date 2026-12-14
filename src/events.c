@@ -166,11 +166,8 @@ static bool redis_send(sink *k, const char *cmds, size_t n, long ncmd, char *err
     if (k->fd < 0) {
         if ((k->fd = fetch_dial(&k->u, to, 0, err, errlen)) < 0)
             return false;
-        if (k->u.pass[0]) {
-            const char *a3[] = { "AUTH", k->u.user, k->u.pass }, *a2[] = { "AUTH", k->u.pass };
-            hl += k->u.user[0] ? resp_command(head, sizeof head, 3, a3) : resp_command(head, sizeof head, 2, a2);
+        if ((hl = resp_auth(head, sizeof head, &k->u)))
             hn++;
-        }
         if (k->u.db) {
             snprintf(dbs, sizeof dbs, "%u", k->u.db);
             const char *a[] = { "SELECT", dbs };

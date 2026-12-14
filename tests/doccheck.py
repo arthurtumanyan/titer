@@ -102,7 +102,7 @@ mon = re.search(r"^## /metrics\n(.*?)^## ", open("docs/MONITORING.md").read(), r
 table = set(re.findall(r"`(titer_[a-z_]+)", " ".join(l.split("|")[1] for l in (mon.group(1) if mon else "").splitlines()
                                                     if l.startswith("| `titer_"))))
 metrics = set()
-for src in ("src/metrics.c", "src/connstats.c"):   # also connections
+for src in ("src/metrics.c", "src/connstats.c", "src/fwlog.c"):   # also connections, forward drops
     metrics |= words_in(src, r'"(titer_[a-z_]+)') | words_in(src, r'(titer_[a-z_]+)[{ ]')
 for mname in sorted(metrics - table):
     errors.append(f"metric {mname} has no row in the /metrics table of docs/MONITORING.md")

@@ -10,6 +10,7 @@
 #include <sys/random.h>
 
 #include "clientaddr.h"
+#include "priv.h"
 #include "util.h"
 
 static uint8_t g_mode = CA_FULL, g_v4 = 24, g_v6 = 48;
@@ -36,7 +37,8 @@ bool clientaddr_init(const config *c, char *err, size_t errlen)
     uint8_t key[16];
     if (c->client_address == CA_HASH && c->client_key[0]) {
         char e[256];
-        char *t = read_text_file(c->client_key, 4096, e, sizeof e);
+        /* a secret: a regular file of root or titer's user, readable by its owner only (as the other key files) */
+        char *t = secret_file_read(c->client_key, "key file", priv_uid(c), 4096, e, sizeof e);
         if (!t) {
             snprintf(err, errlen, "client_address hash: %s", e);
             return false;
@@ -54,6 +56,7 @@ bool clientaddr_init(const config *c, char *err, size_t errlen)
         while (isspace((unsigned char)*p))
             p++;
         bool ok = i == 32 && !*p;
+        explicit_bzero(t, strlen(t));
         free(t);
         if (!ok) {
             snprintf(err, errlen, "client_address hash: %s: expected 32 hex digits (16 random bytes)", c->client_key);

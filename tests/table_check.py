@@ -16,6 +16,8 @@ import os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP_DIRS = {".git", "build", "graphify-out", "node_modules", "__pycache__", "vendor"}
+# working notes, not documents: plans, stage specifications and decision records
+SKIP_PATHS = {os.path.join("docs", "plans")}
 FENCE = re.compile(r"^ *(`{3,}|~{3,})")
 DELIM = re.compile(r"^ *\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$")
 
@@ -80,7 +82,7 @@ def problems(text, name):
 def documents(root=ROOT):
     found = []
     for d, dirs, files in os.walk(root):
-        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and os.path.relpath(os.path.join(d, x), root) not in SKIP_PATHS)
         found += [os.path.join(d, f) for f in sorted(files) if f.endswith(".md")]
     return found
 

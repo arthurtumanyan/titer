@@ -58,6 +58,9 @@
 #include "fetch.h"
 #include "headers.h"
 #include "health.h"
+#if FEAT_firewall
+#include "fwlog.h"
+#endif
 #include "http_host.h"
 #include "httpproxy.h"
 #include "live.h"
@@ -127,7 +130,12 @@ typedef struct conn {
     uint32_t  ev[2];              /* events currently registered, by side (client, upstream) */
     uint64_t  up, down;
     uint64_t  up_seen, down_seen; /* of up and down, what the worker's totals hold already (bytes_flush) */
-    uint64_t  up_acct, down_acct, acct_ms;  /* of up and down, what accounting holds already, and since when */
+    uint64_t  up_acct, down_acct;  /* of up and down, what accounting holds already */
+    uint32_t  aidx;               /* 1 + its place in its worker's acc (bytes accounting does not hold yet), 0: none */
+    /* keepalive: a peer that acknowledges nothing while data waits for it (ka_check). ka_s: the second (of the
+     * worker's clock) of the last check, the next one INTERVAL later; 0 none (nothing sent since a check found
+     * nothing waiting). ka_bits: bit by side, found unanswered for the keepalive's total at that check. */
+    uint32_t  ka_s : 30, ka_bits : 2;
     uint64_t  start_ms, last_ms;
     theap_node tn;                /* timer: hello, connect or idle deadline */
     ruleset  *rs;
@@ -166,6 +174,8 @@ typedef struct conn {
     uint16_t  px_port;
     bool      px_plain;           /* an absolute-form request (GET http://...): px_rewrite rewrote its head
                                    * (and added titer's Via): hdr_setup frames it, neither adds nor checks Via */
+    uint16_t  aref;               /* account_key's reference: the row of a connection without a host name (in the
+                                   * padding before pp_dst) */
     struct sockaddr_storage pp_dst;    /* sni, reverse: the destination a PROXY header named (never connected to) */
     char     *via_in;             /* the Via entries the request came with, for a CONNECT to a 'via' proxy */
     bool      via_loop;           /* the 'via' proxy of the last attempt answered 508 Loop Detected */
@@ -243,6 +253,12 @@ typedef struct worker {
     uint64_t  mow_at;
     uint32_t  n_conns;
     conn     *dead;               /* connections closed during the current batch */
+    /* the connections whose bytes accounting does not hold yet (conn.aidx): all moved into the rows at acc_at, set
+     * ACCOUNT_FLUSH_MS after the first of them joined, so that a burst is counted whole within ACCOUNT_FLUSH_MS of
+     * its last byte whether or not more bytes come */
+    conn    **acc;                /* NULL: a place left by a connection that ended */
+    uint32_t  acc_n, acc_cap;
+    uint64_t  acc_at;
     struct ctl_req *_Atomic req;  /* a titerctl request waiting for this worker */
     bool      draining;           /* listeners closed: exits when its connections are done */
     uint64_t  resume_at;          /* paused listeners go back into the epoll set then (0: none paused) */
@@ -272,6 +288,7 @@ typedef struct ctl_req {
     const px_users *users;        /* CTL_REVOKE: the logins now in use */
     uint32_t    revoked;          /* CTL_REVOKE: connections ended; under g_ctl_lock */
     sbuf       *out;              /* CTL_CONNS: one line per connection */
+    bool        web;              /* CTL_CONNS: include web target metadata for the JSON API */
     bool        found;            /* CTL_KILL */
     uint32_t    done;             /* workers that answered; under g_ctl_lock */
 } ctl_req;
@@ -298,6 +315,7 @@ static atomic_uint_fast64_t g_drain_cap;          /* drain_timeout as reloaded, 
 /* the sender of the last SIGTERM or SIGINT (proxy_signal_from), logged by the main thread; g_sig_no last */
 static atomic_int g_sig_no, g_sig_code, g_sig_pid;
 static atomic_uint g_sig_uid;
+static atomic_uint g_drain_cut;                    /* connections closed at the drain's deadline */
 static atomic_bool g_term_seen;                   /* a SIGTERM came during the drain (a second one stops) */
 static atomic_uint_fast64_t g_term_note;          /* its deadline, for the main thread to log (0: nothing) */
 static int g_main_wake = -1;                      /* the main thread's eventfd: a worker exited, an upgrade */
@@ -348,6 +366,31 @@ static bool timer_set(worker *w, conn *c, uint64_t deadline)
         return true;
     log_warn("out of memory for a connection's timer: the connection is closed");
     return false;
+}
+
+/* the keepalive's clock: whole seconds of the worker's, never 0 (0 is "no check"; 30 bits: 34 years of uptime) */
+static uint32_t ka_sec(uint64_t now_ms)
+{
+    uint64_t sec = now_ms / 1000u;
+    return sec ? (uint32_t)(sec & 0x3fffffffu) : 1u;
+}
+
+/* when a relayed connection's next keepalive check is due (ka_s set) */
+static uint64_t ka_due(const conn *c)
+{
+    return ((uint64_t)c->ka_s + c->cfg->keepalive_intvl_s) * 1000u;
+}
+
+/* A relayed connection's next timer: the earliest of its idle deadline, a rate-limited direction's wake-up
+ * and its next keepalive check. */
+static uint64_t relay_deadline(const conn *c)
+{
+    uint64_t at = c->last_ms + c->cfg->idle_timeout_ms;
+    if (c->wake_ms && c->wake_ms < at)
+        at = c->wake_ms;
+    if (c->ka_s && ka_due(c) < at)
+        at = ka_due(c);
+    return at;
 }
 
 /* ---- epoll helpers ------------------------------------------------------ */
@@ -440,7 +483,8 @@ static size_t record(const conn *c, const char *result, const logfmt *fmt, bool 
         .rule = c->rule && c->rs ? rules_position(c->rs, c->rule) : 0, .conn = c->id, .up = c->up, .down = c->down,
         .ms = c->w->now_ms - c->start_ms,
     };
-    return logfmt_render(fmt, &r, json, nl, line, cap);
+    size_t n = logfmt_render(fmt, &r, json, nl, line, cap);
+    return n;
 }
 
 static void access_log(const conn *c, const char *result)
@@ -453,15 +497,30 @@ static void access_log(const conn *c, const char *result)
         access_log_write(line, n);
 }
 
+/* The host row of a connection: its host name, else the name its client looked up for its original destination
+ * (a dns listener's answer) or that address (account_key; the choice is kept in c->aref), else "(none)" (also on a
+ * reverse or sni listener, which the client reached at titer's own address) */
+static const char *acct_host(conn *c, char key[ACC_KEY_MAX])
+{
+    if (c->host[0])
+        return c->host;
+    int mode = c->cfg->listeners[c->listener].mode;   /* a reverse or sni listener: its own address is no destination
+                                                     * the client chose */
+    bool chosen = mode != LM_REVERSE && mode != LM_SNI && c->orig.ss_family;
+    account_key(&c->peer, chosen ? &c->orig : NULL, &c->aref, key, ACC_KEY_MAX);
+    return key;
+}
+
 /* Accounting and the deny event of a finished connection. */
-static void account_end(const conn *c, const char *result)
+static void account_end(conn *c, const char *result)
 {
     bool denied = !strcmp(result, "denied");
     if (FEAT_account && account_enabled()) {
         char cl[CLIENTADDR_LEN] = "";
         if (account_clients_enabled())
             clientaddr_text(&c->peer, false, cl, sizeof cl);
-        account_add(c->host[0] ? c->host : NULL, cl, c->up - c->up_acct, c->down - c->down_acct, denied);
+        char key[ACC_KEY_MAX];
+        account_add(acct_host(c, key), cl, c->up - c->up_acct, c->down - c->down_acct, denied);
     }
     char ev[EVENTS_LINE];
     size_t n;
@@ -522,6 +581,7 @@ static void pipe_put(worker *w, int p[2], uint32_t pend)
 /* What c moved since the last call goes into its worker's totals: the metrics show throughput while a
  * connection lasts, not all of it when it ends. The worker alone writes them (no read-modify-write
  * between threads). */
+
 static void bytes_flush(worker *w, conn *c)
 {
     uint64_t du = c->up - c->up_seen, dd = c->down - c->down_seen;
@@ -534,16 +594,55 @@ static void bytes_flush(worker *w, conn *c)
                               memory_order_relaxed);
         c->down_seen = c->down;
     }
-    /* a connection that lasts adds its bytes to accounting once a second (the rest when it ends) */
-    if (FEAT_account && (du | dd) && w->now_ms - c->acct_ms >= ACCOUNT_FLUSH_MS && account_enabled()) {
+    /* a connection that lasts adds its bytes to accounting on its worker's next pass (acct_pass), the rest when it
+     * ends (account_end) */
+    if (FEAT_account && (du | dd) && !c->dead && !c->aidx && account_enabled()) {
+        if (w->acc_n == w->acc_cap) {           /* grows with the connections that move bytes in one period */
+            uint32_t nc = w->acc_cap ? w->acc_cap * 2 : 64;
+            conn **g = realloc(w->acc, nc * sizeof *g);
+            if (!g)
+                return;                         /* out of memory: its end accounts the bytes */
+            w->acc = g;
+            w->acc_cap = nc;
+        }
+        if (!w->acc_n)
+            w->acc_at = w->now_ms + ACCOUNT_FLUSH_MS;
+        w->acc[w->acc_n++] = c;
+        c->aidx = w->acc_n;
+    }
+}
+
+/* c out of its worker's list of connections with bytes not accounted (its end accounts them) */
+static void acct_unlink(worker *w, conn *c)
+{
+    if (c->aidx)
+        w->acc[c->aidx - 1] = NULL;
+    c->aidx = 0;
+}
+
+/* Every ACCOUNT_FLUSH_MS while connections have bytes accounting does not hold: those bytes into the rows of their
+ * client and host (one add per connection that moved bytes, not a walk over all of them) */
+static void acct_pass(worker *w)
+{
+    if (!FEAT_account || !w->acc_n || w->now_ms < w->acc_at)
+        return;
+    bool on = account_enabled(), cls = on && account_clients_enabled();
+    for (uint32_t i = 0; i < w->acc_n; i++) {
+        conn *c = w->acc[i];
+        if (!c)
+            continue;
+        c->aidx = 0;
+        if (!on)
+            continue;
         char cl[CLIENTADDR_LEN] = "";
-        if (account_clients_enabled())
+        if (cls)
             clientaddr_text(&c->peer, false, cl, sizeof cl);
-        account_bytes(c->host[0] ? c->host : NULL, cl, c->up - c->up_acct, c->down - c->down_acct);
+        char key[ACC_KEY_MAX];
+        account_bytes(acct_host(c, key), cl, c->up - c->up_acct, c->down - c->down_acct);
         c->up_acct = c->up;
         c->down_acct = c->down;
-        c->acct_ms = w->now_ms;
     }
+    w->acc_n = 0;
 }
 
 static void conn_free(worker *w, conn *c, const char *result, bool reset_c, bool reset_u)
@@ -551,6 +650,7 @@ static void conn_free(worker *w, conn *c, const char *result, bool reset_c, bool
     if (c->dead)
         return;
     c->dead = true;
+    acct_unlink(w, c);                  /* account_end adds what accounting does not hold yet */
     if (c->res) {                       /* the lookup ends without it */
         resolve_cancel(c->res);
         c->res = NULL;
@@ -2107,6 +2207,7 @@ static void connected(worker *w, conn *c)
         connect_failed(w, c, "connect-failed");
         return;
     }
+    config_keepalive(c->ufd, hop_of(c)->ss_family, c->cfg);
     if (c->be && !c->rule->via_kind && lb_report_ok(c->be, false)) {
         char a[64];
         sockaddr_format(&c->be->addr, a, sizeof a);
@@ -2137,6 +2238,8 @@ static const char *side_failed(bool client)
 {
     if (errno == ECONNRESET || errno == EPIPE)
         return client ? "client-reset" : "upstream-reset";
+    if (errno == ETIMEDOUT)                     /* keepalive probes or a send unanswered: the peer is gone */
+        return client ? "client-gone" : "upstream-gone";
     log_info("relay: %s side: %s", client ? "client" : "upstream", strerror(errno));
     return "error";
 }
@@ -2450,8 +2553,71 @@ static void relay_once(worker *w, conn *c);
 static void relay(worker *w, conn *c)
 {
     relay_once(w, c);
-    if (!c->dead)
-        bytes_flush(w, c);                      /* (a connection that ended was counted by conn_free) */
+    if (c->dead)
+        return;                                 /* (a connection that ended was counted by conn_free) */
+    bytes_flush(w, c);
+    /* bytes sent now may wait in a kernel queue for a peer that is gone: keepalive checks it (ka_check) */
+    if (c->state == CS_RELAY && c->cfg->keepalive_cnt && !c->ka_s && c->last_ms == w->now_ms) {
+        c->ka_s = ka_sec(w->now_ms);
+        c->ka_bits = 0;
+        if (!timer_set(w, c, relay_deadline(c)))
+            conn_free(w, c, "error", true, true);
+    }
+}
+
+/* keepalive with data waiting (kernel's send queue not empty) on a side (TCP_INFO of its socket): the TCP
+ * keepalive probes are not sent then, and the kernel's retransmissions or window probes go on for many minutes.
+ * The side is gone when nothing was acknowledged for the keepalive's total (IDLE + COUNT * INTERVAL) while data
+ * is in flight unacknowledged or a window probe is unanswered, at two checks one INTERVAL apart with no
+ * acknowledgement in between. A receiver that keeps its window closed (a client that stopped reading) but
+ * answers the window probes is alive: its probe count goes back to 0 at each answer, and only idle_timeout ends
+ * it. TCP_USER_TIMEOUT is not used for this: since Linux 5.11 it also ends that receiver.
+ * Returns: 0 nothing waiting, 1 waiting, 2 unanswered for the total, 3 gone. */
+static int ka_side(const conn *c, int side, uint64_t now)
+{
+    int fd = side == SIDE_CLIENT ? c->cfd : c->ufd;
+    /* tcpi_notsent_bytes is read at the kernel's fixed offset (Linux 3.15: after four 64-bit counters, segs_out
+     * and segs_in), not through the C library's struct tcp_info, whose length differs between C libraries (older
+     * ones end before it, newer ones carry it and more fields) */
+    enum { KA_NOTSENT_OFF = 144 };
+    union { struct tcp_info b; unsigned char raw[256]; } t;
+    _Static_assert(offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(uint32_t) <= KA_NOTSENT_OFF,
+                   "the fields read from struct tcp_info lie before tcpi_notsent_bytes");
+    socklen_t l = sizeof t;
+    memset(&t, 0, sizeof t);
+    uint32_t notsent = 0;
+    if (fd < 0 || getsockopt(fd, IPPROTO_TCP, TCP_INFO, &t, &l) != 0 || l < KA_NOTSENT_OFF + sizeof notsent)
+        return 0;                               /* not TCP: nothing to acknowledge */
+    memcpy(&notsent, t.raw + KA_NOTSENT_OFF, sizeof notsent);
+    if (!t.b.tcpi_unacked && !notsent)
+        return 0;                               /* nothing queued */
+    const struct tcp_info ti = t.b;
+    const config *k = c->cfg;
+    uint64_t total = ((uint64_t)k->keepalive_idle_s + (uint64_t)k->keepalive_intvl_s * k->keepalive_cnt) * 1000u;
+    if ((!ti.tcpi_unacked && !ti.tcpi_probes) || ti.tcpi_last_ack_recv < total)
+        return 1;
+    /* unanswered at the last check too, and nothing acknowledged since that check's second (an answer to a
+     * window probe that was out at that check sets the probe count back to 0 and the last acknowledgement
+     * after it) */
+    uint64_t ack_at = now > ti.tcpi_last_ack_recv ? now - ti.tcpi_last_ack_recv : 0;
+    if ((c->ka_bits & (1u << side)) && ka_sec(ack_at) < c->ka_s)
+        return 3;
+    return 2;
+}
+
+/* A relayed connection's keepalive check (its ka_due reached): ends it as client-gone or upstream-gone, or
+ * re-arms the check while data waits on a side. */
+static void ka_check(worker *w, conn *c)
+{
+    int cs = ka_side(c, SIDE_CLIENT, w->now_ms), us = ka_side(c, SIDE_UPSTREAM, w->now_ms);
+    if (cs == 3 || us == 3) {
+        conn_free(w, c, cs == 3 ? "client-gone" : "upstream-gone", true, true);
+        return;
+    }
+    c->ka_bits = (cs == 2 ? 1u << SIDE_CLIENT : 0u) | (us == 2 ? 1u << SIDE_UPSTREAM : 0u);
+    c->ka_s = cs || us || c->pend_cu || c->pend_uc ? ka_sec(w->now_ms) : 0;
+    if (!timer_set(w, c, relay_deadline(c)))
+        conn_free(w, c, "error", true, true);
 }
 
 static void relay_once(worker *w, conn *c)
@@ -2541,8 +2707,7 @@ static void relay_once(worker *w, conn *c)
                     wake = t;
             }
         c->wake_ms = wake;
-        uint64_t idle_at = c->last_ms + c->cfg->idle_timeout_ms;
-        if (!timer_set(w, c, wake && wake < idle_at ? wake : idle_at))
+        if (!timer_set(w, c, relay_deadline(c)))
             conn_free(w, c, "error", true, true);
     }
 }
@@ -3389,11 +3554,14 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
     }
     tls_hello th;
     http_req hr;
-    if (c->blen && c->buf[0] == 0x16) {
+    /* 0x15 and 0x14: an alert or change_cipher_spec record that some TLS stacks skip before
+     * the ClientHello (refused by tls_hello_parse) */
+    if (c->blen && (c->buf[0] == 0x16 || c->buf[0] == 0x15 || c->buf[0] == 0x14)) {
         int rc = tls_hello_parse(c->buf, c->blen, &th);
         if (rc == TLS_HELLO_MORE && !done)
             return;
-        c->proto = P_TLS;
+        if (rc != TLS_HELLO_NOT_TLS || c->buf[0] == 0x16)
+            c->proto = P_TLS;
         if (rc == TLS_HELLO_OK) {
             decide(w, c, &th, NULL);
             return;
@@ -3425,16 +3593,27 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
             decide(w, c, NULL, &hr);
             return;
         }
-        if (hr.method[0] && ((rc == HTTP_HOST_MORE && !c->eof_c) || rc == HTTP_HOST_TOO_BIG)) {
-            /* an HTTP request whose head did not end within hello_max bytes or hello_timeout:
-             * the server may still read its Host (one ended by the client's end of stream is
-             * passed on: no server can answer an unfinished head) */
+        if (rc == HTTP_HOST_MORE && c->eof_c) {
+            /* An incomplete request followed by FIN cannot be completed at the server. */
+            decide(w, c, NULL, NULL);
+            return;
+        }
+        if (rc == HTTP_HOST_MORE || rc == HTTP_HOST_TOO_BIG) {
             c->proto = P_HTTP;
             log_info("refusing an HTTP request head titer cannot read: %s",
-                     rc == HTTP_HOST_MORE ? "unfinished within hello_timeout" : "longer than hello_max");
+                     rc == HTTP_HOST_TOO_BIG ? "longer than hello_max" : "unfinished within hello_timeout");
             conn_free(w, c, "bad-hello", false, false);
             return;
         }
+    }
+    int like = http_request_like(c->buf, c->blen);
+    if (like == HTTP_LIKE_MAYBE && !done)
+        return;
+    if (like == HTTP_LIKE_YES || (like == HTTP_LIKE_MAYBE && !c->eof_c)) {
+        c->proto = P_HTTP;
+        log_info("refusing an unreadable HTTP request line");
+        conn_free(w, c, like == HTTP_LIKE_YES ? "malformed-http" : "bad-hello", false, false);
+        return;
     }
     /* neither TLS nor HTTP, or nothing within hello_timeout (server-first protocols):
      * decide without a hostname */
@@ -3492,6 +3671,9 @@ static void accept_all(worker *w, lsock *l)
             return;
         }
         atomic_fetch_add(&st_accepted, 1);
+        if (FEAT_account && FEAT_dns && dns_serving())
+            account_tcp_seen(&peer);            /* the handshake proved the address: a UDP query of it may name its
+                                                 * connections (dns_source_proven) */
         uint64_t active = atomic_fetch_add(&st_active, 1) + 1;
         uint8_t a[16];
         sockaddr_to16(&peer, a);
@@ -3521,6 +3703,7 @@ static void accept_all(worker *w, lsock *l)
         }
         c->id = proxy_next_id();
         c->cfd = fd;
+        config_keepalive(fd, peer.ss_family, w->cfg);    /* the configuration of now: a reload takes new ones */
         c->ufd = -1;
         c->upi = -1;
         c->pipe_cu[0] = c->pipe_cu[1] = c->pipe_uc[0] = c->pipe_uc[1] = -1;
@@ -3583,16 +3766,18 @@ static void expire(worker *w)
             relay(w, c);
         } else if (c->last_ms + c->cfg->idle_timeout_ms <= w->now_ms) {
             conn_free(w, c, "idle-timeout", true, true);
+        } else if (c->state == CS_RELAY && c->ka_s && ka_due(c) <= w->now_ms) {
+            ka_check(w, c);                     /* ends it, or re-arms the timer */
         } else {
-            uint64_t idle_at = c->last_ms + c->cfg->idle_timeout_ms;    /* activity since: re-arm */
-            if (!timer_set(w, c, c->wake_ms && c->wake_ms < idle_at ? c->wake_ms : idle_at))
+            if (!timer_set(w, c, relay_deadline(c)))    /* activity since: re-arm */
                 conn_free(w, c, "error", true, true);
         }
     }
 }
 
 /* ---- titerctl requests and draining ---------------------------------------- */
-static void conn_line(worker *w, const conn *c, sbuf *b)
+
+static void conn_line(worker *w, const conn *c, sbuf *b, bool web)
 {
     static const char *const st[] = { "hello", "classify", "connect", "via", "relay", "request", "resolve", "socks",
                                       "closing", "udp" };
@@ -3601,10 +3786,12 @@ static void conn_line(worker *w, const conn *c, sbuf *b)
     clientaddr_text(&c->peer, true, cl, sizeof cl);
     sockaddr_format(&c->dst, ds, sizeof ds);
     const char *lname = g_cfg->listeners[c->listener].name;
-    sbuf_printf(b, "%llu %s %s %s %s %s up=%llu down=%llu age=%llus\n", (unsigned long long)c->id,
+    sbuf_printf(b, "%llu %s %s %s %s %s up=%llu down=%llu age=%llus", (unsigned long long)c->id,
                 lname[0] ? lname : "-", cl, c->state == CS_HELLO ? "-" : ds, c->host[0] ? c->host : "-", st[c->state],
                 (unsigned long long)c->up, (unsigned long long)c->down,
                 (unsigned long long)((w->now_ms - c->start_ms) / 1000));
+    (void)web;
+    sbuf_add(b, "\n", 1);
 }
 
 static void serve_req(worker *w)
@@ -3640,7 +3827,7 @@ static void serve_req(worker *w)
     for (uint32_t i = 0; (r->op == CTL_CONNS || r->op == CTL_KILL) && i < w->timers.n; i++) {     /* every open connection has a timer */
         conn *c = conn_of(w->timers.a[i]);
         if (r->op == CTL_CONNS) {
-            conn_line(w, c, &mine);
+            conn_line(w, c, &mine, r->web);
         } else if (c->id == r->id) {
             conn_free(w, c, "killed", true, true);
             found = true;
@@ -3700,9 +3887,9 @@ static bool ctl_all(ctl_req *r)
     return true;
 }
 
-bool proxy_conns(sbuf *out)
+bool proxy_conns(sbuf *out, bool web)
 {
-    ctl_req r = { .op = CTL_CONNS, .out = out };
+    ctl_req r = { .op = CTL_CONNS, .out = out, .web = web };
     return ctl_all(&r) && !out->failed;
 }
 
@@ -3718,9 +3905,41 @@ uint32_t proxy_revoke_users(const px_users *users)
     return ctl_all(&r) ? r.revoked : 0;
 }
 
+static atomic_uint_fast64_t g_id_ceiling;   /* the old process of an upgrade: the new one's first id (0: none) */
+static atomic_int_fast64_t g_started;        /* when the service started (seconds since the epoch), 0: not yet read */
+
 uint64_t proxy_next_id(void)
 {
-    return atomic_fetch_add(&g_next_id, 1) + 1;
+    uint64_t id = atomic_fetch_add(&g_next_id, 1) + 1, ceil = atomic_load(&g_id_ceiling);
+    if (ceil && id == ceil)
+        log_warn("connection ids from %llu on are also those of the new titer of the binary upgrade",
+                 (unsigned long long)id);
+    return id;
+}
+
+uint64_t proxy_ids_handover(void)
+{
+    uint64_t first = atomic_load(&g_next_id) + 1 + PROXY_ID_GAP;
+    atomic_store(&g_id_ceiling, first);
+    return first;
+}
+
+void proxy_ids_handover_failed(void) { atomic_store(&g_id_ceiling, 0); }
+
+void proxy_ids_continue(uint64_t first, int64_t started)
+{
+    if (first)
+        atomic_store(&g_next_id, first - 1);
+    if (started > 0)
+        atomic_store(&g_started, started);
+}
+
+int64_t proxy_started(void)
+{
+    int_fast64_t v = atomic_load(&g_started), now;
+    if (!v && !atomic_compare_exchange_strong(&g_started, &v, now = (int_fast64_t)time(NULL)))
+        return v;                               /* set by another thread meanwhile */
+    return v ? v : now;
 }
 
 void proxy_drain(uint64_t timeout_ms)
@@ -3759,9 +3978,12 @@ static bool drained(worker *w)
         w->draining = true;
     }
     uint64_t dl = atomic_load(&g_drain_deadline);
-    if (dl && w->now_ms >= dl)
-        while (theap_top(&w->timers))
+    if (dl && w->now_ms >= dl) {
+        uint32_t cut = 0;
+        for (; theap_top(&w->timers); cut++)
             conn_free(w, conn_of(theap_top(&w->timers)), "drained", true, true);
+        atomic_fetch_add(&g_drain_cut, cut);    /* logged once by the main thread when the workers have ended */
+    }
     return w->n_conns == 0;
 }
 
@@ -3780,6 +4002,8 @@ static void *worker_main(void *arg)
         }
         if (w->resume_at && (int64_t)(w->resume_at - w->now_ms) < timeout)
             timeout = w->resume_at <= w->now_ms ? 0 : (int)(w->resume_at - w->now_ms);
+        if (w->acc_n && (int64_t)(w->acc_at - w->now_ms) < timeout)
+            timeout = w->acc_at <= w->now_ms ? 0 : (int)(w->acc_at - w->now_ms);
         int n = epoll_wait(w->ep, ev, EV_BATCH, timeout);
         tick(w);
         for (int i = 0; i < n; i++) {
@@ -3877,6 +4101,7 @@ static void *worker_main(void *arg)
             }
         }
         expire(w);
+        acct_pass(w);
         accept_resume(w);
         serve_req(w);                           /* also when the wake-up came in an earlier batch */
         bool done = atomic_load(&g_draining) && drained(w);
@@ -3884,6 +4109,12 @@ static void *worker_main(void *arg)
         if (done)
             break;
     }
+    for (uint32_t i = 0; i < w->acc_n; i++)     /* the list goes: a connection freed later names no place in it */
+        if (w->acc[i])
+            w->acc[i]->aidx = 0;
+    free(w->acc);
+    w->acc = NULL;
+    w->acc_n = w->acc_cap = 0;
     atomic_store(&w->exited, true);
     uint64_t one = 1;
     ssize_t k = write(g_main_wake, &one, sizeof one);
@@ -4226,6 +4457,10 @@ int proxy_run(const config *c)
         }
     if (!health_start(c))
         log_error("cannot start the health checker; upstreams are judged by real connections only");
+#if FEAT_firewall
+    if (!fwlog_start())
+        log_error("cannot start the reader of the forward drops; firewall_forward deny drops are not counted");
+#endif
     log_info("started %u worker(s), %u listener(s)", g_nw, c->n_listeners);
     upgrade_ready();
     /* the main thread: joins the workers as they exit, starts a binary upgrade when asked, and is
@@ -4264,9 +4499,15 @@ int proxy_run(const config *c)
             next = mono_ms() + wd;
         }
     }
+    unsigned cut = atomic_load(&g_drain_cut);
+    if (cut)
+        log_info("drain: the deadline has passed; %u connection(s) still open closed (access log result drained)", cut);
     signal_note(false);                 /* the workers may have ended before the main thread woke */
     upgrade_abort();
     health_stop();
+#if FEAT_firewall
+    fwlog_stop();
+#endif
     resolve_stop();                     /* nothing is delivered to the workers from now on */
     /* the stop signals' handler (proxy_stop) reads g_w: not while it is taken apart */
     sigset_t stops, old;

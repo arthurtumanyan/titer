@@ -57,6 +57,10 @@ bool addr_is_local(const struct sockaddr_storage *addr);
  * 'user': trusted 0 or -1): how the configuration of a service that runs as that file's user is checked
  * (runuser -u NAME -- titer -t). "" otherwise. One buffer per thread. */
 const char *owner_hint(uid_t file_uid, uid_t trusted);
+/* A file holding secrets (tokens, logins, a key, a password), on one descriptor: a regular file (not a link, not a FIFO), neither
+ * readable nor writable by its group or others, owned by root, owner or the user titer runs as, of at most max bytes,
+ * without a NUL. The text (malloc; wiped by the caller), or NULL with a message (what: the directive). */
+char *secret_file_read(const char *path, const char *what, uid_t owner, size_t max, char *err, size_t errlen);
 
 /* Loopback, private (RFC 1918, fc00::/7) or link-local: reachable only from inside. The
  * wildcard addresses are not. */

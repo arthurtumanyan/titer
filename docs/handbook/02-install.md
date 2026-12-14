@@ -178,15 +178,17 @@ titer's own messages go to its standard error, which systemd keeps in the journa
 | OpenWrt: a directive is refused after a switch of the variant | `titer-forward` and `titer-mini` lack features | `titer -t` names it; the `titer` package |
 | `dnf install` or `apt install` refused: `requires superuser privileges`, `has to be run with superuser privileges`, `Could not open lock file`; `apk add`: `Unable to open log: Permission denied` | the command ran as a user other than root | the same command behind `sudo`, or in `sudo -i` |
 | `landlock: this kernel has no Landlock` | an older kernel or OpenWrt | nothing: titer runs without file system rules; seccomp stays |
+| `landlock: a system call filter refuses Landlock's calls` | a service unit whose `SystemCallFilter=` lacks Landlock's calls (the units of revision 6 and earlier), or names them only as the group `@sandbox` (the earlier units of revision 7 and later) under systemd before 254 (Debian 12, EL9) | the package's unit, `systemctl daemon-reload`, a restart ([chapter 15](15-service.md)) |
 
 ## Undo
 
 | | Command | What stays |
 |---|---|---|
-| OpenWrt | `opkg remove titer` (24.10), `apk del titer` (25.12) | changed configuration files |
 | a development build | no `make uninstall`: `systemctl disable --now titer`, then `rm /usr/sbin/titer /usr/sbin/titerctl /usr/lib/systemd/system/titer.service /usr/lib/systemd/system/titer@.service /usr/lib/systemd/system/titer.socket /usr/lib/sysusers.d/titer.conf` and the man pages | `/etc/titer` |
 | Debian, Ubuntu | `apt remove titer titer-doc`; `apt purge titer` also removes the package's files in `/etc/titer`, `/var/lib/titer`, `/var/log/titer` | files made in `/etc/titer` by hand |
-| Fedora | `dnf remove titer` | changed configuration files as `.rpmsave` |
-| Alpine | `apk del titer titer-openrc titer-doc` | changed configuration files |
+| Fedora | `dnf remove titer`; also removes `/var/lib/titer`, `/var/log/titer` | changed configuration files as `.rpmsave` |
+| Alpine | `apk del titer titer-openrc titer-doc`; also removes `/var/lib/titer`, `/var/log/titer` | changed configuration files |
+| OpenWrt | `opkg remove titer` (24.10), `apk del titer` (25.12); also removes `/var/lib/titer`, `/var/log/titer` | changed configuration files |
 
 The system user `titer` stays after removal, so that files it owned are never given to a later user with the same uid.
+

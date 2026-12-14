@@ -29,10 +29,17 @@ typedef struct {
     bool     host_differs;        /* absolute-form or CONNECT target with a Host naming another
                                    * authority: an explicit proxy replaces Host, any other
                                    * listener refuses the request */
+    bool     target_auth;         /* the target names the authority: absolute-form (http://) or CONNECT, a
+                                   * request addressed to a proxy; port is then the target's */
     size_t   head_len;            /* bytes up to and including the empty line */
 } http_req;
 
 int http_host_parse(const uint8_t *data, size_t len, size_t max, http_req *r);
+
+/* An unparsed first line: YES for a leading line break or an HTTP/1 version after a method,
+ * MAYBE for a possible unfinished method or HTTP request target, NO for other protocols. */
+enum http_like { HTTP_LIKE_NO, HTTP_LIKE_MAYBE, HTTP_LIKE_YES };
+int http_request_like(const uint8_t *d, size_t n);
 
 /* titer's own name in Via (proxy_name, RFC 9110 7.6.3 received-by): a token of 1..63 bytes */
 #define HTTP_VIA_NAME_MAX 64

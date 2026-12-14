@@ -22,6 +22,7 @@ titer is one process. Its threads, and when each exists:
 | health | 1 | checks the upstreams of lists | with `health_check` not `off` |
 | dns | 1 | serves every dns listener, UDP and TCP, and forwards queries | with a dns listener |
 | quic | 1 | serves every quic listener: reads Initials, decides, relays flows | with a quic listener |
+| fwlog | 1 | reads and counts the drops of `firewall_forward deny` (NFLOG group 29801, src/fwlog.c); while it has no group bound it looks every second whether the configuration in use asks for deny; it also writes the per-flow refusal lines (the summaries due, once a second) (binding then needs `CAP_NET_ADMIN`, which titer keeps only for a quic or tproxy listener); a binary upgrade hands the bound socket over | with the build feature firewall |
 
 The workers never wait on another thread: names, classifier answers and titerctl requests come back to a worker through a queue and its eventfd. Every thread but the main one blocks all signals except SIGSYS (`thread_signals`), so the process's signals reach only the main thread.
 
@@ -44,13 +45,13 @@ The only shared state is: the rule snapshot and the titer.conf version (each ref
 
 | state | waits for | timer |
 |---|---|---|
-| HELLO | client bytes (up to `hello_max`) | `hello_timeout`; nothing readable by then: decided without a name; a hello begun but unfinished: refused (`bad-hello`); a hello cut short by the client's end of stream: passed on |
+| HELLO | client bytes (up to `hello_max`) | `hello_timeout`; nothing readable by then: decided without a name; a hello begun but unfinished (an HTTP method too): refused (`bad-hello`); an HTTP request titer does not read but a server may: refused (`malformed-http`); a hello cut short by the client's end of stream: passed on |
 | PXREQ | a proxy listener's request head (`CONNECT` or `GET http://...`), then HELLO | `hello_timeout` (408) |
 | RESOLVE | a name, from the resolver threads: the target (proxy and sni listeners; also before the decision, for `dst` rules), the name sent to an address (before the decision, for `connect_mismatch`), an upstream's or the `via` proxy's (`c->res_for`) | `connect_timeout` (502/504; an upstream's: the next upstream) |
 | CLASSIFY | the classifier's answer (`bind classifier`, when no cached answer) | `classifier_timeout`, then the default route |
 | CONNECT | the non-blocking connect to the destination (or the `via` proxy) | `connect_timeout` per attempt |
 | VIA | the proxy's SOCKS5 replies or HTTP CONNECT reply head | `connect_timeout` |
-| RELAY | data in either direction | `idle_timeout`, checked lazily |
+| RELAY | data in either direction | `idle_timeout`, checked lazily; a peer gone without a close ends earlier by the kernel's `keepalive` probes or, with data waiting, by the relay's keepalive check (`ka_check()`, TCP_INFO every INTERVAL; `client-gone`, `upstream-gone`) |
 | SOCKS | a socks listener's greeting, login and request | `hello_timeout` |
 | UDP | datagrams of a SOCKS5 UDP association | `idle_timeout` |
 | LINGER | the client's close after a last answer (403, alert, 4xx/5xx of the proxy, SOCKS refusal) | 1 s, 256 KiB read and dropped |
@@ -96,7 +97,7 @@ Sizes are those of an x86_64 build (`sizeof` from its debug information); other 
 | SOCKS5 UDP association | 7040 bytes (`udp_assoc`), with up to 16 destinations | one UDP socket per destination |
 | rule | 224 bytes (`rule_t`), 40 bytes of run-time counters, its lists (16 bytes a host pattern, 392 an upstream) and its text (about 30 bytes) | |
 | host list name | about 50 bytes (8-byte slot, table at most half full, the name in an arena) | |
-| accounting row | 144 to 288 bytes per row of `account_max`, plus 64 bytes for its name, in each of the two tables | |
+| accounting row | 144 to 288 bytes per row of `account_max` (240 to 480 with the build feature api), plus 64 bytes for its name, in each of the two tables | |
 | dns forwarded query | a small record and its own socket, at most 1024 at a time | one UDP or TCP socket |
 
 At the defaults (`max_connections` 65536, `hello_max` 16704), the connection state of a full titer is about 130 MB while relaying and about 1.2 GB if every connection were waiting for its hello at once; `hello_timeout` (5 s) and `max_connections_per_client` bound the second case. A rule set of 100000 rules takes a few tens of MB, a list of a million names about 50 MB. During a reload the old and the new rule sets exist together until the last connection decided by the old one ends.
@@ -117,6 +118,7 @@ Each limit bounds what one client, one peer or one mistake can make titer hold.
 | QUIC datagrams held before the decision | 16 per flow, 64 KiB (`QUIC_HOLD`, `QUIC_HOLD_BYTES`) | the same |
 | `connect_timeout` | 5 s (configurable), per upstream tried | a dead destination fails fast; failover stays quick |
 | `idle_timeout` | 5 m (configurable) | connections abandoned without a close are reclaimed |
+| `keepalive` | 60 s idle, 3 probes 10 s apart (configurable, or off) | a TCP peer gone without a close (a pulled cable) ends after about 90 s idle, with data waiting up to 20 s later (the relay's check every 10 s from TCP_INFO; up to 2 minutes more for a peer gone while its window was closed), not at `idle_timeout`; a client that stops reading but answers the window probes is not ended |
 | resolver | 8 threads, 1024 jobs queued, 4 addresses kept per name | a few slow names do not hold up others; a full queue fails the connection as `resolve-failed` instead of growing |
 | entries in one rule list | 16 (`RULE_MAX_LIST`) | rules stay readable; larger sets belong in a host list |
 | rules in one rule set | 2^24 (`RULES_MAX`) | index sizes fit their types |
@@ -275,7 +277,7 @@ A flow is keyed by listener, client address and port, and original destination, 
 
 ### Accounting (`account.c`)
 
-Two fixed tables (per host name, per client address), each a lock-free open-addressing array of 72-byte slots, at most half full, plus an arena for the names. A slot is claimed once with a compare-and-swap (empty -> writing -> ready) and never freed; a worker that finds a slot being claimed waits the few instructions until its key is there. The counters are atomics added to once, when a connection ends (`conn_free`), so the data path is not touched. Readers (`/metrics`, `/stats`, `titerctl top`) walk the array without locks; a row's values are each exact, not taken at one instant together. The N largest rows are kept in a heap while the array is walked (log N per row; N up to 100000 through titerctl, 1000 through the `admin` address), then sorted. With `account_clients no` the client table is not allocated.
+Two fixed tables (per host name, per client address), each a lock-free open-addressing array of 72-byte slots (120 bytes with the build feature api), at most half full, plus an arena for the names. A slot is claimed once with a compare-and-swap (empty -> writing -> ready) and never freed; a worker that finds a slot being claimed waits the few instructions until its key is there. The counters are atomics added to when a connection ends (`conn_free`), and with the build feature api also every 250 ms from each worker's list of the connections that moved bytes (`acct_pass`, off the data path), so the data path is not touched. Readers (`/metrics`, `/stats`, `titerctl top`) walk the array without locks; a row's values are each exact, not taken at one instant together. The N largest rows are kept in a heap while the array is walked (log N per row; N up to 100000 through titerctl, 1000 through the `admin` address), then sorted. With `account_clients no` the client table is not allocated.
 
 ### Client names in records (`clientaddr.c`)
 

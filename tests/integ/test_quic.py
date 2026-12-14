@@ -19,7 +19,7 @@ hello that never completes ends after hello_timeout; a flow is decided after 16 
 without a hello; Initials with conflicting CRYPTO data are decided without a name; the flows
 waiting for a hello are capped, and max_connections caps all flows; many flows at once; Chrome
 over HTTP/3 (when installed); a binary upgrade: the socket is handed over, the old titer goes on
-relaying its flows, stops at once on SIGTERM, and ends them at drain_timeout; the JSON access log.
+relaying its flows, stops at once on SIGTERM (drain_timeout 0: a drain without end), and ends them at drain_timeout; the JSON access log.
 
 The QUIC client and server are aioquic's, from the Python named by TITER_AIOQUIC_PYTHON (default
 ~/.cache/titer/venv/bin/python); without it the test is skipped. Hand-made Initials (for what a
@@ -207,6 +207,7 @@ idle_timeout 3s
 hello_timeout 2s
 default deny
 log_level info
+drain_timeout 0
 """
     + ("admin 127.0.0.1:9901\nadmin_users none\naccount_max 100\n" if admin else "")
     + (f"events unix:{EVSOCK}\n" if "events" in FEATURES else ""))
@@ -292,6 +293,48 @@ fdp.terminate()
 fdp.wait(timeout=10)
 check("the open-file limit is raised for the quic flows too (max_connections * 8 + 2 * 64 + 1024)",
       hard >= 9152 and lim and int(lim[0][3]) == 1000 * 8 + 2 * 64 + 1024, (hard, lim, open(FDERR).read()[-300:]))
+
+# the packaged defaults: under the hard limit the shipped service files set (LimitNOFILE= of titer.service and
+# titer@.service, TITER_NOFILE of the OpenRC script; systemd's own default hard limit, 524288, where a unit sets none)
+# the default max_connections (65536) with quic and dns listeners and 64 workers starts without the open-file warning,
+# its soft limit raised to what it needs (under systemd's default hard limit titer warned "open-file limit 524288 is
+# low for max_connections 65536 with quic and dns listeners (needs about 525888)")
+
+
+def shipped_hard(path, key):
+    m = re.search(r"^\s*" + key + r"=(?:[0-9]+:)?([0-9]+)\s*$", open(os.path.join(ROOT, path)).read(), re.M)
+    return int(m.group(1)) if m else 524288
+
+
+def openrc_hard():
+    m = re.search(r"TITER_NOFILE:-([0-9]+)", open(os.path.join(ROOT, "packaging/openrc/titer.initd")).read())
+    return int(m.group(1)) if m else 0
+
+
+if "dns" in FEATURES:
+    open(FDCONF, "w").write("listen 0.0.0.0:4497 quic\nlisten 127.0.0.1:5397 dns answer=10.9.9.9\nworkers 64\n")
+    need = 65536 * 8 + 1024 + 256 + 64 * 32 * 2 + 64
+    for what, h in (("titer.service", shipped_hard("packaging/systemd/titer.service", "LimitNOFILE")),
+                    ("titer@.service", shipped_hard("packaging/systemd/titer@.service", "LimitNOFILE")),
+                    ("the OpenRC script", openrc_hard())):
+        if not h:
+            check(f"{what}: sets a hard limit of open files", False, "none set")
+            continue
+        if h > hard:
+            print(f"SKIP {what}: its hard limit {h} is above this process's {hard}", flush=True)
+            continue
+        open(FDERR, "w").close()
+        fdp = subprocess.Popen(["prlimit", f"--nofile=1024:{h}", TITER, "-c", FDCONF], stderr=open(FDERR, "w"))
+        wait_for(lambda: "started" in open(FDERR).read(), 10)
+        lim = [l.split() for l in open(f"/proc/{fdp.pid}/limits") if l.startswith("Max open files")]
+        fdp.terminate()
+        fdp.wait(timeout=10)
+        err = open(FDERR).read()
+        check(f"{what}: hard limit {h}: max_connections 65536 with quic and dns listeners and 64 workers starts without "
+              "the open-file warning, its soft limit raised to the need", "started" in err and "open-file limit" not in err
+              and lim and int(lim[0][3]) >= need, (h, lim, err[-400:]))
+else:
+    print("SKIP the open-file limit of the packaged defaults: titer was built without dns", flush=True)
 
 # ---- refused at the start -------------------------------------------------------------------------
 BUSY = os.path.join(work, "busy.conf")
@@ -637,7 +680,7 @@ if admin:
     ACC3, CONF3, RULES3 = os.path.join(work, "access3.log"), os.path.join(work, "titer3.conf"), os.path.join(work, "rules3")
     CTL3, titerctl = os.path.join(work, "ctl3.sock"), os.path.join(work, "titerctl")
     os.symlink(TITER, titerctl)
-    open(RULES3, "w").write("host blocked.test.example -> deny\nhost *.test.example proto quic -> upstream 10.2.0.2:443\n"
+    open(RULES3, "w").write("host blocked.test.example,d.block.tst -> deny\nhost *.test.example proto quic -> upstream 10.2.0.2:443\n"
                             "client 10.1.0.0/24 -> upstream 10.2.0.2:8443\n")
     open(CONF3, "w").write(f"listen 10.1.0.1:4440 quic name=k\nlisten 10.1.0.1:4441 quic\nrules {RULES3}\n"
                            f"access_log {ACC3}\nadmin 127.0.0.1:9902\nadmin_users none\nadmin_socket {CTL3}\nidle_timeout 20s\n"
@@ -763,6 +806,35 @@ if admin:
     t3.terminate()
     t3.wait(5)
     check("stopped with two flows open: both logged as stopped", len(fields3(result="stopped")) == 2, fields3())
+    # (titer3 again, started anew, so that the flows above keep their timing)
+    t3 = start_titer(CONF3)
+    # a denied flow ends hello_timeout (3 s) after its last datagram, not idle_timeout (20 s): a client that
+    # has gone is not listed as connected; a datagram after that starts a new flow, decided and logged again
+    dhello = HELLO.replace(b"example.com", b"d.block.tst")
+
+    def dflows(port):
+        return [f for f in fields3("d.block.tst") if f[2] == f"10.1.0.2:{port}"]
+
+    def listed(port):
+        return any(l.split()[2] == f"10.1.0.2:{port}" for l in ctl3("conns")[1].splitlines())
+    t0 = time.monotonic()
+    send_raw([initial(bytes([0xd1] * 8), 0, crypto(0, dhello))], 40700, dst="10.1.0.1", dport=4440)
+    ok = wait_for(lambda: dflows(40700), 3) and listed(40700)
+    gone = wait_for(lambda: not listed(40700), 3 + 2.5)
+    took = time.monotonic() - t0
+    check("a denied flow is listed as dropped, then gone hello_timeout (3 s) after its last datagram, well before "
+          "idle_timeout (20 s), without another access-log line",
+          ok and gone and 2.9 <= took < 5.5 and len(dflows(40700)) == 1 and dflows(40700)[0][7] == "denied",
+          (ok, gone, round(took, 2), dflows(40700), ctl3("conns")[1]))
+    send_raw([initial(bytes([0xd2] * 8), i, crypto(0, dhello)) for i in range(5)], 40701, dst="10.1.0.1", dport=4440, gap=1.0)
+    send_raw([initial(bytes([0xd3] * 8), i, crypto(0, dhello)) for i in range(3)], 40702, dst="10.1.0.1", dport=4440, gap=3.6)
+    ok = wait_for(lambda: len(dflows(40702)) == 3 and not listed(40701) and not listed(40702), 3 + 2.5)
+    check("a client resending on one port: every 1 s (within hello_timeout) one flow and one denied record; every "
+          "3.6 s (after it) a new flow and record per datagram; then nothing left listed",
+          ok and len(dflows(40701)) == 1 and len(dflows(40702)) == 3,
+          ([f[2] for f in fields3("d.block.tst")], ctl3("conns")[1]))
+    t3.terminate()
+    t3.wait(5)
 
 
 # ---- a server's Retry ------------------------------------------------------------------------------
@@ -897,7 +969,8 @@ if "upgrade" in FEATURES:
     check("the TCP listener on the quic listener's address got its own sockets back (not new ones)",
           tcp_before and tcp_after == tcp_before, (tcp_before, tcp_after))
     # drain_timeout: a reload makes it 1 s, then an upgrade with a flow that stays busy
-    open(CONFFILE, "a").write("drain_timeout 1s\n")
+    keep = [l for l in open(CONFFILE).readlines() if not l.startswith("drain_timeout")]
+    open(CONFFILE, "w").write("".join(keep) + "drain_timeout 1s\n")
     second = new_pid(0)
     os.kill(second, signal.SIGHUP)
     wait_for(lambda: "configuration reloaded" in err_text() or "reloaded" in err_text(), 5)
@@ -960,9 +1033,9 @@ def ended(pid):
 
 
 if "upgrade" in FEATURES:
-    # the old titers end their flows at idle_timeout (3 s), not at a drain_timeout
+    # the old titers end their flows at idle_timeout (3 s), not at a drain_timeout (0: none; the default is 30 s)
     keep = [l for l in open(CONFFILE).readlines() if not l.startswith("drain_timeout")]
-    open(CONFFILE, "w").write("".join(keep))
+    open(CONFFILE, "w").write("".join(keep) + "drain_timeout 0\n")
     cur, n_up, ROUNDS = new_pid(1), len(re.findall(r"upgrade: starting", err_text())), 20
     n_re = err_text().count("reloaded (SIGHUP)")
     os.kill(cur, signal.SIGHUP)                             # the titer in use too

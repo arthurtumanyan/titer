@@ -153,12 +153,101 @@ start_service() {
 	procd_close_instance
 }
 
+# the value of directive $1 in titer.conf $2 (its last line), empty when not written
+conf_value() {
+	sed -n "s/^[[:space:]]*$1[[:space:]][[:space:]]*\([^[:space:]#]*\).*/\1/p" "$2" | tail -n 1
+}
+
+# the pid of procd's instance of titer while it runs, else nothing
+instance_pid() {
+	[ "$(ubus call service list '{"name":"titer"}' 2> /dev/null | jsonfilter -e '@.titer.instances.main.running')" = true ] &&
+		ubus call service list '{"name":"titer"}' 2> /dev/null | jsonfilter -e '@.titer.instances.main.pid'
+}
+
+# a titer of titer.conf $1 that is not procd's running instance runs (one started by hand): the pid_file names a live
+# titer, or (no pid_file) titerctl reaches one at the admin_socket
+other_titer() {
+	local pidf p own
+	pidf=$(conf_value pid_file "$1")
+	own=$(instance_pid)
+	if [ -n "$pidf" ]; then
+		p=$(cat "$pidf" 2> /dev/null)
+		[ -n "$p" ] && [ "$p" != "$own" ] && kill -0 "$p" 2> /dev/null || return 1
+		case $(readlink "/proc/$p/exe" 2> /dev/null) in "$PROG"*) return 0 ;; esac
+		return 1
+	fi
+	[ -z "$own" ] && [ -n "$(conf_value admin_socket "$1")" ] && [ -x /usr/sbin/titerctl ] &&
+		/usr/sbin/titerctl -c "$1" status > /dev/null 2>&1
+}
+
+# the changes of titer system apply of titer.conf $1 taken back (as by a stop: forwarding stays), unless another titer
+# of $1 runs, whose changes they are
+undo_changes() {
+	if other_titer "$1"; then
+		logger -t titer -p daemon.warn "a titer of $1 runs: the system changes of $1 stay"
+		return 0
+	fi
+	"$PROG" system undo --stop -c "$1"
+}
+
+# titer of titer.conf $1 ready: the pid_file names procd's instance, or (no pid_file) the instance runs and titerctl
+# reaches it at the admin_socket
+ready() {
+	local pid pidf
+	pid=$(instance_pid)
+	[ -n "$pid" ] || return 1
+	pidf=$(conf_value pid_file "$1")
+	if [ -n "$pidf" ]; then
+		[ "$(cat "$pidf" 2> /dev/null)" = "$pid" ]
+	else
+		/usr/sbin/titerctl -c "$1" status > /dev/null 2>&1
+	fi
+}
+
+# after start_service (rc.common): the start waits until titer is ready, at most start_wait seconds (default 30;
+# 0: not waited for). A titer that is not ready by then, as one that cannot open a listener and ends at each respawn,
+# is a failed start: its instance is deleted and the changes of titer system apply taken back (titer(8) "SYSTEM
+# CHANGES"), and the start fails. Readiness needs pid_file, or admin_socket and titerctl, in titer.conf; without them
+# the start is not waited for.
+service_started() {
+	local enabled conf wait i=0
+	config_load titer
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = 1 ] || return 0
+	config_get conf main conf /etc/titer/titer.conf
+	config_get wait main start_wait 30
+	# no instance: start_service failed (it said why); what it may have applied goes
+	if ! ubus call service list '{"name":"titer"}' 2> /dev/null | jsonfilter -e '@.titer.instances.main' > /dev/null; then
+		undo_changes "$conf" > /dev/null
+		return 1
+	fi
+	[ "$wait" -gt 0 ] 2> /dev/null || return 0
+	[ -n "$(conf_value pid_file "$conf")" ] ||
+		{ [ -n "$(conf_value admin_socket "$conf")" ] && [ -x /usr/sbin/titerctl ]; } || return 0
+	until ready "$conf"; do
+		i=$((i + 1))
+		if [ "$i" -gt "$wait" ]; then
+			procd_kill titer main
+			redirect_down "$conf"
+			undo_changes "$conf"
+			logger -t titer -p daemon.err "not started: titer was not ready within $wait s (logread -e titer)"
+			echo "titer: not started: titer was not ready within $wait s (logread -e titer)" >&2
+			return 1
+		fi
+		sleep 1
+	done
+}
+
 stop_service() {
 	local conf
 	config_load titer
 	config_get conf main conf /etc/titer/titer.conf
 	redirect_down "$conf"
-	"$PROG" system undo --stop -c "$conf"
+	# a restart (rc.common's action) keeps the table inet titer of titer system apply, so that no connection passes
+	# outside titer in the gap (titer(8) "SYSTEM CHANGES"); a stop takes it back, unless another titer of titer.conf
+	# runs (procd's instance has crashed or was never ready, and one was started by hand)
+	[ "${action:-}" = restart ] && return 0
+	undo_changes "$conf"
 }
 
 # titerctl waits for the reload and fails when titer refused it; exit status 3: the configuration has no

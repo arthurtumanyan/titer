@@ -18,7 +18,7 @@ refuses --help; this tree and its titer pass (`titer system --help` among them).
 usage: tests/test_doc_checks.py [TITER]         (without TITER the checks of synopsis_check are left out)
 proves: F-DOC-SYNOPSIS
 """
-import os, shutil, stat, sys, tempfile
+import os, shutil, stat, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)

@@ -76,7 +76,7 @@ void proxy_roles(const char *roles[PROXY_ROLES], size_t *n);
  * up=N down=N age=Ns"); proxy_kill: close the connection with that id, true if there was one;
  * proxy_drain: stop accepting, and return from proxy_run when every connection has ended (or
  * at timeout_ms, 0 = no limit, when the rest are closed). Called from the admin thread. */
-bool proxy_conns(sbuf *out);
+bool proxy_conns(sbuf *out, bool web);
 bool proxy_kill(uint64_t id);
 /* After proxy_users or proxy_user_features changed: end every open connection whose login is not
  * in users any more or lacks the feature the connection uses (result user-revoked). The number
@@ -89,7 +89,20 @@ void proxy_drain(uint64_t timeout_ms);
 bool proxy_term(void);
 
 /* The next connection id (from 1). QUIC flows take theirs here too, so that every id titerctl
- * shows is unique. Any thread. */
+ * shows is unique. The count goes on across a binary upgrade (proxy_ids_handover, proxy_ids_continue) and
+ * starts at 1 again only when the service starts again. Any thread. */
 uint64_t proxy_next_id(void);
+/* The old process of a binary upgrade: the first id of the new process (PROXY_ID_GAP above this one's next, so
+ * that the connections this one accepts until it hands over keep ids of their own), remembered until
+ * proxy_ids_handover_failed. */
+#define PROXY_ID_GAP (1ull << 24)
+uint64_t proxy_ids_handover(void);
+void proxy_ids_handover_failed(void);
+/* The new process: ids from first on, and the time the service started (seconds since the epoch), as the titer
+ * before handed them over; before the workers start. */
+void proxy_ids_continue(uint64_t first, int64_t started);
+/* when the service started (seconds since the epoch): this process's start, or that of the titer whose binary
+ * upgrade started it */
+int64_t proxy_started(void);
 
 #endif

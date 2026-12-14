@@ -52,15 +52,15 @@ def pattern(n):
 
 
 def read_head(f):
-    head = b""
+    head = bytearray()
     while not head.endswith(b"\r\n\r\n"):
         ch = f.read(1)
         if not ch:
             return None
         head += ch
-        if len(head) > 65536:
+        if len(head) > 131072:                     # past titer's 64 KiB, for heads passed on undecoded
             return None
-    return head
+    return bytes(head)
 
 
 def http(conn, rec):

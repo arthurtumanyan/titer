@@ -19,6 +19,13 @@ void sbuf_free(sbuf *b)
     memset(b, 0, sizeof *b);
 }
 
+void sbuf_free_wipe(sbuf *b)
+{
+    if (b->p)
+        explicit_bzero(b->p, b->cap);
+    sbuf_free(b);
+}
+
 /* Room for n more bytes and the NUL. */
 static bool room(sbuf *b, size_t n)
 {

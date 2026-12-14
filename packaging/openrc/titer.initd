@@ -32,15 +32,29 @@ output_logger="logger -t titer -p daemon.info"
 # SIGTERM: titer closes its listeners and connections and ends ("titerctl drain" instead ends it once
 # its connections have finished); SIGKILL if it has not ended within TITER_STOP_TIMEOUT seconds
 retry="TERM/${TITER_STOP_TIMEOUT:-60}/KILL/5"
+# open files: the hard limit titer raises its soft limit to, at the start, for max_connections (titer.conf(5)
+# max_connections; as for LimitNOFILE of titer.service)
+rc_ulimit="${rc_ulimit:--Hn ${TITER_NOFILE:-1048576}}"
 
 depend() {
 	use net logger dns
 	after firewall
 }
 
+# the check of the configuration as TITER_USER, whom titer runs as: the files titer.conf names (keys, the rules, the
+# lists) are checked for the owner titer has at run time, as the ExecStartPre= of titer.service does; as root, titer
+# refused a key of titer's user that the service itself accepts
+check_conf() {
+	if [ "$TITER_USER" = root ]; then
+		"$command" -t -c "$TITER_CONF"
+	else
+		su -s /bin/sh "$TITER_USER" -c 'exec "$0" -t -c "$1"' "$command" "$TITER_CONF"
+	fi
+}
+
 checkconfig() {
 	ebegin "Checking $TITER_CONF"
-	"$command" -t -c "$TITER_CONF" > /dev/null
+	check_conf > /dev/null
 	eend $?
 }
 
@@ -51,24 +65,62 @@ start_pre() {
 		eerror "$TITER_CONF needs \"pid_file $pidfile\" for this script"
 		return 1
 	fi
-	"$command" -t -c "$TITER_CONF" > /dev/null || return 1
+	check_conf > /dev/null || return 1
 	# the firewall, policy routing and forwarding of the directives firewall and forwarding, made as root and
 	# recorded in /var/lib/titer/changes.json (titer(8) "SYSTEM CHANGES"); taken back by stop_post
 	"$command" system apply -c "$TITER_CONF" || return 1
 }
 
-stop_post() {
-	# the runtime changes of titer system apply taken back: the clients go directly while titer is stopped
+# a titer of $TITER_CONF runs: the pid file names a live titer, or a process started as "$command -c $TITER_CONF"
+# (one still starting, which has not written the pid file yet) is there
+conf_running() {
+	local p c
+	p=$(cat "$pidfile" 2> /dev/null)
+	if [ -n "$p" ] && kill -0 "$p" 2> /dev/null; then
+		case $(readlink "/proc/$p/exe" 2> /dev/null) in "$command"*) return 0 ;; esac
+	fi
+	for p in /proc/[0-9]*; do
+		c=$(tr '\0' ' ' < "$p/cmdline" 2> /dev/null) || continue
+		[ "$c" = "$command -c $TITER_CONF " ] && return 0
+	done
+	return 1
+}
+
+# the runtime changes of titer system apply taken back (as by a stop: forwarding stays) once no titer of
+# $TITER_CONF runs; one that runs (started by hand, or still starting) keeps them, they are its own
+undo_changes() {
+	if conf_running; then
+		ewarn "a titer of $TITER_CONF runs: the system changes of $TITER_CONF stay"
+		return 0
+	fi
 	"$command" system undo --stop -c "$TITER_CONF"
 }
 
+# a start that fails after titer system apply (start_pre) takes its changes back: OpenRC marks the service stopped,
+# and a later stop does nothing (titer(8) "SYSTEM CHANGES")
+start() {
+	default_start && return 0
+	undo_changes
+	return 1
+}
+
+stop_post() {
+	# the runtime changes of titer system apply taken back by a stop (a crashed titer's too: start-stop-daemon finds
+	# no process and the stop goes on): the clients go directly while titer is stopped. A restart (RC_CMD restart)
+	# keeps the table inet titer, so that no connection passes outside titer in the gap (titer(8) "SYSTEM CHANGES")
+	[ "${RC_CMD:-}" = restart ] && return 0
+	undo_changes
+}
+
 start_post() {
-	# ready once titer has written the pid file (bounded: TITER_WAIT tenths of a second)
+	# ready once titer has written the pid file (bounded: TITER_WAIT tenths of a second); a titer that did not
+	# start leaves no changes of titer system apply behind
 	local i=0
 	while [ ! -s "$pidfile" ] || ! kill -0 "$(cat "$pidfile")" 2> /dev/null; do
 		i=$((i + 1))
 		if [ "$i" -ge "$TITER_WAIT" ]; then
 			eerror "titer did not start (see syslog: titer)"
+			undo_changes
 			return 1
 		fi
 		sleep 0.1
@@ -78,7 +130,7 @@ start_post() {
 reload() {
 	ebegin "Reloading $name"
 	local r
-	"$command" -t -c "$TITER_CONF" > /dev/null || { eend 1; return 1; }
+	check_conf > /dev/null || { eend 1; return 1; }
 	"$command" system apply -c "$TITER_CONF" > /dev/null || { eend 1; return 1; }
 	# titerctl waits for the reload and fails when titer refused it; 3: titer.conf has no admin_socket
 	/usr/sbin/titerctl -c "$TITER_CONF" reload
@@ -94,6 +146,8 @@ upgrade() {
 	ebegin "Starting the new $command"
 	local old i=0
 	old=$(cat "$pidfile")
+	# the firewall of the new version (the table is replaced in one nft transaction, without a gap)
+	"$command" system apply -c "$TITER_CONF" > /dev/null || { eend 1; return 1; }
 	start-stop-daemon --signal USR2 --pidfile "$pidfile" --exec "$command" || { eend 1; return 1; }
 	# the new process writes its pid into the pid file once it is ready (bounded: 30 s)
 	while [ "$(cat "$pidfile" 2> /dev/null)" = "$old" ]; do

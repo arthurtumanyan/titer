@@ -19,3 +19,27 @@ void account_delta(enum acc_table t, void (*cb)(const acc_row *d, void *arg), vo
 {
     (void)t; (void)cb; (void)arg;
 }
+
+void account_key(const struct sockaddr_storage *client, const struct sockaddr_storage *dst, uint16_t *ref, char *out,
+                 size_t cap)
+{
+    (void)client; (void)dst; (void)ref;
+    if (cap)
+        out[0] = 0;
+}
+
+void account_name_put(const struct sockaddr_storage *client, const uint8_t addr[16], const char *name, uint32_t ttl)
+{
+    (void)client; (void)addr; (void)name; (void)ttl;
+}
+
+void account_tcp_seen(const struct sockaddr_storage *peer)
+{
+    (void)peer;
+}
+
+bool account_tcp_proven(const struct sockaddr_storage *peer)
+{
+    (void)peer;
+    return false;
+}

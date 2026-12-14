@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <grp.h>
 #include <limits.h>
 #include <net/if.h>
 #include <poll.h>
@@ -17,7 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -26,8 +31,13 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <linux/fib_rules.h>
+#include <linux/inet_diag.h>
+#include <linux/netfilter/nf_conntrack_common.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nfnetlink_conntrack.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
 
 #include "config.h"
 #include "feature.h"
@@ -39,10 +49,17 @@
 #define DEFAULT_CONFIG "/etc/titer/titer.conf"
 #define NFT_WAIT_MS 30000           /* a tool run as root (nft -f): at most this long each */
 
-enum { K_NFT = 1, K_RULE, K_ROUTE, K_SYSCTL, K_LAST = K_SYSCTL };
-static const char *const KIND[] = { "", "nft-table", "ip-rule", "ip-route", "sysctl" };
+enum { K_NFT = 1, K_RULE, K_ROUTE, K_SYSCTL, K_MODULE, K_LAST = K_MODULE };
+static const char *const KIND[] = { "", "nft-table", "ip-rule", "ip-route", "sysctl", "kernel-module" };
 enum { O_TITER = 0, O_N };
 static const char *const OWNER[O_N] = { "titer" };
+/* the kernel module titer loads (firewall_forward deny: its drops reach titer through NFLOG), the file that loads it at
+ * boot on systems with systemd-modules-load (TITER_MODULES_DIR in tests) and that file's text: removed by an undo only
+ * while it is exactly this text */
+#define FW_MODULE "nfnetlink_log"
+#define FW_MODULE_FILE "titer.conf"
+#define FW_MODULE_TEXT "# titer: firewall_forward deny hands its drops to titer through NFLOG (titer system apply)\n" \
+                       FW_MODULE "\n"
 /* the sysctl keys titer changes (forwarding); nothing else is read or written under /proc/sys */
 static const char *const SYSCTL[] = { "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding" };
 
@@ -136,10 +153,15 @@ static bool change_valid(const change *c, char *err, size_t errlen)
             strspn(c->before, "0123456789") != strlen(c->before) || strspn(c->value, "0123456789") != strlen(c->value))
             return fail(err, errlen, "sysctl '%s': not a key titer changes, or values that are not numbers", c->name);
         break;
+    case K_MODULE:
+        if (c->owner != O_TITER || strcmp(c->name, FW_MODULE) || c->boot[0])
+            return fail(err, errlen, "kernel-module '%s': titer loads only " FW_MODULE ", recorded without a boot",
+                        c->name);
+        break;
     default:
         return fail(err, errlen, "unknown kind");
     }
-    if (!c->boot[0])
+    if (c->kind != K_MODULE && !c->boot[0])
         return fail(err, errlen, "%s: no boot", KIND[c->kind]);
     if (c->src[0] != '/' || strchr(c->src, '\n'))
         return fail(err, errlen, "%s: no configuration (an absolute path)", KIND[c->kind]);
@@ -215,7 +237,8 @@ static bool parse_journal(const char *text, size_t len, journal *j, char *err, s
         if ((t = json_member(&d, e, "time")) >= 0 && !json_int(&d, t, &c->time))
             return fail(err, errlen, "change %u: time", i + 1);
         const char *nk = c->kind == K_SYSCTL ? "key" : "name";
-        if (!str_member(&d, e, nk, c->name, sizeof c->name, c->kind == K_NFT || c->kind == K_SYSCTL) ||
+        if (!str_member(&d, e, nk, c->name, sizeof c->name, c->kind == K_NFT || c->kind == K_SYSCTL ||
+                        c->kind == K_MODULE) ||
             !str_member(&d, e, "before", c->before, sizeof c->before, false) ||
             !str_member(&d, e, "value", c->value, sizeof c->value, false) ||
             !str_member(&d, e, "boot", c->boot, sizeof c->boot, false) ||
@@ -300,7 +323,7 @@ static bool save(const journal *j, char *err, size_t errlen)
             sbuf_printf(&b, ", \"mark\": %u", c->mark);
         if (c->kind == K_RULE || c->kind == K_ROUTE)
             sbuf_printf(&b, ", \"table\": %u", c->table);
-        if (c->kind == K_NFT)
+        if (c->kind == K_NFT || c->kind == K_MODULE)
             put_str(&b, "name", c->name);
         if (c->kind == K_SYSCTL) {
             put_str(&b, "key", c->name);
@@ -725,6 +748,57 @@ static bool sysctl_write(const char *key, const char *val, char *err, size_t err
 
 static const char *fam_any(int family) { return family == 6 ? "::/0" : "0.0.0.0/0"; }
 
+/* the directory of systemd-modules-load's files */
+static const char *modules_dir(void)
+{
+    const char *d = getenv("TITER_MODULES_DIR");
+    return d && d[0] == '/' ? d : "/etc/modules-load.d";
+}
+
+/* the text of the module file (at most cap - 1 bytes, not following a link): its length, -1 when it cannot be read */
+static ssize_t module_file_read(const char *path, char *out, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    ssize_t n = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? read(fd, out, cap - 1) : -1;
+    close(fd);
+    if (n >= 0)
+        out[n] = '\0';
+    return n;
+}
+
+/* FW_MODULE loaded (or built in) now, or loaded with modprobe; and FW_MODULE_FILE written where
+ * systemd-modules-load reads it at boot (when that directory exists and the file is not there). Neither failure
+ * stops the apply: the drops are made all the same, only not counted; each is told. */
+static void module_load(void)
+{
+    if (access("/sys/module/" FW_MODULE, F_OK) != 0) {
+        const char *args[] = { FW_MODULE, NULL };
+        char out[512];
+        if (run("modprobe", args, NULL, out, sizeof out) != 0 || access("/sys/module/" FW_MODULE, F_OK) != 0)
+            fprintf(stderr, "titer system apply: warning: the kernel module " FW_MODULE " could not be loaded (%s): "
+                    "the drops of firewall_forward deny are made but not counted nor logged\n",
+                    out[0] ? out : "modprobe failed");
+    }
+    char path[CFG_PATH_MAX + 32], cur[256];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/" FW_MODULE_FILE, modules_dir());
+    if (stat(modules_dir(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return;                                 /* no systemd-modules-load: each start's apply loads it */
+    if (module_file_read(path, cur, sizeof cur) >= 0 || errno != ENOENT)
+        return;                                 /* there already (titer's, or another program's: left as it is) */
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    /* 0644 as the other files there: open() applies the umask of the unit (UMask=0027 made it 0640) */
+    bool ok = fd >= 0 && fchmod(fd, 0644) == 0 && write(fd, FW_MODULE_TEXT, sizeof FW_MODULE_TEXT - 1) == (ssize_t)(sizeof FW_MODULE_TEXT - 1);
+    if (fd >= 0 && close(fd) != 0)
+        ok = false;
+    if (!ok)
+        fprintf(stderr, "titer system apply: warning: %s: %s (" FW_MODULE " is loaded at each start of titer all "
+                "the same)\n", path, strerror(errno));
+}
+
 static void describe(const change *c, char *out, size_t cap)
 {
     switch (c->kind) {
@@ -732,6 +806,8 @@ static void describe(const change *c, char *out, size_t cap)
     case K_RULE: snprintf(out, cap, "policy rule IPv%u fwmark 0x%x lookup %u", c->family, c->mark, c->table); break;
     case K_ROUTE: snprintf(out, cap, "route IPv%u local %s dev lo table %u", c->family, fam_any(c->family), c->table); break;
     case K_SYSCTL: snprintf(out, cap, "sysctl %s %s -> %s", c->name, c->before, c->value); break;
+    case K_MODULE: snprintf(out, cap, "kernel module %s, loaded at boot by %s/" FW_MODULE_FILE, c->name,
+                            modules_dir()); break;
     default: snprintf(out, cap, "?"); break;
     }
 }
@@ -768,6 +844,17 @@ static bool undo_one(const change *c, char *err, size_t errlen)
         if (strcmp(now, c->value))
             return true;
         return sysctl_write(c->name, c->before, err, errlen);
+    }
+    case K_MODULE: {
+        /* the file, while it is titer's text; the module stays loaded (another program may read NFLOG) */
+        char path[CFG_PATH_MAX + 32], cur[256];
+        snprintf(path, sizeof path, "%s/" FW_MODULE_FILE, modules_dir());
+        ssize_t n = module_file_read(path, cur, sizeof cur);
+        if (n < 0 || strcmp(cur, FW_MODULE_TEXT))
+            return true;                        /* gone, or changed since: someone else's now */
+        if (unlink(path) != 0 && errno != ENOENT)
+            return fail(err, errlen, "%s: %s", path, strerror(errno));
+        return true;
     }
     default:
         return fail(err, errlen, "unknown change");
@@ -869,6 +956,24 @@ bool sys_config_check(const config *c, const char *origin, char *err, size_t err
     if (lan && !c->n_fw_ifaces && !c->fw_any_iface)
         return fail(err, errlen, "%s: firewall yes with a listener for the LAN: firewall_interfaces names the "
                     "interfaces whose connections it takes (or any)", origin);
+    if (c->fw_forward_deny && (!lan || c->fw_any_iface || !c->n_fw_ifaces))
+        return fail(err, errlen, "%s: firewall_forward deny needs a listener for the LAN and firewall_interfaces "
+                    "naming the LAN's interfaces (not any: the uplink's replies would be dropped too)", origin);
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++) {
+        const fw_bypass_t *e = &c->fw_bypass[i];
+        bool u = e->proto == IPPROTO_UDP;
+        bool used = u ? p.l[P_QUIC][0] || p.l[P_QUIC][1]
+                      : p.l[P_NAT][0] || p.l[P_NAT][1] || p.l[P_LOCAL][0] || p.l[P_LOCAL][1] || p.l[P_TPROXY][0] ||
+                        p.l[P_TPROXY][1];
+        if ((e->proto != IPPROTO_TCP && !u) || !used || (u ? c->fw_quic_all : c->fw_ports_all))
+            continue;
+        const uint16_t *pl = u ? c->fw_quic_ports : c->fw_ports;
+        uint32_t n = u ? c->n_fw_quic_ports : c->n_fw_ports;
+        for (uint32_t j = 0; j < n; j++)
+            if (pl[j] >= e->lo && pl[j] <= e->hi)
+                return fail(err, errlen, "%s: firewall_bypass %s/%u: the port is one of %s, which titer takes", origin,
+                            u ? "udp" : "tcp", pl[j], u ? "firewall_quic_ports" : "firewall_ports");
+    }
     return true;
 }
 
@@ -890,15 +995,142 @@ static void ports(sbuf *b, const uint16_t *p, uint32_t n)
     sbuf_printf(b, " }");
 }
 
-/* one rule per interface of firewall_interfaces (none: every interface) */
-static void per_iface(sbuf *b, const config *c, const char *rest)
+/* one rule per interface of firewall_interfaces (none: every interface), matched as the packet's input interface
+ * (key "iifname") or its output interface ("oifname") */
+static void per_if(sbuf *b, const config *c, const char *key, const char *rest)
 {
     if (c->fw_any_iface || !c->n_fw_ifaces) {
-        sbuf_printf(b, "\t\t%s\n", rest);
+        sbuf_add(b, "\t\t", 2);
+        sbuf_add(b, rest, strlen(rest));
+        sbuf_add(b, "\n", 1);
         return;
     }
-    for (uint32_t i = 0; i < c->n_fw_ifaces; i++)
-        sbuf_printf(b, "\t\tiifname \"%s\" %s\n", c->fw_ifaces[i], rest);
+    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+        sbuf_printf(b, "\t\t%s \"%s\" ", key, c->fw_ifaces[i]);
+        sbuf_add(b, rest, strlen(rest));
+        sbuf_add(b, "\n", 1);
+    }
+}
+
+static void per_iface(sbuf *b, const config *c, const char *rest)
+{
+    per_if(b, c, "iifname", rest);
+}
+
+/* whether firewall_bypass names port of proto (IPPROTO_TCP or IPPROTO_UDP) */
+bool sys_bypassed(const config *c, uint8_t proto, uint16_t port)
+{
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++) {
+        const fw_bypass_t *e = &c->fw_bypass[i];
+        if (e->proto == proto && port >= e->lo && port <= e->hi)
+            return true;
+    }
+    return false;
+}
+
+/* the ports firewall_ports all (u: firewall_quic_ports all) leaves alone: those of firewall_bypass of the protocol
+ * and, with firewall_forward deny, DNS (53 and 853: DNS over TLS, over QUIC), which the forward chain then drops
+ * unless firewall_bypass names it; false when there are none */
+static bool excluded(const config *c, bool u)
+{
+    uint8_t pr = u ? IPPROTO_UDP : IPPROTO_TCP;
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++)
+        if (c->fw_bypass[i].proto == pr)
+            return true;
+    return c->fw_forward_deny;
+}
+
+static void port_elements(sbuf *b, const config *c, uint8_t pr, bool dns)
+{
+    bool first = true;
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++) {
+        const fw_bypass_t *e = &c->fw_bypass[i];
+        if (e->proto != pr)
+            continue;
+        if (e->lo == e->hi) sbuf_printf(b, "%s%u", first ? "" : ", ", e->lo);
+        else sbuf_printf(b, "%s%u-%u", first ? "" : ", ", e->lo, e->hi);
+        first = false;
+    }
+    static const uint16_t DNS[2] = { 53, 853 };
+    for (int i = 0; dns && i < 2; i++)
+        if (!sys_bypassed(c, pr, DNS[i])) {
+            sbuf_printf(b, "%s%u", first ? "" : ", ", DNS[i]);
+            first = false;
+        }
+}
+
+/* the ports a rule takes: "tcp dport { 80, 443 }" of firewall_ports (u: udp, firewall_quic_ports), with all "meta
+ * l4proto tcp" and the ports of excluded() left out by the set fw_excl_tcp (fw_excl_udp); dir "dport" or "sport" */
+static void taken(sbuf *b, const config *c, bool u, const char *dir)
+{
+    const char *pn = u ? "udp" : "tcp";
+    if (!(u ? c->fw_quic_all : c->fw_ports_all)) {
+        sbuf_printf(b, "%s %s ", pn, dir);
+        if (u) ports(b, c->fw_quic_ports, c->n_fw_quic_ports);
+        else ports(b, c->fw_ports, c->n_fw_ports);
+        return;
+    }
+    sbuf_printf(b, "meta l4proto %s", pn);
+    if (excluded(c, u))
+        sbuf_printf(b, " %s %s != @fw_excl_%s", pn, dir, pn);
+}
+
+/* the destinations a LAN rule takes: with explicit ports any but this machine's own addresses, with all only
+ * unicast (a broadcast or multicast datagram, DHCP, mDNS or SSDP, is never handed to titer) */
+static const char *lan_daddr(const config *c, bool u)
+{
+    return (u ? c->fw_quic_all : c->fw_ports_all) ? "fib daddr type unicast" : "fib daddr type != local";
+}
+
+/* whether firewall_bypass names a protocol other than TCP and UDP (as a whole) */
+static bool sys_bypassed_proto(const config *c)
+{
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++)
+        if (c->fw_bypass[i].proto != IPPROTO_TCP && c->fw_bypass[i].proto != IPPROTO_UDP)
+            return true;
+    return false;
+}
+
+bool sys_bypassed_any(const config *c, uint8_t proto)
+{
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++)
+        if (c->fw_bypass[i].proto == proto)
+            return true;
+    return false;
+}
+
+/* firewall_forward deny: the chain the forward chain jumps to for every packet that arrives on firewall_interfaces
+ * and is not one of a port forward (DNAT, accepted before). What titer takes is delivered to titer and never
+ * forwarded, so the TCP and UDP that come here passed titer by: they are dropped, both families (also one
+ * forwarding does not name: nothing goes around titer on the other family), every packet (a connection of before
+ * the table included), except what goes back out on firewall_interfaces (between the LAN's own networks) and
+ * firewall_bypass. Every other protocol (ICMP of both families, ESP, AH, GRE, ...) passes: only TCP and UDP are
+ * refused; with strict every protocol is, but ICMP and ICMPv6 and the protocols firewall_bypass names. The
+ * router's own services (DHCP, titer's dns listener, SSH, the admin endpoint) are input, not forward, and never
+ * come here.
+ * A drop is handed to titer through NFLOG group FW_NFLOG_GROUP (at most 1000 a second; titer counts them per
+ * protocol and port, src/fwlog.c) and answered: TCP with a reset, any other protocol with an ICMP administratively
+ * prohibited, so that a client falls back at once (to titer's listener, to TCP, to IPv4) instead of waiting */
+static void forward_deny(sbuf *b, const config *c)
+{
+    sbuf_printf(b, "\tchain forward_deny {\n");
+    per_if(b, c, "oifname", "return");
+    if (!c->fw_forward_strict) {
+        sbuf_printf(b, "\t\tmeta l4proto != { tcp, udp } return\n");
+    } else {
+        /* strict: ICMP and ICMPv6 always (echo, errors, path MTU discovery; neighbour discovery is not forwarded),
+         * the protocols firewall_bypass names; every other protocol is refused as TCP and UDP are */
+        sbuf_printf(b, "\t\tmeta l4proto { %u, %u } return\n", IPPROTO_ICMP, IPPROTO_ICMPV6);
+        if (sys_bypassed_proto(c))
+            sbuf_printf(b, "\t\tmeta l4proto @fw_bypass_proto return\n");
+    }
+    if (sys_bypassed_any(c, IPPROTO_TCP))
+        sbuf_printf(b, "\t\ttcp dport @fw_bypass_tcp return\n");
+    if (sys_bypassed_any(c, IPPROTO_UDP))
+        sbuf_printf(b, "\t\tudp dport @fw_bypass_udp return\n");
+    sbuf_printf(b, "\t\tlimit rate 1000/second burst 1000 packets log group %u\n"
+                   "\t\tmeta l4proto tcp counter reject with tcp reset\n"
+                   "\t\tcounter reject with icmpx admin-prohibited\n\t}\n", FW_NFLOG_GROUP);
 }
 
 /* the ruleset of table inet titer (empty when the configuration has no firewall); the families TPROXY's policy
@@ -909,8 +1141,38 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
     if (!c->firewall)
         return;
     static const char *const fam[2] = { "ipv4", "ipv6" }, *const ip[2] = { "ip", "ip6" };
-    char r[512], a[64];
+    char r[1024], a[64];
     sbuf_printf(b, "table inet titer\ndelete table inet titer\ntable inet titer {\n");
+    /* named sets keep each rule short: the ruleset of 16 interfaces stays below the 60000 bytes nft is given */
+    for (int u = 0; u < 2; u++) {
+        bool tk = u ? c->fw_quic_all && (p->l[P_QUIC][0] || p->l[P_QUIC][1])
+                    : c->fw_ports_all && (p->l[P_NAT][0] || p->l[P_NAT][1] || p->l[P_LOCAL][0] || p->l[P_LOCAL][1] ||
+                                          p->l[P_TPROXY][0] || p->l[P_TPROXY][1]);
+        if (tk && excluded(c, u)) {
+            sbuf_printf(b, "\tset fw_excl_%s {\n\t\ttype inet_service; flags interval; auto-merge;\n\t\telements = { ",
+                        u ? "udp" : "tcp");
+            port_elements(b, c, u ? IPPROTO_UDP : IPPROTO_TCP, c->fw_forward_deny);
+            sbuf_printf(b, " }\n\t}\n");
+        }
+        if (c->fw_forward_deny && sys_bypassed_any(c, u ? IPPROTO_UDP : IPPROTO_TCP)) {
+            sbuf_printf(b, "\tset fw_bypass_%s {\n\t\ttype inet_service; flags interval; auto-merge;\n\t\telements = { ",
+                        u ? "udp" : "tcp");
+            port_elements(b, c, u ? IPPROTO_UDP : IPPROTO_TCP, false);
+            sbuf_printf(b, " }\n\t}\n");
+        }
+    }
+    if (c->fw_forward_deny && c->fw_forward_strict && sys_bypassed_proto(c)) {
+        sbuf_printf(b, "\tset fw_bypass_proto {\n\t\ttype inet_proto;\n\t\telements = { ");
+        bool first = true;
+        for (uint32_t i = 0; i < c->n_fw_bypass; i++) {
+            uint8_t pr = c->fw_bypass[i].proto;
+            if (pr == IPPROTO_TCP || pr == IPPROTO_UDP)
+                continue;
+            sbuf_printf(b, "%s%u", first ? "" : ", ", pr);
+            first = false;
+        }
+        sbuf_printf(b, " }\n\t}\n");
+    }
     if (p->l[P_NAT][0] || p->l[P_NAT][1]) {
         sbuf_printf(b, "\tchain nat_prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n");
         for (int f = 0; f < 2; f++) {
@@ -919,8 +1181,8 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
                 continue;
             sbuf t;
             sbuf_init(&t, 1024);
-            sbuf_printf(&t, "fib daddr type != local meta nfproto %s tcp dport ", fam[f]);
-            ports(&t, c->fw_ports, c->n_fw_ports);
+            sbuf_printf(&t, "%s meta nfproto %s ", lan_daddr(c, false), fam[f]);
+            taken(&t, c, false, "dport");
             addr_text(l, f, a, sizeof a);
             if (is_any(&l->addr)) sbuf_printf(&t, " redirect to :%u", port_of(&l->addr));
             else sbuf_printf(&t, " dnat %s to %s", ip[f], a);
@@ -937,8 +1199,8 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
             const listener_cfg *l = p->l[P_LOCAL][f];
             if (!l)
                 continue;
-            sbuf_printf(b, "\t\tmeta skuid != %u oifname != \"lo\" meta nfproto %s tcp dport ", (unsigned)uid, fam[f]);
-            ports(b, c->fw_ports, c->n_fw_ports);
+            sbuf_printf(b, "\t\tmeta skuid != %u oifname != \"lo\" meta nfproto %s ", (unsigned)uid, fam[f]);
+            taken(b, c, false, "dport");
             addr_text(l, f, a, sizeof a);
             sbuf_printf(b, " dnat %s to %s\n", ip[f], a);
         }
@@ -955,9 +1217,8 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
                 *route |= 1u << f;
                 sbuf t;
                 sbuf_init(&t, 1024);
-                sbuf_printf(&t, "fib daddr type != local meta nfproto %s %s dport ", fam[f], k == P_QUIC ? "udp" : "tcp");
-                if (k == P_QUIC) ports(&t, c->fw_quic_ports, c->n_fw_quic_ports);
-                else ports(&t, c->fw_ports, c->n_fw_ports);
+                sbuf_printf(&t, "%s meta nfproto %s ", lan_daddr(c, k == P_QUIC), fam[f]);
+                taken(&t, c, k == P_QUIC, "dport");
                 addr_text(l, f, a, sizeof a);
                 if (is_any(&l->addr)) sbuf_printf(&t, " tproxy %s to :%u", ip[f], port_of(&l->addr));
                 else sbuf_printf(&t, " tproxy %s to %s", ip[f], a);
@@ -968,6 +1229,53 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
             }
         sbuf_printf(b, "\t}\n");
     }
+    /* the forwarded connections of firewall_interfaces to the redirected ports that bypass titer:
+     * a connection the kernel's connection tracking already knew before the table was made (titer restarted, the
+     * table missing for a moment) is never redirected, nat sees only a connection's first packet; with a tproxy or
+     * quic listener down, TPROXY finds no socket and lets the packet through. A redirected connection is delivered
+     * to titer and never forwarded, so every packet of such a connection here is one titer does not see: TCP gets a
+     * reset (the client from its own packets, the server from its replies), UDP to the quic ports an ICMP port
+     * unreachable, in both directions, every packet, not only a connection's first. The rules name no conntrack
+     * direction: a connection tracked anew in the middle (its entry deleted by apply, see ct_flush, or expired)
+     * may have the server's side as its original direction, and a packet without a conntrack entry (invalid,
+     * untracked) is rejected as well. A connection another firewall sent elsewhere by DNAT (a port forward) is left
+     * alone: its packets leave the chain first (ct status dnat, a test of that bit, not of the whole status word);
+     * the machine's own traffic is never forwarded */
+    bool tcp[2], udp[2], any = false;
+    for (int f = 0; f < 2; f++) {
+        tcp[f] = p->l[P_NAT][f] || p->l[P_TPROXY][f];
+        udp[f] = p->l[P_QUIC][f] != NULL;
+        any |= tcp[f] || udp[f];
+    }
+    if (any || c->fw_forward_deny) {
+        sbuf_printf(b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n"
+                    "\t\tct status dnat accept\n");
+        /* with both families one rule serves both (reject picks the ICMP of the packet's family): the ruleset of
+         * 16 interfaces and 29 ports of each kind stays below the 60000 bytes nft is given */
+        for (int u = 0; u < 2; u++)
+            for (int f = 0; f < 2; f++) {
+                const bool *on = u ? udp : tcp;
+                if (!on[f] || (f == 1 && on[0]))
+                    continue;
+                bool both = f == 0 && on[1];
+                for (int d = 0; d < 2; d++) {
+                    sbuf t;
+                    sbuf_init(&t, 1024);
+                    if (!both)
+                        sbuf_printf(&t, "meta nfproto %s ", fam[f]);
+                    taken(&t, c, u, d ? "sport" : "dport");
+                    sbuf_printf(&t, " counter reject%s", u ? "" : " with tcp reset");
+                    snprintf(r, sizeof r, "%s", t.p ? t.p : "");
+                    sbuf_free(&t);
+                    per_if(b, c, d ? "oifname" : "iifname", r);
+                }
+            }
+        if (c->fw_forward_deny)
+            per_iface(b, c, "jump forward_deny");
+        sbuf_printf(b, "\t}\n");
+    }
+    if (c->fw_forward_deny)
+        forward_deny(b, c);
     sbuf_printf(b, "}\n");
 }
 
@@ -1006,9 +1314,16 @@ static unsigned wanted(const config *c, const plan *p, unsigned route, const cha
         snprintf(w[n].name, sizeof w[n].name, "titer");
         n++;
     }
+    if (c->firewall && c->fw_forward_deny) {
+        memset(&w[n], 0, sizeof w[n]);
+        w[n].kind = K_MODULE;
+        snprintf(w[n].name, sizeof w[n].name, FW_MODULE);
+        n++;
+    }
     for (unsigned i = 0; i < n; i++) {
         w[i].owner = O_TITER;
-        snprintf(w[i].boot, sizeof w[i].boot, "%s", now);
+        if (w[i].kind != K_MODULE)              /* a file: it outlives the boot */
+            snprintf(w[i].boot, sizeof w[i].boot, "%s", now);
         snprintf(w[i].src, sizeof w[i].src, "%s", src);
         w[i].time = (int64_t)time(NULL);
     }
@@ -1053,9 +1368,9 @@ static bool root_dir(const struct stat *st)
  * may not trust is refused unread when its own directory is one root may not trust and the file belongs to root or
  * to another user than that directory's owner (a hard link to a file of root's or of someone else, whatever its link
  * count when the descriptor is examined), or when it has more than one link. The text, or NULL with the reason in
- * err; the resolved path in real (CFG_PATH_MAX). */
-static char *read_config(const char *conf, char *real, bool *trusted, char *why, size_t whylen, char *err,
-                         size_t errlen)
+ * err; the resolved path in real (CFG_PATH_MAX), the file's owner in owner. */
+static char *read_config(const char *conf, char *real, bool *trusted, uid_t *owner, char *why, size_t whylen,
+                         char *err, size_t errlen)
 {
     char rest[PATH_MAX], rpath[PATH_MAX] = "", bad[PATH_MAX] = "", here[PATH_MAX], who[64], who2[64];
     struct stat ds, bs = { 0 };                 /* the directory a name is looked up in; the first one not trusted */
@@ -1216,6 +1531,7 @@ static char *read_config(const char *conf, char *real, bool *trusted, char *why,
             return NULL;
         }
         *trusted = false;
+        *owner = st.st_uid;
         if (st.st_uid != 0 || (st.st_mode & 022))
             fail(why, whylen, "%s (owner %s, mode %04o) is not root's or is writable by others", real,
                  user_name(st.st_uid, who, sizeof who), (unsigned)(st.st_mode & 07777));
@@ -1306,6 +1622,8 @@ static int cmd_show(const char *conf)
             printf("sysctl -w %s=%s\n", w[i].name, w[i].value);
         else if (w[i].kind == K_NFT)
             printf("nft -f - <<'EOF'\n%sEOF\n", b.p ? b.p : "");
+        else if (w[i].kind == K_MODULE)
+            printf("modprobe " FW_MODULE "; echo " FW_MODULE " > %s/" FW_MODULE_FILE "\n", modules_dir());
     }
     sbuf_free(&b);
     return 0;
@@ -1379,6 +1697,9 @@ static bool make(journal *j, const change *w, const char *rules, char *err, size
         return true;
     case K_NFT:
         return nft(rules, err, errlen);
+    case K_MODULE:
+        module_load();
+        return true;
     default:
         return fail(err, errlen, "unknown change");
     }
@@ -1432,53 +1753,417 @@ static bool titer_runtime(const change *c, const void *arg)
     return c->owner == O_TITER && c->boot[0] && !strcmp(c->src, (const char *)arg);
 }
 
-static int cmd_apply(const char *conf)
+/* ---- connection tracking (ctnetlink) -------------------------------------------------------------------------------
+ * The forward guard sees a connection's packets at the forward chain. A connection a flowtable switches (flow offload:
+ * OpenWrt fw4's flow_offloading, any "flow add @ft") never reaches that chain again, so a connection forwarded and
+ * offloaded before the guard covered it would go on past titer. Every apply that loads a chain forward therefore
+ * deletes the connection tracking entries of the connections the guard rejects: forwarded (neither address of the
+ * original direction is one of this machine's: a route lookup of type local), not redirected by DNAT, TCP to
+ * firewall_ports (UDP to firewall_quic_ports) of a family that has the guard, whose client is reached through an
+ * interface of firewall_interfaces (the route lookup of its address; any interface with firewall_interfaces any),
+ * and for which this machine holds no socket of exactly that connection (sock_diag: a connection TPROXY delivers
+ * to titer has titer's connected socket, and is never forwarded; a listening or unconnected socket of the port does
+ * not count). A lookup that fails decides nothing and the entry is deleted: a connection deleted wrongly is only
+ * tracked anew. Deleting an entry ends its flowtable entry too; the connection's
+ * next packet is tracked anew and meets the table (redirected, or rejected by the guard). */
+typedef struct { bool tcp[2], udp[2]; const config *c; int rt, diag; } ct_match;
+
+static bool if_name_match(const config *c, const char *name)
 {
-    if (!need_root("apply"))
-        return 1;
+    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+        const char *p = c->fw_ifaces[i];
+        size_t n = strlen(p);
+        if (n && p[n - 1] == '*' ? !strncmp(p, name, n - 1) : !strcmp(p, name))
+            return true;
+    }
+    return false;
+}
+
+/* the route to addr (family AF_INET or AF_INET6): its type and output interface; false without one */
+static bool ct_route(int fd, int family, const unsigned char *addr, unsigned char *type, unsigned *oif)
+{
+    struct { struct nlmsghdr h; struct rtmsg r; char a[32]; } m;
+    memset(&m, 0, sizeof m);
+    size_t len = family == AF_INET ? 4 : 16;
+    m.h.nlmsg_len = NLMSG_LENGTH(sizeof m.r);
+    m.h.nlmsg_type = RTM_GETROUTE;
+    m.h.nlmsg_flags = NLM_F_REQUEST;
+    m.r.rtm_family = (unsigned char)family;
+    m.r.rtm_dst_len = (unsigned char)(len * 8);
+    struct rtattr *a = (struct rtattr *)((char *)&m + NLMSG_ALIGN(m.h.nlmsg_len));
+    a->rta_type = RTA_DST;
+    a->rta_len = (unsigned short)RTA_LENGTH(len);
+    memcpy(RTA_DATA(a), addr, len);
+    m.h.nlmsg_len = NLMSG_ALIGN(m.h.nlmsg_len) + RTA_ALIGN(a->rta_len);
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    if (sendto(fd, &m, m.h.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof sa) != (ssize_t)m.h.nlmsg_len)
+        return false;
+    char buf[4096];
+    for (;;) {
+        ssize_t k = recv(fd, buf, sizeof buf, 0);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return false;
+        struct nlmsghdr *h = (struct nlmsghdr *)buf;
+        if (!NLMSG_OK(h, (unsigned)k) || h->nlmsg_type == NLMSG_ERROR)
+            return false;
+        if (h->nlmsg_type != RTM_NEWROUTE)
+            continue;
+        struct rtmsg *r = NLMSG_DATA(h);
+        *type = r->rtm_type;
+        *oif = 0;
+        int al = (int)RTM_PAYLOAD(h);
+        for (struct rtattr *x = RTM_RTA(r); RTA_OK(x, al); x = RTA_NEXT(x, al))
+            if (x->rta_type == RTA_OIF && RTA_PAYLOAD(x) >= 4)
+                memcpy(oif, RTA_DATA(x), 4);
+        return true;
+    }
+}
+
+/* whether this machine has a socket of exactly this connection (local side lsrc:lport, remote rdst:rport), as titer
+ * holds for a connection TPROXY delivered to it: sock_diag's lookup falls back to a listening or unconnected socket
+ * of the port, so the socket it answers with must be connected to the same remote address and port, from the same
+ * local ones, and not listening. Anything else, a failed lookup included, is no (the entry is deleted: a connection
+ * deleted wrongly is only tracked anew) */
+static bool ct_socket(int fd, int family, unsigned char proto, const unsigned char *lsrc, uint16_t lport,
+                      const unsigned char *rdst, uint16_t rport)
+{
+    struct { struct nlmsghdr h; struct inet_diag_req_v2 r; } m;
+    memset(&m, 0, sizeof m);
+    size_t len = family == AF_INET ? 4 : 16;
+    m.h.nlmsg_len = sizeof m;
+    m.h.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+    m.h.nlmsg_flags = NLM_F_REQUEST;
+    m.r.sdiag_family = (unsigned char)family;
+    m.r.sdiag_protocol = proto;
+    m.r.idiag_states = ~0u;
+    m.r.id.idiag_sport = htons(lport);
+    m.r.id.idiag_dport = htons(rport);
+    memcpy(m.r.id.idiag_src, lsrc, len);
+    memcpy(m.r.id.idiag_dst, rdst, len);
+    m.r.id.idiag_cookie[0] = m.r.id.idiag_cookie[1] = INET_DIAG_NOCOOKIE;
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    if (sendto(fd, &m, sizeof m, 0, (struct sockaddr *)&sa, sizeof sa) != (ssize_t)sizeof m)
+        return false;
+    char buf[8192];
+    for (;;) {
+        ssize_t k = recv(fd, buf, sizeof buf, 0);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return false;
+        bool exact = false, done = false;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)k); h = NLMSG_NEXT(h, k)) {
+            if (h->nlmsg_type == SOCK_DIAG_BY_FAMILY && h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct inet_diag_msg))) {
+                const struct inet_diag_msg *d = NLMSG_DATA(h);
+                exact |= d->idiag_state != 10 /* TCP_LISTEN */ && d->id.idiag_sport == htons(lport) &&
+                         d->id.idiag_dport == htons(rport) && !memcmp(d->id.idiag_src, lsrc, len) &&
+                         !memcmp(d->id.idiag_dst, rdst, len);
+                done = true;
+            } else if (h->nlmsg_type == NLMSG_ERROR || h->nlmsg_type == NLMSG_DONE) {
+                done = true;
+            }
+        }
+        if (done)
+            return exact;
+    }
+}
+
+static bool port_in(const uint16_t *list, uint32_t n, uint16_t port)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (list[i] == port)
+            return true;
+    return false;
+}
+
+/* the attribute of type t among the attributes at p (len bytes), or NULL */
+static const struct nlattr *nla_find(const void *p, int len, unsigned short t)
+{
+    const struct nlattr *a = p;
+    while (len >= (int)sizeof *a && a->nla_len >= sizeof *a && a->nla_len <= len) {
+        if ((a->nla_type & NLA_TYPE_MASK) == t)
+            return a;
+        int step = NLA_ALIGN(a->nla_len);
+        len -= step;
+        a = (const struct nlattr *)((const char *)a + step);
+    }
+    return NULL;
+}
+#define NLA_DATA(a) ((const void *)((const char *)(a) + NLA_HDRLEN))
+#define NLA_LEN(a) ((int)(a)->nla_len - NLA_HDRLEN)
+
+/* whether titer takes TCP (u: UDP) to port: one of firewall_ports (firewall_quic_ports), with all any but those
+ * excluded() names */
+static bool ct_taken(const config *c, bool u, uint16_t port)
+{
+    if (!(u ? c->fw_quic_all : c->fw_ports_all))
+        return u ? port_in(c->fw_quic_ports, c->n_fw_quic_ports, port) : port_in(c->fw_ports, c->n_fw_ports, port);
+    return !sys_bypassed(c, u ? IPPROTO_UDP : IPPROTO_TCP, port) &&
+           !(c->fw_forward_deny && (port == 53 || port == 853));
+}
+
+/* whether the conntrack entry of message h (family f: 0 IPv4, 1 IPv6) is one the guard or firewall_forward deny
+ * rejects */
+static bool ct_wanted(const ct_match *cm, int f, const struct nlmsghdr *h)
+{
+    const void *p = (const char *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(struct nfgenmsg));
+    int len = (int)h->nlmsg_len - NLMSG_SPACE(sizeof(struct nfgenmsg));
+    const struct nlattr *st = nla_find(p, len, CTA_STATUS), *orig = nla_find(p, len, CTA_TUPLE_ORIG);
+    if (!st || NLA_LEN(st) < 4 || !orig)
+        return false;
+    uint32_t status;
+    memcpy(&status, NLA_DATA(st), 4);
+    if (ntohl(status) & IPS_DST_NAT)
+        return false;
+    const struct nlattr *ip = nla_find(NLA_DATA(orig), NLA_LEN(orig), CTA_TUPLE_IP),
+                        *pr = nla_find(NLA_DATA(orig), NLA_LEN(orig), CTA_TUPLE_PROTO);
+    if (!ip || !pr)
+        return false;
+    int family = f ? AF_INET6 : AF_INET;
+    size_t alen = f ? 16 : 4;
+    const struct nlattr *src = nla_find(NLA_DATA(ip), NLA_LEN(ip), f ? CTA_IP_V6_SRC : CTA_IP_V4_SRC),
+                        *dst = nla_find(NLA_DATA(ip), NLA_LEN(ip), f ? CTA_IP_V6_DST : CTA_IP_V4_DST),
+                        *num = nla_find(NLA_DATA(pr), NLA_LEN(pr), CTA_PROTO_NUM),
+                        *sp = nla_find(NLA_DATA(pr), NLA_LEN(pr), CTA_PROTO_SRC_PORT),
+                        *dp = nla_find(NLA_DATA(pr), NLA_LEN(pr), CTA_PROTO_DST_PORT);
+    if (!src || !dst || !num || NLA_LEN(src) < (int)alen || NLA_LEN(dst) < (int)alen || NLA_LEN(num) < 1)
+        return false;
+    unsigned char proto = *(const unsigned char *)NLA_DATA(num);
+    bool tu = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
+    if (tu && (!sp || !dp || NLA_LEN(sp) < 2 || NLA_LEN(dp) < 2))
+        return false;
+    uint16_t sport = 0, dport = 0;
+    if (tu) {
+        memcpy(&sport, NLA_DATA(sp), 2);
+        memcpy(&dport, NLA_DATA(dp), 2);
+        sport = ntohs(sport);
+        dport = ntohs(dport);
+    }
+    const config *c = cm->c;
+    /* the guard: TCP to the ports titer takes (UDP to the quic ports) of a family with such a listener */
+    bool guard = proto == IPPROTO_TCP ? cm->tcp[f] && ct_taken(c, false, dport) :
+                 proto == IPPROTO_UDP ? cm->udp[f] && ct_taken(c, true, dport) : false;
+    /* firewall_forward deny: any other TCP and UDP from the LAN but firewall_bypass (other protocols pass); strict:
+     * every other protocol too, but ICMP, ICMPv6 and the protocols firewall_bypass names */
+    bool deny = c->fw_forward_deny &&
+                (tu ? !sys_bypassed(c, proto, dport)
+                    : c->fw_forward_strict && proto != IPPROTO_ICMP && proto != IPPROTO_ICMPV6 &&
+                      !sys_bypassed(c, proto, 0));
+    if (!guard && !deny)
+        return false;
+    unsigned char ts, td;
+    unsigned os, od;
+    /* a route that cannot be looked up decides nothing: the entry is deleted (fail closed; a connection deleted
+     * wrongly is only tracked anew) */
+    bool rs = ct_route(cm->rt, family, NLA_DATA(src), &ts, &os), rd = ct_route(cm->rt, family, NLA_DATA(dst), &td, &od);
+    if ((rs && ts == RTN_LOCAL) || (rd && td == RTN_LOCAL))
+        return false;                       /* the machine's own: never forwarded */
+    if (rs && !cm->c->fw_any_iface && cm->c->n_fw_ifaces) {
+        char name[IF_NAMESIZE];
+        if (!os || !if_indextoname(os, name) || !if_name_match(cm->c, name))
+            return false;
+    }
+    if (!guard && rd && od) {               /* deny only: between the LAN's own networks it is not dropped */
+        char name[IF_NAMESIZE];
+        if (if_indextoname(od, name) && if_name_match(cm->c, name))
+            return false;
+    }
+    if (tu && ct_socket(cm->diag, family, proto, NLA_DATA(dst), dport, NLA_DATA(src), sport))
+        return false;                       /* titer's own (TPROXY): delivered here, never forwarded */
+    return true;
+}
+
+/* one ctnetlink request with an acknowledgement: 0 or the negative errno */
+static int ct_ack(int fd, void *msg, size_t len, char *buf, size_t cap)
+{
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    if (sendto(fd, msg, len, 0, (struct sockaddr *)&sa, sizeof sa) != (ssize_t)len)
+        return -errno;
+    for (;;) {
+        ssize_t k = recv(fd, buf, cap, 0);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return k < 0 ? -errno : -EIO;
+        struct nlmsghdr *h = (struct nlmsghdr *)buf;
+        if (NLMSG_OK(h, (unsigned)k) && h->nlmsg_type == NLMSG_ERROR)
+            return ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+    }
+}
+
+typedef struct { long gone, left; int err; } ct_result;
+enum { CT_TUPLE_MAX = 160, CT_PASSES = 8 };
+typedef struct { unsigned char t[CT_TUPLE_MAX]; uint16_t tlen; uint32_t id; uint8_t family; } ct_entry;
+
+/* deletes the entries the guard rejects (above): dumps and deletes in passes until a pass deletes nothing; the
+ * number deleted, and the number of wanted entries that stay (a delete refused, memory that failed)
+ * with the first error */
+static ct_result ct_flush(const config *c, const plan *p)
+{
+    ct_result res = { 0, 0, 0 };
+    static ct_match cm;
+    memset(&cm, 0, sizeof cm);
+    cm.c = c;
+    bool any = false;
+    for (int f = 0; f < 2; f++) {
+        cm.tcp[f] = p->l[P_NAT][f] || p->l[P_TPROXY][f];
+        cm.udp[f] = p->l[P_QUIC][f] != NULL;
+        any |= cm.tcp[f] || cm.udp[f];
+    }
+    if (!any && !c->fw_forward_deny)
+        return res;
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
+    cm.rt = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    cm.diag = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    if (fd < 0) {                           /* without the route and socket lookups the entries are deleted */
+        res.err = -errno;
+        goto out;
+    }
+    struct timeval tv = { 5, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(cm.rt, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(cm.diag, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    static char buf[1 << 16];
+    for (int pass = 0; pass < CT_PASSES; pass++) {
+        ct_entry *del = NULL;
+        size_t ndel = 0, cap = 0;
+        long left = 0;
+        struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+        for (int f = 0; f < 2; f++) {
+            if (!cm.tcp[f] && !cm.udp[f] && !c->fw_forward_deny)
+                continue;                   /* deny drops every family's forwarded traffic, listener or not */
+            struct { struct nlmsghdr h; struct nfgenmsg g; } q;
+            memset(&q, 0, sizeof q);
+            q.h.nlmsg_len = NLMSG_LENGTH(sizeof q.g);
+            q.h.nlmsg_type = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
+            q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+            q.g.nfgen_family = f ? AF_INET6 : AF_INET;
+            q.g.version = NFNETLINK_V0;
+            if (sendto(fd, &q, q.h.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof sa) != (ssize_t)q.h.nlmsg_len) {
+                if (!res.err)
+                    res.err = -errno;
+                continue;
+            }
+            for (bool done = false; !done;) {
+                ssize_t k = recv(fd, buf, sizeof buf, 0);
+                if (k < 0 && errno == EINTR)
+                    continue;
+                if (k <= 0) {
+                    if (!res.err)
+                        res.err = k < 0 ? -errno : -EIO;
+                    break;
+                }
+                for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)k); h = NLMSG_NEXT(h, k)) {
+                    if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+                        int e = h->nlmsg_type == NLMSG_ERROR ? ((struct nlmsgerr *)NLMSG_DATA(h))->error : 0;
+                        if (e && !res.err)
+                            res.err = e;
+                        done = true;
+                        break;
+                    }
+                    if (h->nlmsg_len < NLMSG_SPACE(sizeof(struct nfgenmsg)))
+                        continue;
+                    if (!ct_wanted(&cm, f, h))
+                        continue;
+                    const void *pa = (const char *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(struct nfgenmsg));
+                    int plen = (int)h->nlmsg_len - NLMSG_SPACE(sizeof(struct nfgenmsg));
+                    const struct nlattr *orig = nla_find(pa, plen, CTA_TUPLE_ORIG), *id = nla_find(pa, plen, CTA_ID);
+                    if (orig->nla_len > CT_TUPLE_MAX || !id || NLA_LEN(id) < 4) {
+                        left++;
+                        continue;
+                    }
+                    if (ndel == cap) {
+                        size_t nc = cap ? cap * 2 : 256;
+                        ct_entry *d = realloc(del, nc * sizeof *d);
+                        if (!d) {
+                            left++;
+                            continue;
+                        }
+                        del = d;
+                        cap = nc;
+                    }
+                    memcpy(del[ndel].t, orig, orig->nla_len);
+                    del[ndel].tlen = orig->nla_len;
+                    memcpy(&del[ndel].id, NLA_DATA(id), 4);
+                    del[ndel].family = (uint8_t)q.g.nfgen_family;
+                    ndel++;
+                }
+            }
+        }
+        long gone = 0;
+        for (size_t i = 0; i < ndel; i++) {
+            struct { struct nlmsghdr h; struct nfgenmsg g; unsigned char a[CT_TUPLE_MAX + 16]; } m;
+            memset(&m, 0, sizeof m);
+            m.h.nlmsg_type = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE;
+            m.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+            m.g.nfgen_family = del[i].family;
+            m.g.version = NFNETLINK_V0;
+            size_t off = NLMSG_LENGTH(sizeof m.g);
+            memcpy((char *)&m + off, del[i].t, del[i].tlen);
+            off += NLA_ALIGN(del[i].tlen);
+            struct nlattr *ida = (struct nlattr *)((char *)&m + off);
+            ida->nla_type = CTA_ID;
+            ida->nla_len = NLA_HDRLEN + 4;
+            memcpy((char *)ida + NLA_HDRLEN, &del[i].id, 4);
+            off += NLA_ALIGN(ida->nla_len);
+            m.h.nlmsg_len = (uint32_t)off;
+            int e = ct_ack(fd, &m, off, buf, sizeof buf);
+            if (!e)
+                gone++;
+            else if (e != -ENOENT) {            /* ENOENT: ended on its own since the dump */
+                left++;
+                if (!res.err)
+                    res.err = e;
+            }
+        }
+        free(del);
+        res.gone += gone;
+        res.left = left;
+        if (!gone)
+            break;
+    }
+out:
+    if (fd >= 0)
+        close(fd);
+    if (cm.rt >= 0)
+        close(cm.rt);
+    if (cm.diag >= 0)
+        close(cm.diag);
+    return res;
+}
+
+/* applies the system plan of text (the configuration real, read by root): what it no longer asks for is taken
+ * back, then each change is made; nothing half made on a failure. The exit status; the number of changes asked for
+ * in made, the user titer runs as in user */
+/* lk: the journal's lock when the caller holds it, else -1 (taken and released here) */
+static int apply_text(const char *text, const char *real, unsigned *made, char *user, size_t usercap, int lk)
+{
+    bool held = lk >= 0;
     static config c;
     plan p;
     uid_t uid;
     char err[1536];
-    char real[CFG_PATH_MAX], untrusted[768];
-    bool trusted;
-    char *text = read_config(conf, real, &trusted, untrusted, sizeof untrusted, err, sizeof err);
-    if (!text) {
+    if (!load_config(text, real, &c, &p, &uid, err, sizeof err)) {
         fprintf(stderr, "titer system apply: %s\n", err);
         return 1;
     }
-    if (!trusted) {
-        /* a file the service's user (or anyone but root) may change is never acted on as root; it is
-         * read for one answer only, without parsing it further: whether it sets a directive of titer system. None:
-         * nothing to do, the journal untouched (the service starts); one: refused, the service does not start */
-        bool asks = config_has_system_directive(text);
-        free(text);
-        if (!asks)
-            return 0;
-        fprintf(stderr, "titer system apply: %s; it sets firewall or forwarding directives, which root applies only "
-                "from a regular file of root's in a directory of root's, neither writable by others: nothing applied. "
-                "The fix: chown root: and chmod go-w on the file and its directory (the service reads it through its "
-                "group), or the firewall and forwarding directives taken out of it\n", untrusted);
-        return 1;
-    }
-    bool loaded = load_config(text, real, &c, &p, &uid, err, sizeof err);
-    free(text);
-    if (!loaded) {
-        fprintf(stderr, "titer system apply: %s\n", err);
-        return 1;
-    }
+    snprintf(user, usercap, "%s", c.user[0] ? c.user : "titer");
     sbuf b;
     sbuf_init(&b, 1 << 16);
     unsigned route;
     ruleset(&c, &p, uid, &b, &route);
     change w[8];
     unsigned n = wanted(&c, &p, route, real, w);
-    int lk = lock_journal(err, sizeof err);
+    *made = n;
+    if (!held)
+        lk = lock_journal(err, sizeof err);
     static journal j;
     if (lk < 0 || !load(&j, true, err, sizeof err)) {
         fprintf(stderr, "titer system apply: %s\n", err);
         sbuf_free(&b);
-        if (lk >= 0)
+        if (lk >= 0 && !held)
             close(lk);
         return 1;
     }
@@ -1502,9 +2187,58 @@ static int cmd_apply(const char *conf)
     } else if (n) {
         printf("titer system: applied %u change(s) of %s\n", n, real);
     }
+    /* every apply that loads the guard takes the connections it rejects out of connection tracking (a flowtable
+     * would keep switching them past the forward chain: connections forwarded before the table, or before a wider
+     * guard); what stays is reported, the apply stands (the guard still resets them at their next packet, unless
+     * they are offloaded) */
+    if (ok && b.p && strstr(b.p, "\tchain forward {\n")) {
+        ct_result r = ct_flush(&c, &p);
+        if (r.gone)
+            printf("titer system: %ld forwarded connection(s) of the redirected ports taken out of connection "
+                   "tracking\n", r.gone);
+        if (r.left || (r.err && !r.gone))
+            fprintf(stderr, "titer system apply: warning: %ld forwarded connection(s) of the redirected ports stay "
+                    "tracked%s%s%s\n", r.left, r.err ? " (connection tracking: " : "", r.err ? strerror(-r.err) : "",
+                    r.err ? ")" : "");
+    }
     sbuf_free(&b);
-    close(lk);
+    if (!held)
+        close(lk);
     return ok ? 0 : 1;
+}
+
+static int cmd_apply(const char *conf)
+{
+    if (!need_root("apply"))
+        return 1;
+    char err[1536];
+    char real[CFG_PATH_MAX], untrusted[768];
+    bool trusted;
+    uid_t owner;
+    char *text = read_config(conf, real, &trusted, &owner, untrusted, sizeof untrusted, err, sizeof err);
+    if (!text) {
+        fprintf(stderr, "titer system apply: %s\n", err);
+        return 1;
+    }
+    unsigned made;
+    char user[64];
+    if (!trusted) {
+        /* a file anyone but root may change is never acted on as root; it is read for one answer
+         * only, without parsing it further: whether it sets a directive of titer system. None: nothing to do, the
+         * journal untouched (the service starts); one: refused, the service does not start */
+        bool asks = config_has_system_directive(text);
+        free(text);
+        if (!asks)
+            return 0;
+        fprintf(stderr, "titer system apply: %s; it sets firewall or forwarding directives, which root applies only "
+                "from a regular file of root's in a directory of root's, neither writable by others: nothing applied. "
+                "The fix: chown root: and chmod go-w on the file and its directory (the service reads it through its "
+                "group), or the firewall and forwarding directives taken out of it\n", untrusted);
+        return 1;
+    }
+    int r = apply_text(text, real, &made, user, sizeof user, -1);
+    free(text);
+    return r;
 }
 
 typedef struct { bool stop; const char *src; } undo_filter;

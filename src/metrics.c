@@ -11,6 +11,9 @@
 #include "events.h"
 #include "lb.h"
 #include "metrics.h"
+#if FEAT_firewall
+#include "fwlog.h"
+#endif
 #include "proxy.h"
 #include "quicrelay.h"
 #include "rules.h"
@@ -200,6 +203,9 @@ void metrics_prometheus(sbuf *b)
     sbuf_printf(b, "titer_bytes_total{direction=\"up\"} %llu\ntiter_bytes_total{direction=\"down\"} %llu\n",
                 (unsigned long long)s.bytes_up, (unsigned long long)s.bytes_down);
     prom_quic(b);
+#if FEAT_firewall
+    fwlog_prometheus(b);
+#endif
     prom_head(b, "titer_rules", "gauge", "Rules in use.");
     sbuf_printf(b, "titer_rules %zu\n", rule_count());
     static const char *const BE_HELP[] = { "1 when an upstream is up (health checks and connections).",
@@ -216,7 +222,7 @@ void metrics_prometheus(sbuf *b)
      * an answer may have, and every scrape would fail; /stats and titerctl top show the others. The
      * denied family takes the hosts with the most denials (a denied host moves no bytes: among the
      * hosts with the most bytes it would be missing), the others those with the most bytes */
-    size_t cap = account_enabled() ? account_rows(ACC_HOSTS) + 1 : 0;   /* and "(other)" */
+    size_t cap = account_enabled() ? account_rows(ACC_HOSTS) + ACC_FIXED_ROWS : 0;
     cap = cap > METRICS_HOSTS_MAX ? METRICS_HOSTS_MAX : cap;
     acc_row *rows = cap ? malloc(cap * sizeof *rows) : NULL;
     if (cap && !rows)
@@ -268,8 +274,9 @@ static void json_rows(sbuf *b, enum acc_table t, const char *name, size_t top)
     for (size_t i = 0; i < n; i++) {
         sbuf_printf(b, "%s{\"%s\":\"", i ? "," : "", t == ACC_HOSTS ? "host" : "client");
         sbuf_json_str(b, r[i].key);
-        sbuf_printf(b, "\",\"conns\":%llu,\"denied\":%llu,\"up\":%llu,\"down\":%llu}", (unsigned long long)r[i].conns,
+        sbuf_printf(b, "\",\"conns\":%llu,\"denied\":%llu,\"up\":%llu,\"down\":%llu", (unsigned long long)r[i].conns,
                     (unsigned long long)r[i].denied, (unsigned long long)r[i].up, (unsigned long long)r[i].down);
+        sbuf_add(b, "}", 1);
     }
     sbuf_add(b, "]", 1);
     free(r);
@@ -311,6 +318,9 @@ void metrics_json(sbuf *b, size_t top)
                 (unsigned long long)s.refused_limit, (unsigned long long)s.refused_loop);
     sbuf_printf(b, ",\"bytes\":{\"up\":%llu,\"down\":%llu}", (unsigned long long)s.bytes_up,
                 (unsigned long long)s.bytes_down);
+#if FEAT_firewall
+    fwlog_json(b);
+#endif
     json_quic(b);
     sbuf_printf(b, ",\"accounting\":%s,\"account_clients\":%s", account_enabled() ? "true" : "false",
                 account_clients_enabled() ? "true" : "false");

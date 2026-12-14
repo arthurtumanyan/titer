@@ -46,10 +46,19 @@ bool px_users_check(const px_users *u, const char *user, const char *pass);
 #define PXF_SOCKS   4u      /* SOCKS5 CONNECT */
 #define PXF_UDP     8u      /* SOCKS5 UDP ASSOCIATE */
 #define PXF_ALL     15u
-/* "user:feature,feature" per line (http, connect, socks, udp, all, none), '#' comments; a user not
+#define PX_ROLE_NAME_MAX 32
+typedef struct {
+    char name[PX_ROLE_NAME_MAX];
+    unsigned features;
+} px_role;
+
+/* A feature list is converted to a mask. The total word count or the position of an invalid word is returned. */
+bool px_features_parse(const char *text, unsigned *mask, unsigned *position, bool *empty);
+/* "user:feature,feature" or "user:role=NAME" per line, '#' comments; a user not
  * named gets none, a line for a user not in u is passed over. False with a message (an unknown
  * feature, a malformed line); u is unchanged then. text is changed while parsed. */
-bool px_users_features(px_users *u, char *text, const char *name, char *err, size_t errlen);
+bool px_users_features(px_users *u, char *text, const char *name, const px_role *roles, size_t n_roles,
+                       char *err, size_t errlen);
 /* The features of user (after a successful px_users_check); 0 for a user not in u. */
 unsigned px_users_mask(const px_users *u, const char *user);
 

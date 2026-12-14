@@ -2,12 +2,14 @@
  * Copyright (c) 2026 Arthur Tumanyan */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "util.h"
@@ -385,4 +387,56 @@ const char *owner_hint(uid_t file_uid, uid_t trusted)
     else
         snprintf(buf, sizeof buf, " (titer runs as root without 'user' here: only root's files are trusted)");
     return buf;
+}
+
+char *secret_file_read(const char *path, const char *what, uid_t owner, size_t max, char *err, size_t errlen)
+{
+    /* one descriptor: checked (not a link, not a FIFO, the mode, the owner) and read */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        snprintf(err, errlen, "%s %s: %s", what, path, strerror(errno));
+        if (fd >= 0)
+            close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || (st.st_mode & 077) || (st.st_uid != 0 && st.st_uid != owner && st.st_uid != geteuid()) ||
+        (uint64_t)st.st_size > max) {
+        snprintf(err, errlen, "%s %s: %s", what, path, !S_ISREG(st.st_mode) ? "not a regular file" :
+                 (st.st_mode & 077) ? "readable or writable by others than its owner (chmod 600: it holds "
+                 "secrets)" : (uint64_t)st.st_size > max ? "larger than the limit" : "owned by another user than root or titer's");
+        size_t l = strlen(err);
+        if (S_ISREG(st.st_mode) && !(st.st_mode & 077) && (uint64_t)st.st_size > max)
+            snprintf(err + l, errlen > l ? errlen - l : 0, " (%zu bytes)", max);
+        else if (S_ISREG(st.st_mode) && !(st.st_mode & 077))
+            snprintf(err + l, errlen > l ? errlen - l : 0, "%s", owner_hint(st.st_uid, owner));
+        close(fd);
+        return NULL;
+    }
+    size_t cap = (size_t)st.st_size + 1, len = 0;
+    char *text = malloc(cap + 1);
+    while (text && len < cap) {
+        ssize_t k = read(fd, text + len, cap - len);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            break;
+        len += (size_t)k;
+    }
+    close(fd);
+    if (!text || len >= cap) {                  /* grew while read: tried again at the next reload */
+        snprintf(err, errlen, "%s %s: %s", what, path, text ? "changed while read" : "out of memory");
+        if (text)
+            explicit_bzero(text, len);
+        free(text);
+        return NULL;
+    }
+    text[len] = '\0';
+    if (strlen(text) != len) {
+        snprintf(err, errlen, "%s %s: a NUL byte", what, path);
+        explicit_bzero(text, len);
+        free(text);
+        return NULL;
+    }
+    return text;
 }

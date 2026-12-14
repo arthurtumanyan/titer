@@ -24,7 +24,7 @@ titer itself fetches no plain `http://` or `https://` list: what it reads from t
 
 - titer with the features `lists` (host lists) and, for Redis and Riak, `netsrc`; both are in the default build and the packages (`titer -V`).
 - For the fetcher: curl and systemd (any scheduler that runs a script works the same way).
-- For a fleet: a Redis 6 or later (the checks ran against Redis 7.4.12) or a Riak KV 2.x reachable from every titer, and an account on it that may only read titer's keys (below).
+- For a fleet: a Redis 6 or later (the checks ran against Redis 7.4.12) or a Riak KV 2.x or 3.x (the checks ran against 2.2.3 and 3.2.6) reachable from every titer, and an account on it that may only read titer's keys (below).
 
 ## Files
 
@@ -174,6 +174,33 @@ admin_socket /run/titer/titer.sock
 
 A Redis user for titer needs only the commands of its use: sources `GET`, `SMEMBERS` and `SUBSCRIBE` (with the channel, `&titer:reload`), `events` `PUBLISH` on its channel, `account_redis` `HINCRBY`; each also `SELECT` for a DB other than 0.
 
+#### The password from a file
+
+The password can stay out of titer.conf: the URL names titer's Redis user with `USER@` and a file of the password with the query parameter `password_file=` after the key (every Redis URL of titer.conf takes it: sources, `proxy_users`, `events`, `account_redis`, the sinks). titer.conf then holds no secret; the file is the only copy on the machine:
+
+```sh
+# once, on every titer of the fleet: the password, one line, readable by titer's user only
+install -m 0600 -o titer -g titer /dev/null /etc/titer/redis.pw
+read -rs PW && printf '%s\n' "$PW" > /etc/titer/redis.pw && unset PW
+```
+
+```titer-conf
+listen 192.168.1.1:3910 proxy name=lan
+rules redis://titer-src@10.0.0.5:6379/0/titer:rules?password_file=/etc/titer/redis.pw
+list ads redis://titer-src@10.0.0.5:6379/0/titer:ads?password_file=/etc/titer/redis.pw format plain
+source_interval 60s
+redis_channel titer:reload
+```
+
+| Value | Meaning |
+|---|---|
+| `titer-src@` | titer's Redis user, without a password in the URL (an inline password and `password_file` together are refused) |
+| `?password_file=/etc/titer/redis.pw` | an absolute path; the file holds the password on one line of 1-127 bytes (its line break taken off), is a regular file of root or titer's user and readable by its owner only (mode 0600) |
+
+The file is read at the start, by `titer -t` and at every reload, before any source is fetched: a new password goes into the file, then `titerctl reload` (or `systemctl reload titer`), and every connection made after it logs in with it; a file that cannot be read or is open to others makes the reload fail with its name, and the configuration in use stays. The password is never logged; `titerctl status` shows the URL with the file's path.
+
+On a machine where titer's dns listener answers names (resolv.conf names titer), the host name of such a URL is not looked up through it, since its rules choose the answers: titer reads /etc/hosts, then asks the servers of `dns_upstream` directly, or else the nameservers of resolv.conf that are no address of the machine (a loopback stub such as 127.0.0.53 included). With none left the fetch fails (`HOST: a URL with a password_file is not resolved through titer's own dns listener, and resolv.conf names no other server`): `dns_upstream`, a line in /etc/hosts or an address in the URL settles it.
+
 ### Rules and lists from Riak
 
 A Riak object holds a rule file or a list as its body; titer asks with the ETag of the copy it has, so an unchanged object costs a `304`:
@@ -196,7 +223,7 @@ curl -fsS -X PUT -H 'Content-Type: text/plain' --data-binary @ads.txt \
     http://10.0.0.6:8098/types/conf/buckets/titer/keys/ads
 ```
 
-A bucket type of Riak 2.x allows siblings unless it is made without them: a second `PUT` without the object's `X-Riak-Vclock` then keeps both versions, and titer refuses the object (at the start) or keeps the copy it fetched last (a warning). Buckets without a type (`riak://HOST/BUCKET/KEY`) do not allow siblings by default. Riak has no channel to announce a change: each titer sees it within `source_interval`. These commands and the URLs are those tests/integ/test_servers.py runs against Riak KV 2.2.3 (`make integ-servers`, opt-in, with Docker); the lab of this chapter has no Riak.
+A bucket type of Riak 2.x allows siblings unless it is made without them: a second `PUT` without the object's `X-Riak-Vclock` then keeps both versions, and titer refuses the object (at the start) or keeps the copy it fetched last (a warning). Buckets without a type (`riak://HOST/BUCKET/KEY`) do not allow siblings by default. Riak has no channel to announce a change: each titer sees it within `source_interval`. These commands and the URLs are those tests/integ/test_servers.py runs against Riak KV 2.2.3 and 3.2.6 (`make integ-servers`, opt-in, with Docker; Riak 3 spells the command `riak admin bucket-type`, and activates a new type a moment after its creation, once it has spread over the ring); the lab of this chapter has no Riak.
 
 ## Client side
 
@@ -320,6 +347,12 @@ Passwords never appear in titer's messages. In the access log a listed connectio
 | a name under a listed one passes | a `hosts` or `plain` entry covers the name only | a `plain` list with `.name`, or an adblock feed (`\|\|name^`) |
 | the list does not change after the fetcher ran | the file was written in place under its final name, or into a directory titer does not read | the download to a hidden name, then `mv` (as the script); the directory named in `list` |
 | `titer does not start` with a source error | a Redis or Riak source cannot be fetched at the start | the URL, the password, `redis-cli -h HOST --user titer-src GET titer:rules` with the password in `REDISCLI_AUTH` (`read -rs REDISCLI_AUTH; export REDISCLI_AUTH`; `--pass` would put it on a command line every local user can read); at the start titer refuses to run without its rules |
+| `password_file /etc/titer/redis.pw: readable or writable by others than its owner (chmod 600: it holds secrets)` | the password file is open to its group or others | `chmod 600 /etc/titer/redis.pw` |
+| `password_file /etc/titer/redis.pw: owned by another user than root or titer's` | the file belongs to another user (titer as root without `user` trusts only root's files) | `chown titer:titer /etc/titer/redis.pw` (the packaged service runs as titer) |
+| `password_file /etc/titer/redis.pw: Permission denied` at a reload | a file of root's, which titer read at the start as root, and its own user cannot read | `chown titer:titer /etc/titer/redis.pw` |
+| `password_file ...: expected one line of 1-127 bytes, the password` | an empty file, a second line, or a longer password | the password alone on one line |
+| `redis URL: credentials are [USER]:PASSWORD@, or USER@ with ?password_file=PATH` | `USER@` without a password | `?password_file=PATH` after the key, or the password inline |
+| `WRONGPASS` in the log after the password was changed in Redis | the file still holds the old password; the copies fetched last stay in use | the new password into the file, then `titerctl reload` |
 | `NOPERM` from Redis in titer's log | the Redis user lacks a command or the key pattern | `ACL SETUSER` as above (`~titer:*`, `&titer:reload`, `+get +smembers +subscribe`, `+select` for a DB other than 0) |
 | a change in Redis takes up to a minute | no PUBLISH, or `redis_channel off`, or the subscription was lost | `PUBLISH titer:reload now`; the log says "subscribed to titer:reload" when it is back |
 | a Riak object is refused with `siblings` | a bucket type that allows siblings, and two writes without the vclock | a bucket type with `allow_mult false` (above), or the siblings resolved |

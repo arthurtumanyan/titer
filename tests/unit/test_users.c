@@ -56,23 +56,33 @@ int main(void)
     /* proves: F-USER-FEATURES */
     CHECK_EQ(px_users_mask(u, "alice"), PXF_ALL);                    /* no proxy_user_features: everything */
     char f1[] = "# features\nalice: connect, socks\nbob:none\ncarol:all\n";   /* carol is no user: passed over */
-    CHECK(px_users_features(u, f1, "f", err, sizeof err));
+    CHECK(px_users_features(u, f1, "f", NULL, 0, err, sizeof err));
     CHECK_EQ(px_users_mask(u, "alice"), PXF_CONNECT | PXF_SOCKS);
     CHECK_EQ(px_users_mask(u, "bob"), 0u);
     CHECK_EQ(px_users_mask(u, "an-operator-account"), 0u);           /* not named: none */
     CHECK_EQ(px_users_mask(u, "carol"), 0u);
     char f2[] = "alice:http,udp\nbob:connect,bogus\n";               /* a bad line: nothing applied */
-    CHECK(!px_users_features(u, f2, "f", err, sizeof err) && strstr(err, "f:2: unknown feature, word 2 of the line") &&
+    CHECK(!px_users_features(u, f2, "f", NULL, 0, err, sizeof err) && strstr(err, "f:2: unknown feature, word 2 of the line") &&
           !strstr(err, "bogus"));                                     /* never the word: it may be a password */
     CHECK_EQ(px_users_mask(u, "alice"), PXF_CONNECT | PXF_SOCKS);
     char f3[] = "alice\n", f4[] = "bob:\n";
-    CHECK(!px_users_features(u, f3, "f", err, sizeof err) && strstr(err, "f:1: expected user:feature"));
-    CHECK(!px_users_features(u, f4, "f", err, sizeof err) && strstr(err, "f:1: unknown feature, word 1 of the line (empty)"));
+    CHECK(!px_users_features(u, f3, "f", NULL, 0, err, sizeof err) && strstr(err, "f:1: expected user:feature"));
+    CHECK(!px_users_features(u, f4, "f", NULL, 0, err, sizeof err) && strstr(err, "f:1: unknown feature, word 1 of the line (empty)"));
     char f5[] = "alice:http,udp\r\nan-operator-account:all\n";
-    CHECK(px_users_features(u, f5, "f", err, sizeof err));
+    CHECK(px_users_features(u, f5, "f", NULL, 0, err, sizeof err));
     CHECK_EQ(px_users_mask(u, "alice"), PXF_HTTP | PXF_UDP);
     CHECK_EQ(px_users_mask(u, "an-operator-account"), PXF_ALL);
     CHECK_EQ(px_users_mask(u, "bob"), 0u);
+    const px_role roles[] = { { "office", PXF_HTTP | PXF_CONNECT }, { "blocked", 0 } };
+    char f6[] = "alice:role=office\nbob:role=blocked\nan-operator-account:socks\n";
+    CHECK(px_users_features(u, f6, "f", roles, 2, err, sizeof err));
+    CHECK_EQ(px_users_mask(u, "alice"), PXF_HTTP | PXF_CONNECT);
+    CHECK_EQ(px_users_mask(u, "bob"), 0u);
+    CHECK_EQ(px_users_mask(u, "an-operator-account"), PXF_SOCKS);
+    char f7[] = "alice:role=blocked\nbob:role=redacted-secret\n";
+    CHECK(!px_users_features(u, f7, "f", roles, 2, err, sizeof err));
+    CHECK(strstr(err, "f:2: unknown proxy role") && !strstr(err, "redacted-secret"));
+    CHECK_EQ(px_users_mask(u, "alice"), PXF_HTTP | PXF_CONNECT);
     char t1[] = "x:y\n";                                               /* px_users_parse: the text form */
     px_users *u2 = px_users_parse(t1, "redis://h:6379/0/k", false, PX_USERS_MAX, err, sizeof err);
     CHECK(u2 && px_users_check(u2, "x", "y") && px_users_mask(u2, "x") == PXF_ALL);

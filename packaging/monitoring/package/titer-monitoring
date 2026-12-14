@@ -21,6 +21,8 @@ PROMETHEUS_LISTEN=127.0.0.1:9095
 PROMETHEUS_RETENTION=15d
 GRAFANA_LISTEN=127.0.0.1:3000
 TITER_TARGET=127.0.0.1:9180
+# Prometheus's data, and where exec writes the configuration it runs with when titer's endpoint speaks HTTPS
+PROMETHEUS_DATA=/var/lib/titer-monitoring/prometheus
 # the dashboards of the package, and the directory Grafana loads the one of the installed titer from
 SHARE=/usr/share/titer-monitoring/dashboards
 DASHBOARD_DIR=/var/lib/titer-monitoring/grafana/dashboards
@@ -325,7 +327,8 @@ cmd_exec() {
     case ${1:-} in
         prometheus)
             case $PROMETHEUS_RETENTION in *[!0-9a-z]* | '') die "PROMETHEUS_RETENTION=$PROMETHEUS_RETENTION is not a duration" ;; esac
-            exec prometheus --config.file="$ETC/prometheus.yml" --storage.tsdb.path=/var/lib/titer-monitoring/prometheus \
+            conf=$ETC/prometheus.yml
+            exec prometheus --config.file="$conf" --storage.tsdb.path="$PROMETHEUS_DATA" \
                 --storage.tsdb.retention.time="$PROMETHEUS_RETENTION" --web.listen-address="$PROMETHEUS_LISTEN" ;;
         grafana)
             g=$(grafana_bin) || die "no grafana program"

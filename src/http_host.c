@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan */
 #include <string.h>
+#include <strings.h>
 
 #include "http_host.h"
 
@@ -113,6 +114,42 @@ static bool same_authority(const uint8_t *v, size_t n, const uint8_t *t, size_t 
     return got == want;
 }
 
+int http_request_like(const uint8_t *d, size_t n)
+{
+    if (n && (d[0] == '\r' || d[0] == '\n'))
+        return HTTP_LIKE_YES;
+    size_t i = 0;
+    while (i < n && is_tchar(d[i]))
+        i++;
+    if (i == 0 || (i < n && d[i] != ' '))
+        return HTTP_LIKE_NO;
+    const uint8_t *lf = memchr(d + i, '\n', n - i);
+    size_t ll = lf ? (size_t)(lf - d) : n;
+    static const char ver[] = " HTTP/1.";
+    for (size_t k = i; k + sizeof ver - 1 <= ll; k++)
+        if (memcmp(d + k, ver, sizeof ver - 1) == 0)
+            return HTTP_LIKE_YES;
+    if (lf)
+        return HTTP_LIKE_NO;
+    /* A method may arrive alone. Once a target begins, ordinary text such as
+     * "hello there" can be distinguished from an origin, asterisk or HTTP proxy target. */
+    if (i == n && !(d[0] >= 'A' && d[0] <= 'Z')) {
+        static const char *const methods[] = { "get", "head", "post", "put", "delete", "connect", "options", "trace", "patch" };
+        for (size_t m = 0; m < sizeof methods / sizeof methods[0]; m++)
+            if (n <= strlen(methods[m]) && strncasecmp((const char *)d, methods[m], n) == 0)
+                return HTTP_LIKE_MAYBE;
+        return HTTP_LIKE_NO;
+    }
+    if (i + 1 >= n || d[i + 1] == '/' || d[i + 1] == '*' || ieq(d, i, "connect"))
+        return HTTP_LIKE_MAYBE;
+    const uint8_t *target = d + i + 1;
+    size_t tlen = n - i - 1;
+    for (size_t k = 0; k < tlen && k < 4; k++)
+        if (lower_c(target[k]) != (uint8_t)"http"[k])
+            return HTTP_LIKE_NO;
+    return HTTP_LIKE_MAYBE;
+}
+
 int http_host_parse(const uint8_t *data, size_t len, size_t max, http_req *r)
 {
     memset(r, 0, sizeof *r);
@@ -171,6 +208,7 @@ int http_host_parse(const uint8_t *data, size_t len, size_t max, http_req *r)
         return HTTP_HOST_MALFORMED;
     }
 
+    r->target_auth = have_target_auth;
     /* header fields */
     bool seen_host = false;
     const uint8_t *p = eol + 2;

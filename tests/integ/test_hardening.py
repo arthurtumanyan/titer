@@ -897,7 +897,7 @@ int main(int argc, char **argv)
     struct sock_filter f[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_landlock_create_ruleset, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ERRNO),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog prog = { .len = 4, .filter = f };
@@ -908,7 +908,11 @@ int main(int argc, char **argv)
 }
 """)
 NOLL = os.path.join(work, "noll")
-cc2 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-o", NOLL, NOLL_SRC], capture_output=True, text=True)
+NOLL_PERM = os.path.join(work, "noll-perm")      # the same with EPERM: a service manager's filter (SystemCallFilter=)
+cc2 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-DERRNO=ENOSYS", "-o", NOLL, NOLL_SRC], capture_output=True,
+                     text=True)
+cc3 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-DERRNO=EPERM", "-o", NOLL_PERM, NOLL_SRC],
+                     capture_output=True, text=True)
 if cc2.returncode != 0:
     skip("a kernel without Landlock", f"no C compiler for the helper ({cc2.stderr.strip()[:80]})")
 else:
@@ -923,6 +927,16 @@ else:
         check("... SIGTERM: exit 0", stop(t) == 0, err_text()[-300:])
     else:
         check("titer starts on a kernel without Landlock", False, (rc, err_text()))
+    t, rc = run_titer(BASE, f"listener r -> upstream {A}\n", NOLL_PERM) if cc3.returncode == 0 else (None, -1)
+    if t:
+        check("Landlock's calls refused by a filter (EPERM): the warning names the filter, not the kernel",
+              "titer[warn]: landlock: a system call filter refuses Landlock's calls (Operation not permitted), as "
+              "systemd's SystemCallFilter= without landlock_create_ruleset does (systemd before 254 ignores the group "
+              "@sandbox); titer runs without file system rules" in err_text()
+              and "this kernel has no Landlock" not in err_text() and who(9500) == A, err_text()[-300:])
+        check("... SIGTERM: exit 0", stop(t) == 0, err_text()[-300:])
+    else:
+        check("titer starts under a filter that refuses Landlock", False, (rc, err_text()))
 
 # a binary upgrade: the new process starts under the old one's rules. The program of the test's in
 # the binary's place tries to read a file outside them, writes what happened, and ends (status 3).

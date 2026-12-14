@@ -111,11 +111,12 @@ def conf_lists(d, conf, lists):
     # a client_address key file of the example: 16 bytes in d (titer -t reads it)
     if re.search(r"^client_address\s+hash\s+\S+[ \t]*$", conf, re.M):
         open(os.path.join(d, "client.key"), "w").write("00112233445566778899aabbccddeeff\n")
+        os.chmod(os.path.join(d, "client.key"), 0o600)     # a secret: readable by its owner only
         conf = re.sub(r"^client_address\s+hash\s+\S+[ \t]*$", f"client_address hash {os.path.join(d, 'client.key')}",
                       conf, flags=re.M)
     # network rule sources (redis://, riak://) are checked for their syntax by titer when it reads
     # the configuration; the example is run with the latest rules block instead of fetching them
-    return re.sub(r"^rules\s+(redis|riak)://\S+[ \t]*$", "rules rules.conf", conf, flags=re.M)
+    return re.sub(r"^rules\s+(redis|riak)s?://\S+[ \t]*$", "rules rules.conf", conf, flags=re.M)
 
 
 def run(cmd, cwd, env=None):

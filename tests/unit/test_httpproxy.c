@@ -269,7 +269,8 @@ static void users_timing(void)
                                         "operator-account-name" };
     static const char *const pass[] = { "a-long-password-for-the-proxy-logiX", "a-long-password-for-the-proxy-login",
                                         "a-long-password-for-the-proxy-login", "X" };
-    enum { CASES = 4, BATCHES = 31, CALLS = 2000 };
+    /* RATIO_MAX: the slowest case's median against the fastest's, in thousandths */
+    enum { CASES = 4, BATCHES = 31, CALLS = 2000, RATIO_MAX = 1150 };
     uint64_t t[CASES][BATCHES];
     volatile bool sink = false;
     /* one CPU for the whole measurement: on a CPU with fast and slow cores a batch moved between them
@@ -281,45 +282,46 @@ static void users_timing(void)
         CPU_SET(sched_getcpu(), &one);
         pinned = sched_setaffinity(0, sizeof one, &one) == 0;
     }
-    /* up to three whole measurements: a machine busy with other work (parallel package builds) spreads one
-     * measurement by more than the bound; a comparison whose time depends on the input exceeds it in every one
+    /* up to three whole measurements: a machine busy with other work (parallel package builds) can still spread
+     * one by more than the bound; a comparison whose time depends on the input exceeds it in every one
      * */
-    uint64_t med_ratio = UINT64_MAX;
-    for (int attempt = 0; attempt < 3 && med_ratio > 1250; attempt++) {
+    uint64_t med_ratio = UINT64_MAX, med[CASES];
+    for (int attempt = 0; attempt < 3 && med_ratio > RATIO_MAX; attempt++) {
+        /* the cases of a batch run back to back, the first one rotating from batch to batch (each case as often
+         * in each place of a batch: a place that is slower, a cache warmed by the case before, counts for every
+         * case alike) */
         for (int b = 0; b < BATCHES; b++)
-            for (int c = 0; c < CASES; c++) {
+            for (int i = 0; i < CASES; i++) {
+                int c = (b + i) % CASES;
                 uint64_t t0 = ns_now();
-                for (int i = 0; i < CALLS; i++)
+                for (int k = 0; k < CALLS; k++)
                     sink |= px_users_check(u, name[c], pass[c]);
                 t[c][b] = ns_now() - t0;
             }
-        /* the cases of one batch ran back to back: their slowest against their fastest, per batch, and the
-         * median of those ratios (a batch disturbed by the rest of the machine counts once, not for a case) */
-        uint64_t ratio[BATCHES];
-        for (int b = 0; b < BATCHES; b++) {
-            uint64_t lo = t[0][b], hi = t[0][b];
-            for (int c = 1; c < CASES; c++) {
-                lo = t[c][b] < lo ? t[c][b] : lo;
-                hi = t[c][b] > hi ? t[c][b] : hi;
-            }
-            ratio[b] = hi * 1000 / (lo ? lo : 1);
-        }
-        qsort(ratio, BATCHES, sizeof ratio[0], u64cmp);
-        med_ratio = ratio[BATCHES / 2];
-    }
-    if (pinned)
-        sched_setaffinity(0, sizeof was, &was);
-    CHECK(!sink);
-    if (med_ratio > 1250) {
-        uint64_t med[CASES];
+        /* each case's median over the batches, and the slowest median against the fastest: the rest of the
+         * machine slows the batches it disturbs, for whichever case runs then, and the median of each case
+         * leaves those out; a time that depends on the input moves the median of its case in every batch.
+         * (The median of the per-batch ratios slowest/fastest, used before, grows with the noise alone: the
+         * largest of four disturbed times against the smallest is above 1 by the spread of the noise, 1.28 under
+         * load with the four medians within 5 %) */
         for (int c = 0; c < CASES; c++) {
             qsort(t[c], BATCHES, sizeof t[c][0], u64cmp);
             med[c] = t[c][BATCHES / 2];
         }
-        fprintf(stderr, "px_users_check: median slowest/fastest of a batch %llu/1000; medians (ns per %d calls): "
+        uint64_t lo = med[0], hi = med[0];
+        for (int c = 1; c < CASES; c++) {
+            lo = med[c] < lo ? med[c] : lo;
+            hi = med[c] > hi ? med[c] : hi;
+        }
+        med_ratio = hi * 1000 / (lo ? lo : 1);
+    }
+    if (pinned)
+        sched_setaffinity(0, sizeof was, &was);
+    CHECK(!sink);
+    if (med_ratio > RATIO_MAX || getenv("TITER_TEST_TIMING_SHOW"))
+        fprintf(stderr, "px_users_check: slowest/fastest median of the cases %llu/1000; medians (ns per %d calls): "
                 "%llu %llu %llu %llu\n", (unsigned long long)med_ratio, CALLS, (unsigned long long)med[0],
                 (unsigned long long)med[1], (unsigned long long)med[2], (unsigned long long)med[3]);
-    }
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define TITER_SANITIZED 1
 #elif defined(__has_feature)
@@ -339,10 +341,10 @@ static void users_timing(void)
      * time measured there tells nothing about the code, so it sets TITER_TEST_NO_TIMING and the ratio is only
      * reported; the gate and make check measure it */
     bool no_timing = getenv("TITER_TEST_NO_TIMING") != NULL;
-    if (no_timing && med_ratio > 1250)
+    if (no_timing && med_ratio > RATIO_MAX)
         fprintf(stderr, "px_users_check: timing not judged (TITER_TEST_NO_TIMING)\n");
     if (!instrumented && !no_timing)
-        CHECK(med_ratio <= 1250);
+        CHECK(med_ratio <= RATIO_MAX);
     px_users_free(u);
 }
 

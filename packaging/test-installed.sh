@@ -70,6 +70,7 @@ check "group titer exists" getent group titer
 check "user titer has no login shell" sh -c 'getent passwd titer | grep -q -e nologin -e /bin/false'
 for f in /usr/sbin/titer /usr/sbin/titerctl /etc/titer/titer.conf /etc/titer/rules.conf /etc/logrotate.d/titer \
         /usr/lib/systemd/system/titer.service /usr/lib/systemd/system/titer@.service /usr/lib/systemd/system/titer.socket /usr/lib/sysusers.d/titer.conf \
+        /usr/lib/systemd/system/titer-system.service /usr/lib/systemd/system/titer-system@.service \
         /usr/share/doc/titer/examples/titer.conf /usr/share/doc/titer/examples/pages/deny.html; do
     check "installed $f" test -e "$f"
 done

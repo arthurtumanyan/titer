@@ -18,7 +18,7 @@ A reload by the service (`systemctl reload titer`, `rc-service titer reload`) al
 
 A restart (`systemctl restart titer`) is none of these: it closes the listeners and every connection, and a new connection is refused until the new process listens (socket activation, below, keeps them waiting instead).
 
-**What a binary upgrade keeps and what it does not.** titer starts the binary at the path it was started from, with the same arguments, and hands it every listening socket, the admin sockets, the access log and its connection to systemd. The new process reads titer.conf and the rules; once its workers run, the old one stops accepting and exits with status 0 when its last connection has ended (or at `drain_timeout`). Both accept on the same sockets in between. A listener that stays keeps its sockets, one that is gone closes with the old process, a new one is opened by the new process. What the old process had in memory starts empty in the new one: the counters of `/metrics` and `/stats` (Prometheus' `rate()` and `increase()` take that as a counter reset), the accounting tables, rules and list entries added with `titerctl rules add` and `list add`, upstream health (checked again at once), rate-limit buckets.
+**What a binary upgrade keeps and what it does not.** titer starts the binary at the path it was started from, with the same arguments, and hands it every listening socket, the admin sockets, the access log and its connection to systemd. The new process reads titer.conf and the rules; once its workers run, the old one stops accepting and exits with status 0 when its last connection has ended (or at `drain_timeout`). Both accept on the same sockets in between. A listener that stays keeps its sockets, one that is gone closes with the old process, a new one is opened by the new process. What the old process had in memory starts empty in the new one: the counters of `/metrics` and `/stats` (Prometheus' `rate()` and `increase()` take that as a counter reset), the accounting tables, rules and list entries added with `titerctl rules add` and `list add`, upstream health (checked again at once), rate-limit buckets. The connection ids are not in that list either: the new process numbers its connections from 2^24 above the last id the old one gave, so that the ids of `titerctl conns`, `titerctl kill` and the access log's `conn` keep growing across the upgrade and those of the two processes stay apart while the old one drains (more than 2^24 new connections in the old process after the handover give a warning, as ids may then repeat).
 
 **A new process that cannot run changes nothing**: the old one logs the reason and goes on with its pid file and its admin socket (an error in the new titer.conf, a binary that is not there, a start longer than `upgrade_timeout`).
 
@@ -61,7 +61,7 @@ titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) fr
 | `pid_file` | titer's pid; the new process of an upgrade writes its own, so the service manager and scripts follow it | /run/titer/titer.pid |
 | `admin_socket` | titerctl's socket; it moves to the new process with the upgrade | /run/titer/titer.sock |
 | `upgrade_timeout 2m` | how long a new process may take until its workers run (default 60 s); large rule sets or slow network sources need more | 2 minutes |
-| `drain_timeout 30m` | how long an old process (and `titerctl drain` without a duration) waits for its open connections; the rest are closed, logged as `drained` (default 0: as long as they last) | 30 minutes |
+| `drain_timeout 30m` | how long an old process (and `titerctl drain` without a duration) waits for its open connections; the rest are closed, logged as `drained` (default 30 s; 0: as long as they last, the old process staying with every thread and timer) | 30 minutes |
 
 **Socket activation** (systemd): with `titer.socket`, systemd holds the listening sockets, so connections that arrive during a restart wait in the socket's queue instead of being refused. Each `ListenStream=` names the address of a `listen` directive; titer takes the sockets by address and opens the others itself:
 
@@ -280,11 +280,39 @@ titer[error]: upgrade: the new titer was not ready within 60000 ms and was stopp
 
 The Grafana dashboard shows the version and the uptime in its first row; a fleet's upgrade shows as the version changing per instance.
 
-**A package upgrade** hands over the same way: the package's scripts install the new binary and send SIGUSR2 to every running titer and titer@NAME (no restart):
+**A package upgrade** hands over the same way: the package's scripts install the new binary and send SIGUSR2 to every running titer and titer@NAME (no restart). With systemd they wait up to 20 s for the new process to take over (the unit's main pid changes); when it refuses (titer.conf or a file it names no longer valid for the new version, a login given twice ...), the old one serves on and the scripts print the new process's own messages and the way on in the package manager's output:
+
+```
+titer: titer-test-1461711.service still runs the binary before this upgrade (pid 1462195); the new one did not take over:
+  titer: /tmp/titer-sd-pfzja4ft/titer.conf:9: unknown directive 'bogus_directive'
+  titer[info]: upgrade: starting /tmp/titer-sd-pfzja4ft/titer (pid 1462227)
+  titer[error]: upgrade: the new titer exited with status 1 (its messages are above); this titer goes on
+titer: once the cause is fixed (titer -t as titer's user names it), systemctl --user restart titer-test-1461711.service starts the new binary
+```
+
+(the output of tests/integ/test_systemd.py, which runs those lines of the package against the shipped unit under a user's systemd, `TITER_SHOW_UPGRADE=1`, with a titer.conf the new process refuses; a packaged node names `titer.service` and `systemctl restart`.)
+
+**A changed unit** is the exception under systemd. The binary upgrade keeps what systemd fixed at the unit's start: its sandbox (`RestrictAddressFamilies=`, `SystemCallFilter=`, `ProtectSystem=` ...), capabilities, limits and environment; the new process inherits them from the old one. Every start of `titer.service` and `titer@NAME.service` therefore records the unit files it was made from: its `ExecStartPost=` writes a hash of the unit file and its drop-ins (`FragmentPath` and `DropInPaths`, the administrator's own drop-ins included), with the unit's invocation id, to `/run/titer-unit/UNIT`. After `systemctl daemon-reload` the package scripts compare that record with the files installed now, for each running unit:
+
+| Record against the installed unit files | What the package does |
+|---|---|
+| equal (same files, same invocation) | the binary upgrade by SIGUSR2 above: no connection refused or cut |
+| different: the package changed the unit or a drop-in it ships, or a drop-in of one's own changed since the start | `systemctl try-restart UNIT`, a real stop and start with the unit as installed: open connections are cut and new ones refused for the time of the start |
+| missing: a start by a version without the record (before this change), a record removed, a unit started without the `ExecStartPost=` line (a drop-in that empties it) | the same restart: whether the files changed cannot be told |
+
+Before the restart the new binary checks the unit's configuration as the unit's user (its `ExecStart=` with `-t`). A configuration the new version refuses keeps the running titer: the binary upgrade is tried instead, which refuses it alike, and the output names the cause and the way on:
+
+```
+titer: titer.service was started from other unit files (or before their record), but the new binary refuses its configuration:
+  titer: /etc/titer/titer.conf:36: unknown directive 'bogus_directive'
+titer: once the cause is fixed, systemctl restart titer.service starts the new binary with the unit's sandbox
+```
+
+A restart prints one line (`titer: titer.service was started from other unit files (or before their record): restarted, systemd applies a unit's sandbox only at a start`). Both outputs are from packaging/test-unit-restart.sh (Debian 13, systemd 257.13, dpkg; the deb of this tree and variants of it made by `dpkg-deb`). On RPM systems the scripts run from the package being replaced (`%postun`), so the rule holds for upgrades from a version that has it; the upgrade to that version itself is a binary upgrade, and a unit change it brings takes effect at `systemctl restart titer`. Under OpenRC the post-upgrade script always runs `rc-service titer upgrade`: a changed /etc/init.d/titer (its `capabilities`, `command_user`) takes effect at `rc-service titer restart`. OpenWrt restarts titer at every upgrade.
 
 | How titer runs | Upgrade | Rollback |
 |---|---|---|
-| package, systemd or OpenRC | the package manager installs the new binary and hands over by SIGUSR2: no connection is refused or cut (INSTALL.md "Upgrades") | the previous version installed by the package manager, handed over the same way |
+| package, systemd or OpenRC | the package manager installs the new binary and hands over by SIGUSR2: no connection is refused or cut (INSTALL.md "Upgrades"); under systemd a restart instead when the unit files differ from those of the unit's start (above) | the previous version installed by the package manager, handed over the same way |
 | `make install` | the new binary at the same path, then `titerctl upgrade` | the previous binary at that path and `titerctl upgrade` |
 | container | a new container from the new image; the old one drained (`docker exec NAME titerctl drain`) | the old image |
 
@@ -298,10 +326,11 @@ Before a fleet-wide upgrade one instance is upgraded and watched (the scrape tar
 | `the new titer exited with status 1 (its messages are above)` | an error in titer.conf or the rules for the new binary | the lines before it in the log; `titer -t -c /etc/titer/titer.conf` with the new binary |
 | `the new titer was not ready within 60000 ms` | a large rule set or a slow network source | a longer `upgrade_timeout` |
 | `cannot start /usr/sbin/titer: No such file or directory` | the binary moved (a package that changed the path, a wrapper) | the binary at the path titer was started from; a wrapper there only `exec`s titer |
-| two titer processes for a long time after an upgrade | the old one drains long connections | `drain_timeout`; `titerctl conns` of the new one shows only its own |
+| two titer processes for a long time after an upgrade | the old one drains long connections (up to `drain_timeout`, default 30 s; `drain_timeout 0` has no end) | `drain_timeout`; `titerctl conns` of the new one shows only its own; at the deadline the old one logs `drain: the deadline has passed; N connection(s) still open closed` and exits |
 | `titerctl upgrade` answers `this titer was built without upgrade` | a build without the feature | a build with it, or a restart |
 | a new listener below port 1024 does not open after an upgrade | the new process runs as `titer` without CAP_NET_BIND_SERVICE | the unit's `AmbientCapabilities=` (it has it), or a restart as root with `user` |
 | counters fell to 0 at an upgrade | the new process starts its counters at 0 | expected; `rate()` and `increase()` handle it |
+| connection ids jumped by about 16.7 million at an upgrade | the new process numbers from 2^24 above the old one's last id, so that the ids of the two stay apart | expected; the ids go on growing |
 | rules added with `titerctl rules add` are gone after an upgrade | they live in the process's memory | the rules in a file or the fleet's source |
 | `titerctl` shows nothing of the old process | the admin socket belongs to the new one | expected; the old one's connections end on their own |
 

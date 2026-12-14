@@ -3,8 +3,8 @@
 # Copyright (c) 2026 Arthur Tumanyan
 """connect_mismatch on connections to an address, end to end in unprivileged network
 namespaces: a CONNECT to an address (proxy listener), a SOCKS5 CONNECT to an address and a transparent
-listener carry a TLS name (or an HTTP Host) the client chose; so does a QUIC flow by TPROXY (FINDINGS 699, hand-made
-client Initials). Under an allow-list whose rules test
+listener carry a TLS name (or an HTTP Host) the client chose; so does a QUIC flow by TPROXY (hand-made client
+Initials). Under an allow-list whose rules test
 connect_mismatch, titer looks that name up with its own resolver (the lab's DNS server, tests/integ/dnsserver.py,
 which answers every name with 10.2.0.2 and fd02::2) and lets the connection through only when the destination
 address is among the answer's addresses: the allowed name sent to 10.2.0.3 is denied, to 10.2.0.2 and fd02::2

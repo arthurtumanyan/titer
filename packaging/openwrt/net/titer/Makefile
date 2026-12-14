@@ -137,6 +137,21 @@ define Package/titer/prerm
 endef
 Package/titer-forward/prerm=$(Package/titer/prerm)
 Package/titer-mini/prerm=$(Package/titer/prerm)
+
+# the removal (not an upgrade, not an image build) takes the state and the logs the service made, which opkg and apk
+# leave (/var/lib/titer: the journal's lock and the lists; /var/lib/titer-system: the accepted plans; /var/log/titer),
+# and the directories of the package that opkg leaves once empty (it removes files only); a configuration file the
+# administrator changed stays (docs/INSTALL.md "Removal")
+define Package/titer/postrm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || [ "$${PKG_UPGRADE}" = 1 ] || {
+	rm -rf /var/lib/titer /var/lib/titer-system /var/log/titer
+	rmdir /etc/titer/examples/* /etc/titer/examples /etc/titer /usr/share/doc/titer /usr/share/titer /usr/share/doc 2> /dev/null
+}
+exit 0
+endef
+Package/titer-forward/postrm=$(Package/titer/postrm)
+Package/titer-mini/postrm=$(Package/titer/postrm)
 define Package/titer/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/titer $(1)/usr/share/doc/titer
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/titer $(1)/usr/sbin/titer

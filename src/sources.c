@@ -158,7 +158,7 @@ px_users *sources_users(const config *c, char *err, size_t errlen)
         src_url_name(&u, name, sizeof name);
     else
         snprintf(name, sizeof name, "%s", c->proxy_user_features);
-    bool ok = px_users_features(us, t, name, err, errlen);
+    bool ok = px_users_features(us, t, name, c->proxy_roles, c->n_proxy_roles, err, errlen);
     free(t);
     if (!ok) {
         px_users_free(us);
@@ -1119,10 +1119,7 @@ static void sub_open(sub *b)
         sub_close(b, e);
         return;
     }
-    if (b->u.pass[0]) {
-        const char *a3[] = { "AUTH", b->u.user, b->u.pass }, *a2[] = { "AUTH", b->u.pass };
-        n += b->u.user[0] ? resp_command(cmd, sizeof cmd, 3, a3) : resp_command(cmd, sizeof cmd, 2, a2);
-    }
+    n += resp_auth(cmd, sizeof cmd, &b->u);
     const char *s[] = { "SUBSCRIBE", g_c->redis_channel };
     n += resp_command(cmd + n, sizeof cmd - n, 2, s);
     if (send(b->fd, cmd, n, MSG_NOSIGNAL) != (ssize_t)n)            /* a fresh socket takes it */

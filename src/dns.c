@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "account.h"
 #include "clientaddr.h"
 #include "dns.h"
 #include "live.h"
@@ -111,6 +112,46 @@ bool dns_reply_matches(const uint8_t *query, size_t qend, uint16_t id, const uin
             return false;
     }
     return !memcmp(query + qend - 4, reply + qend - 4, 4);
+}
+
+size_t dns_reply_addrs(const uint8_t *reply, size_t n, size_t qend,
+                       void (*cb)(const uint8_t addr[16], uint32_t ttl, void *arg), void *arg)
+{
+    if (n < 12 || qend < 12 || qend > n)
+        return 0;
+    unsigned an = get16(reply + 6);
+    size_t p = qend, got = 0;
+    for (unsigned i = 0; i < an; i++) {
+        for (;;) {                                  /* the owner name: labels, ending in a zero byte or a pointer */
+            if (p >= n)
+                return got;
+            uint8_t l = reply[p];
+            if ((l & 0xc0) == 0xc0) {
+                p += 2;
+                break;
+            }
+            if (l & 0xc0)
+                return got;                         /* a label type other than the two of RFC 1035 */
+            p += 1 + (size_t)l;
+            if (!l)
+                break;
+        }
+        if (p + 10 > n)
+            return got;
+        uint16_t type = get16(reply + p), cls = get16(reply + p + 2), rdl = get16(reply + p + 8);
+        uint32_t ttl = (uint32_t)get16(reply + p + 4) << 16 | get16(reply + p + 6);
+        p += 10;
+        if (p + rdl > n)
+            return got;
+        if (cls == DNS_IN && ((type == DNS_A && rdl == 4) || (type == DNS_AAAA && rdl == 16))) {
+            uint8_t a[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+            memcpy(rdl == 4 ? a + 12 : a, reply + p, rdl);
+            cb(a, ttl, arg);
+            got++;
+        }
+        p += rdl;
+    }
+    return got;
 }
 
 /* ---------------------------------------------------------------------------
@@ -341,22 +382,24 @@ static void free_dead(void)
     }
 }
 
-/* An answer to a TCP client: written now as far as it goes, the rest when it can take it. */
-static void client_send(client *cl, const uint8_t *m, size_t n)
+/* An answer to a TCP client: written now as far as it goes, the rest when it can take it. Returns its bytes on the
+ * stream (0: the client was closed). */
+static size_t client_send(client *cl, const uint8_t *m, size_t n)
 {
     free(cl->out);
     cl->out = malloc(n + 2);
     if (!cl->out) {
         client_free(cl);
-        return;
+        return 0;
     }
     put16(cl->out, (uint16_t)n);
     memcpy(cl->out + 2, m, n);
     cl->olen = n + 2;
     cl->opos = 0;
     ssize_t k = write(cl->fd, cl->out, cl->olen);
-    if (k > 0)
+    if (k > 0) {
         cl->opos = (size_t)k;
+    }
     if (cl->opos == cl->olen) {
         free(cl->out);
         cl->out = NULL;
@@ -365,15 +408,17 @@ static void client_send(client *cl, const uint8_t *m, size_t n)
             client_free(cl);
     } else if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         client_free(cl);
+        return 0;
     } else {
         cl->idle_at = mono_ms() + DNS_TCP_IDLE_MS;  /* the whole answer by then, or closed */
         if (!ep_set(cl->fd, cl, EPOLLOUT, EPOLL_CTL_MOD))
             client_free(cl);
     }
+    return n + 2;
 }
 
-/* An answer to a UDP client, from the address its query went to. */
-static void udp_send(uint32_t li, const struct sockaddr_storage *peer, const uint8_t *ctl, size_t ctllen,
+/* An answer to a UDP client, from the address its query went to. Returns the bytes sent. */
+static size_t udp_send(uint32_t li, const struct sockaddr_storage *peer, const uint8_t *ctl, size_t ctllen,
                      const uint8_t *m, size_t n)
 {
     int fd = -1;
@@ -381,14 +426,18 @@ static void udp_send(uint32_t li, const struct sockaddr_storage *peer, const uin
         if (g_ls[i].kind == K_UDP && g_ls[i].li == li)
             fd = g_ls[i].fd;
     if (fd < 0)
-        return;                                     /* drained meanwhile */
+        return 0;                                   /* drained meanwhile */
     struct iovec iov = { .iov_base = (void *)(uintptr_t)m, .iov_len = n };
     struct msghdr mh = { .msg_name = (void *)(uintptr_t)peer, .msg_namelen = peer->ss_family == AF_INET ?
                          sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6),
                          .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctllen ? (void *)(uintptr_t)ctl : NULL,
                          .msg_controllen = ctllen };
-    if (sendmsg(fd, &mh, MSG_DONTWAIT) < 0)
+    ssize_t k = sendmsg(fd, &mh, MSG_DONTWAIT);
+    if (k < 0) {
         log_debug("dns: an answer could not be sent: %s", strerror(errno));
+        return 0;
+    }
+    return (size_t)k;
 }
 
 typedef struct {                        /* where a query came from, and how to answer it */
@@ -400,20 +449,19 @@ typedef struct {                        /* where a query came from, and how to a
     struct sockaddr_storage local;      /* the address it came to (family 0: not known) */
 } origin;
 
-static void answer(const origin *o, const uint8_t *m, size_t n)
+/* the bytes of the answer to the client (with the length field over TCP; 0: not sent) */
+static size_t answer(const origin *o, const uint8_t *m, size_t n)
 {
     if (o->cl)
-        client_send(o->cl, m, n);
-    else
-        udp_send(o->li, o->peer, o->ctl, o->ctllen, m, n);
+        return client_send(o->cl, m, n);
+    return udp_send(o->li, o->peer, o->ctl, o->ctllen, m, n);
 }
 
-static void reply_code(const origin *o, const uint8_t *query, const dns_question *q, int rcode)
+static size_t reply_code(const origin *o, const uint8_t *query, const dns_question *q, int rcode)
 {
     uint8_t out[512];
     size_t n = dns_build(query, q, rcode, NULL, out, sizeof out);
-    if (n)
-        answer(o, out, n);
+    return n ? answer(o, out, n) : 0;
 }
 
 static void unmap(struct sockaddr_storage *ss);
@@ -444,11 +492,15 @@ static const char *rcode_name(int r, char *buf, size_t n)
 
 /* A query of listener li from peer answered: counted, and logged unless dns_access_log is off
  * (a mapped IPv4 peer as IPv4). q: the question (no name and no type when q->qend is 0 or the
- * name is no host name: '-' in the text line, "" in JSON); rule: its position, 0 for none. */
+ * name is no host name: '-' in the text line, "" in JSON); rule: its position, 0 for none.
+ * qb, ab: the bytes of the query and of its answer as the client sent and got them; tcp: it came over TCP. */
 static void query_done(uint32_t li, const struct sockaddr_storage *peer, const dns_question *q, int kind, int rcode,
-                       unsigned rule, uint64_t start_ms)
+                       unsigned rule, uint64_t start_ms, uint64_t qb, uint64_t ab, bool tcp)
 {
     atomic_fetch_add_explicit(&g_queries[li][kind], 1, memory_order_relaxed);
+    (void)qb;
+    (void)ab;
+    (void)tcp;
     if (!access_log_enabled())
         return;
     const config *lc = live_acquire();
@@ -544,11 +596,26 @@ static void pend_fail(pend *p)
     dns_question q = { .id = p->cid, .rd = p->msg[2] & 1, .qend = p->qend };
     origin o = { .li = p->li, .cl = p->cl, .peer = &p->peer, .ctl = p->ctl, .ctllen = p->ctllen };
     put16(p->msg, p->cid);
-    if (p->cl || !p->tcp)
-        reply_code(&o, p->msg, &q, DNS_SERVFAIL);
+    size_t ab = p->cl || !p->tcp ? reply_code(&o, p->msg, &q, DNS_SERVFAIL) : 0;
     dns_parse_query(p->msg, p->len, &q);           /* the name and type, for the access log */
-    query_done(p->li, &p->peer, &q, DA_SERVFAIL, DNS_SERVFAIL, 0, p->start_ms);
+    query_done(p->li, &p->peer, &q, DA_SERVFAIL, DNS_SERVFAIL, 0, p->start_ms, p->len + (p->tcp ? 2 : 0), ab, p->tcp);
     pend_free(p);
+}
+
+typedef struct {
+    const struct sockaddr_storage *client;
+    const char *name;
+} name_for;
+
+static void name_seen(const uint8_t addr[16], uint32_t ttl, void *arg)
+{
+    const name_for *nf = arg;
+    account_name_put(nf->client, addr, nf->name, ttl);
+}
+
+bool dns_source_proven(const struct sockaddr_storage *peer, bool tcp)
+{
+    return tcp || account_tcp_proven(peer);         /* a handshake proves the address, now or before */
 }
 
 /* The server's reply: to the client, with its ID. */
@@ -559,11 +626,16 @@ static void pend_done(pend *p, uint8_t *r, size_t n)
     put16(r, p->cid);
     origin o = { .li = p->li, .cl = p->cl, .peer = &p->peer, .ctl = p->ctl, .ctllen = p->ctllen };
     int rcode = r[3] & 0xf;                         /* the server's (an extended RCODE of EDNS left out) */
-    if (p->cl || !p->tcp)
-        answer(&o, r, n);
+    size_t ab = p->cl || !p->tcp ? answer(&o, r, n) : 0;
     dns_question q;
     dns_parse_query(p->msg, p->len, &q);
-    query_done(p->li, &p->peer, &q, DA_FORWARDED, rcode, 0, p->start_ms);
+    if (FEAT_account && account_enabled() && rcode == DNS_NOERROR && q.name_ok && (q.qtype == DNS_A || q.qtype == DNS_AAAA) &&
+        dns_source_proven(&p->peer, p->tcp)) {
+        /* the addresses the client got for the name: its connections to them without a host name count under it */
+        name_for nf = { .client = &p->peer, .name = q.name };
+        dns_reply_addrs(r, n, p->qend, name_seen, &nf);
+    }
+    query_done(p->li, &p->peer, &q, DA_FORWARDED, rcode, 0, p->start_ms, p->len + (p->tcp ? 2 : 0), ab, p->tcp);
     pend_free(p);
 }
 
@@ -575,8 +647,9 @@ static void forward(const origin *o, const uint8_t *m, size_t n, const dns_quest
     if (!copy) {
         free(p);
         log_debug("dns: %zu queries under way already: SERVFAIL", g_npend);
-        reply_code(o, m, q, DNS_SERVFAIL);
-        query_done(o->li, peer, q, DA_SERVFAIL, DNS_SERVFAIL, 0, start_ms);
+        bool tcp = o->cl != NULL;                   /* before the answer: it may free o->cl */
+        size_t ab = reply_code(o, m, q, DNS_SERVFAIL);
+        query_done(o->li, peer, q, DA_SERVFAIL, DNS_SERVFAIL, 0, start_ms, n + (tcp ? 2 : 0), ab, tcp);
         return;
     }
     memcpy(copy, m, n);
@@ -633,8 +706,9 @@ static void query(const origin *o, const uint8_t *m, size_t n)
     origin_peer(o, &peer);
     if (r != DQ_OK) {
         int rcode = r == DQ_NOTIMP ? DNS_NOTIMP : DNS_FORMERR;
-        reply_code(o, m, &q, rcode);
-        query_done(o->li, &peer, &q, DA_REFUSED, rcode, 0, start_ms);
+        bool tcp = o->cl != NULL;                   /* before the answer: it may free o->cl */
+        size_t ab = reply_code(o, m, &q, rcode);
+        query_done(o->li, &peer, &q, DA_REFUSED, rcode, 0, start_ms, n + (tcp ? 2 : 0), ab, tcp);
         return;
     }
     const listener_cfg *l = &g_c->listeners[o->li];
@@ -699,11 +773,11 @@ static void query(const origin *o, const uint8_t *m, size_t n)
     unsigned pos = rules_position(rs, rule);
     rules_release(rs);
     uint8_t out[512];
+    bool tcp = o->cl != NULL;
     size_t k = dns_build(m, &q, nx ? DNS_NXDOMAIN : DNS_NOERROR, &a, out, sizeof out);
-    if (k)
-        answer(o, out, k);                          /* may free o->cl: peer is a copy */
+    size_t ab = k ? answer(o, out, k) : 0;         /* may free o->cl: peer is a copy */
     query_done(o->li, &peer, &q, deny ? DA_BLOCKED : addr ? DA_ANSWERED : DA_NODATA, nx ? DNS_NXDOMAIN : DNS_NOERROR,
-               pos, start_ms);
+               pos, start_ms, n + (tcp ? 2 : 0), ab, tcp);
 }
 
 /* Datagrams on a dns listener's UDP socket (at most 64 in a row, so that TCP gets its turn). */
@@ -794,6 +868,8 @@ static void tcp_accept(lsock *s)
             close(fd);
             continue;
         }
+        if (FEAT_account)
+            account_tcp_seen(&peer);                /* the handshake proved the address (dns_source_proven) */
         *cl = (client){ .kind = K_CLIENT, .fd = fd, .li = s->li, .peer = peer,
                         .idle_at = mono_ms() + DNS_TCP_IDLE_MS, .next = g_clients };
         socklen_t ll = sizeof cl->local;
@@ -1036,8 +1112,18 @@ static void *dns_main(void *arg)
         int t = expire();
         free_dead();
         uint64_t dl = g_drained ? atomic_load(&g_deadline) : 0, now = mono_ms();
-        if (atomic_load(&g_stop) || (g_drained && ((!g_pend && !g_clients) || (dl && now >= dl))))
+        if (atomic_load(&g_stop) || (g_drained && ((!g_pend && !g_clients) || (dl && now >= dl)))) {
+            if (!atomic_load(&g_stop) && (g_pend || g_clients)) {      /* closed by dns_stop */
+                unsigned np = 0, nc = 0;
+                for (pend *p = g_pend; p; p = p->next)
+                    np++;
+                for (client *c = g_clients; c; c = c->next)
+                    nc++;
+                log_info("dns: the drain's deadline has passed; %u forwarded quer%s and %u TCP client(s) still open "
+                         "closed", np, np == 1 ? "y" : "ies", nc);
+            }
             break;
+        }
         int n = epoll_wait(g_ep, ev, 64, drain_wait(t, dl, now));
         for (int i = 0; i < n; i++) {
             void *obj = ev[i].data.ptr;

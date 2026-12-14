@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan */
+#include <ctype.h>
+#include <ifaddrs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -141,7 +144,7 @@ bool admin_command(const char *line, sbuf *out)
         }
         top_text(out, t, cnt, by);
     } else if (!strcmp(c, "conns") && n == 1) {
-        if (!proxy_conns(out) || !quic_conns(out)) {       /* the workers' connections, then the quic flows */
+        if (!proxy_conns(out, false) || !quic_conns(out, false)) { /* the workers' connections, then the QUIC flows */
             sbuf_printf(out, "cannot list the connections");
             return false;
         }
@@ -239,7 +242,8 @@ void admin_get_stats(admin_stats *s)
     s->renders_stats = atomic_load(&g_renders[1]);
 }
 
-const char *const admin_refused_name[ADMIN_REFUSED_KINDS] = { "auth", "limit", "rate", "backoff", "auth-rate" };
+const char *const admin_refused_name[ADMIN_REFUSED_KINDS] = { "auth", "limit", "rate", "backoff", "auth-rate",
+};
 
 static void http_head(sbuf *out, const char *status, const char *type, size_t blen, const char *extra)
 {
@@ -585,6 +589,28 @@ typedef struct {
     size_t   off;                               /* sent of out and body together */
 } hconn;
 
+/* The request read so far, overwritten and freed: it may hold a password (a login) or a token. */
+static void req_free(hconn *c)
+{
+    if (c->req)
+        explicit_bzero(c->req, c->cap);
+    free(c->req);
+    c->req = NULL;
+}
+
+/* recv() on a connection, through its TLS session when it has one: bytes, 0 at the end, -1 with errno (EAGAIN:
+ * again when the socket allows what tls_ev names, or anything for a plain connection) */
+static ssize_t hc_recv(hconn *c, void *buf, size_t n)
+{
+    return recv(c->fd, buf, n, MSG_DONTWAIT);
+}
+
+/* send() on a connection, through its TLS session when it has one (a record's worth at most at a time) */
+static ssize_t hc_send(hconn *c, const void *p, size_t n, int flags)
+{
+    return send(c->fd, p, n, flags);
+}
+
 typedef struct {
     int        lfd;                             /* the listening socket */
     hconn      c[ADMIN_HTTP_CONNS];
@@ -795,8 +821,8 @@ static void hconn_close(hstate *h, size_t i)
     hconn *c = &h->c[i];
     close_conn(c->fd);
     h->cl[c->client].conns--;
-    free(c->req);
-    sbuf_free(&c->out);
+    req_free(c);
+    sbuf_free_wipe(&c->out);                    /* the answer may hold a new token or session */
     body_release(c->body);
     h->c[i] = h->c[--h->n];
 }
@@ -844,7 +870,7 @@ static bool hconn_send(hconn *c)
             return true;
         const char *p = c->off < hl ? c->out.p + c->off : c->body->b.p + (c->off - hl);
         size_t n = c->off < hl ? hl - c->off : hl + bl - c->off;
-        ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT | (c->off < hl && bl ? MSG_MORE : 0));
+        ssize_t k = hc_send(c, p, n, MSG_NOSIGNAL | MSG_DONTWAIT | (c->off < hl && bl ? MSG_MORE : 0));
         if (k <= 0)
             return k < 0 && errno != EAGAIN && errno != EINTR;   /* EAGAIN: on with the next POLLOUT */
         c->off += (size_t)k;
@@ -975,9 +1001,10 @@ static void hconn_request(hstate *h, hconn *c, uint64_t now)
 }
 
 /* Reads what is there; true when the connection is done with (gone, too long, answered). */
+
 static bool hconn_read(hstate *h, hconn *c, uint64_t now)
 {
-    ssize_t k = recv(c->fd, c->req + c->len, c->cap - c->len, MSG_DONTWAIT);
+    ssize_t k = hc_recv(c, c->req + c->len, c->cap - c->len);
     if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR))
         return true;
     if (k < 0)
@@ -987,8 +1014,7 @@ static bool hconn_read(hstate *h, hconn *c, uint64_t now)
     if (!hl)
         return c->len >= ADMIN_REQ_MAX;         /* no end of the head within 8192 bytes: no answer */
     hconn_request(h, c, now);
-    free(c->req);
-    c->req = NULL;
+    req_free(c);
     return c->out.failed || hconn_send(c);
 }
 
@@ -1012,6 +1038,11 @@ static void hconn_accept(hstate *h, uint64_t now)
             refuse(h, fd, ADMIN_REFUSED_LIMIT, true);
             continue;
         }
+        const config *klc = live_acquire();     /* keepalive as reloaded: a panel gone ends its stream */
+        if (klc) {
+            config_keepalive(fd, sa.ss_family, klc);
+            live_release(klc);
+        }
         int ci = client_find(h, &sa, now);
         client_ent *e = &h->cl[ci];
         e->seen = now;
@@ -1019,7 +1050,8 @@ static void hconn_accept(hstate *h, uint64_t now)
         size_t cap = ADMIN_REQ_MAX;
         if (e->conns >= ADMIN_CLIENT_CONNS)
             refuse(h, fd, ADMIN_REFUSED_LIMIT, false);
-        else if (!take_token(e, now))
+        else if (!take_token(e, now)
+                )
             refuse(h, fd, ADMIN_REFUSED_RATE, false);
         else if (!(req = malloc(cap)))
             close(fd);
@@ -1168,9 +1200,10 @@ static bool open_tcp(const config *c, char *err, size_t errlen)
     sockaddr_format(&c->admin, a, sizeof a);
     if ((g_tcp = open_listener(&c->admin, c->admin_len, "admin", &loopback, err, errlen)) < 0)
         return false;
+    bool tls = false;
     if (admin_no_login_warning(c, w, sizeof w))
         log_warn("%s", w);
-    else if (!loopback)
+    else if (!loopback && !tls)
         log_warn("admin %s is not a loopback address: logins and statistics cross the network unencrypted (HTTP)", a);
     return true;
 }
