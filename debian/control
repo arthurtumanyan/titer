@@ -43,8 +43,8 @@ Description: guides and handbook of titer, the hostname-aware traffic router
 
 Package: titer-monitoring
 Architecture: all
-Depends: ${misc:Depends}, titer, adduser
-Recommends: prometheus, grafana
+Depends: ${misc:Depends}, adduser
+Recommends: titer, prometheus, grafana
 Description: Prometheus and Grafana for titer, started on request
  titer routes TCP and UDP connections by the name the client asks for.
  .

@@ -9,13 +9,14 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#ifdef __OpenBSD__
+#include <pwd.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/eventfd.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -25,6 +26,7 @@
 #include "account.h"
 #include "admin.h"
 #include "clientaddr.h"
+#include "evq.h"
 #include "feature.h"
 #include "titer.h"
 #include "live.h"
@@ -40,7 +42,7 @@
 #define TOP_DEFAULT 20
 #define TOP_MAX 100000                  /* titerctl; the HTTP endpoint: ADMIN_HTTP_TOP_MAX */
 
-static int g_tcp = -1, g_unix = -1, g_ev = -1;
+static int g_tcp = -1, g_unix = -1, g_ev = -1, g_ev_r = -1;   /* g_ev written once at the stop, g_ev_r polled */
 static char g_unix_path[CFG_PATH_MAX];
 static bool g_unix_handed;                  /* the previous titer's socket: its path until this one serves */
 static pthread_t g_th_ctl, g_th_http;
@@ -465,23 +467,46 @@ static bool changes(const char *line)
     return true;
 }
 
+/* The user of the process at the other end of the control socket, and its pid where the kernel tells it
+ * (SO_PEERCRED; getpeereid(2) elsewhere gives the user only: -1). */
+static bool peer_user(int fd, uid_t *uid, long *pid)
+{
+    *pid = -1;
+#ifdef SO_PEERCRED
+#ifdef __OpenBSD__
+    struct sockpeercred cr = { 0 };             /* OpenBSD's SO_PEERCRED: uid, gid and pid */
+#else
+    struct ucred cr = { 0 };
+#endif
+    socklen_t cl = sizeof cr;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0)
+        return false;
+    *uid = cr.uid;
+    *pid = cr.pid;
+    return true;
+#else
+    gid_t gid;
+    return getpeereid(fd, uid, &gid) == 0;
+#endif
+}
+
 static void serve(int fd)
 {
     static char req[ADMIN_REQ_MAX + 1];
-    struct ucred cr = { 0 };
+    uid_t uid = (uid_t)-1;
+    long pid;
     uint64_t deadline = mono_ms() + ADMIN_TIMEOUT_MS;
     sbuf out, ans;
     sbuf_init(&out, ADMIN_OUT_MAX);
     sbuf_init(&ans, ADMIN_OUT_MAX + 256);
-    socklen_t cl = sizeof cr;
-    bool refused = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0 || (cr.uid != 0 && cr.uid != geteuid());
+    bool refused = !peer_user(fd, &uid, &pid) || (uid != 0 && uid != geteuid());
     /* the request is read first, also from a peer that is refused: answering and closing while
      * it is still writing would make its write fail, and it would not see the answer */
     ssize_t n = read_request(fd, req, sizeof req, deadline);
     if (refused) {
         static const char no[] = "ERR permission denied: only root and titer's user may use this socket\n";
-        log_warn("admin_socket: uid %u (pid %d) refused: only root and titer's user may use it",
-                 (unsigned)cr.uid, (int)cr.pid);
+        log_warn("admin_socket: uid %u (pid %ld) refused: only root and titer's user may use it",
+                 (unsigned)uid, pid);
         write_all(fd, no, sizeof no - 1, n < 0 ? mono_ms() + ADMIN_TIMEOUT_MS : deadline);
         goto done;
     }
@@ -493,7 +518,7 @@ static void serve(int fd)
     req[strcspn(req, "\r\n")] = '\0';
     bool ok = admin_command(req, &out);
     if (changes(req))
-        log_info("titerctl (uid %u, pid %d): %.200s: %s%.300s", (unsigned)cr.uid, (int)cr.pid, req,
+        log_info("titerctl (uid %u, pid %ld): %.200s: %s%.300s", (unsigned)uid, pid, req,
                  ok ? "done" : "refused: ", ok ? "" : (out.p ? out.p : ""));
     if (ok)
         sbuf_add(&ans, "OK\n", 3);
@@ -515,7 +540,7 @@ static void *ctl_main(void *arg)
 {
     (void)arg;
     thread_signals();
-    struct pollfd pf[2] = { { .fd = g_ev, .events = POLLIN }, { .fd = g_unix, .events = POLLIN } };
+    struct pollfd pf[2] = { { .fd = g_ev_r, .events = POLLIN }, { .fd = g_unix, .events = POLLIN } };
     for (;;) {
         /* after accept ran out of descriptors or memory the socket is left out of one poll of ACCEPT_PAUSE_MS */
         if (poll(pf, 2, pf[1].fd < 0 ? ACCEPT_PAUSE_MS : -1) < 0 && errno != EINTR)
@@ -618,7 +643,7 @@ typedef struct {
     client_ent cl[ADMIN_CLIENTS];
     prefix_ent pf[ADMIN_PREFIXES + ADMIN_SIDE]; /* after ADMIN_PREFIXES: the side table of the networks that
                                                  * found no place, a slot each by a keyed hash */
-    uint8_t    side_key[16];                    /* the hash's key (getrandom at the first use) */
+    uint8_t    side_key[16];                    /* the hash's key (random_bytes at the first use) */
     bool       side_keyed;
     cache_ent  cache[ADMIN_CACHE_N];
     uint64_t   window;                          /* the second the render count belongs to */
@@ -696,7 +721,7 @@ static bool prefix_failing(const prefix_ent *e, uint64_t now)
 static int side_slot(hstate *h, const uint8_t key[17])
 {
     if (!h->side_keyed) {
-        if (getrandom(h->side_key, sizeof h->side_key, 0) != (ssize_t)sizeof h->side_key)
+        if (!random_bytes(h->side_key, sizeof h->side_key))
             memset(h->side_key, 0x5a, sizeof h->side_key);  /* never: the slots are still bounded */
         h->side_keyed = true;
     }
@@ -862,6 +887,10 @@ static body_t *cache_get(hstate *h, int kind, size_t top, uint64_t now)
 }
 
 /* Sends what the socket takes; true when all is sent or the client is gone. */
+#ifndef MSG_MORE
+#define MSG_MORE 0                      /* (Linux: the header waits for the body, one segment) */
+#endif
+
 static bool hconn_send(hconn *c)
 {
     for (;;) {
@@ -1089,7 +1118,7 @@ static void *http_main(void *arg)
     for (;;) {
         uint64_t now = mono_ms();
         size_t np = h->n;
-        pf[0] = (struct pollfd){ .fd = g_ev, .events = POLLIN };
+        pf[0] = (struct pollfd){ .fd = g_ev_r, .events = POLLIN };
         pf[1] = (struct pollfd){ .fd = now < h->accept_after ? -1 : h->lfd, .events = POLLIN };
         for (size_t i = 0; i < np; i++)
             pf[2 + i] = (struct pollfd){ .fd = h->c[i].fd, .events = h->c[i].req ? POLLIN : POLLOUT };
@@ -1132,8 +1161,29 @@ static bool unix_at(int fd, const void *arg)
     return strnlen(a.sun_path, m) == n && !memcmp(a.sun_path, arg, n);
 }
 
-static bool open_unix(const char *path, char *err, size_t errlen)
+#ifdef __OpenBSD__
+/* bind(2) of the admin socket as the user titer switches to (titer.conf user), when that user may write the
+ * socket's directory (/var/run/titer of rc.d): the socket is the user's from the start, so priv_drop has
+ * nothing to hand over by name, which is not safe without O_PATH in a directory the user may change. -1 when
+ * not done (no user, not root, or the user may not write the directory): the caller binds as root. */
+static int bind_as_user(const config *c, int fd, const struct sockaddr_un *a)
 {
+    const struct passwd *pw = c->user[0] && geteuid() == 0 ? getpwnam(c->user) : NULL;
+    if (!pw || pw->pw_uid == 0)
+        return -1;
+    gid_t eg = getegid();
+    int rc = -1;
+    if (setegid(pw->pw_gid) == 0 && seteuid(pw->pw_uid) == 0)
+        rc = bind(fd, (const struct sockaddr *)a, sizeof *a);
+    if (seteuid(0) != 0 || setegid(eg) != 0)
+        abort();                                /* root not regained: nothing can go on safely */
+    return rc;
+}
+#endif
+
+static bool open_unix(const config *c, char *err, size_t errlen)
+{
+    const char *path = c->admin_unix;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     struct stat st;
     if (strlen(path) >= sizeof a.sun_path) {
@@ -1141,7 +1191,7 @@ static bool open_unix(const char *path, char *err, size_t errlen)
         snprintf(err, errlen, "admin_socket %.255s: path longer than %zu bytes", path, sizeof a.sun_path - 1);
         return false;
     }
-    strcpy(a.sun_path, path);
+    str_copy(a.sun_path, path);
     if ((g_unix = upgrade_take(unix_at, path)) >= 0) {     /* the previous titer's, still bound */
         snprintf(g_unix_path, sizeof g_unix_path, "%s", path);
         g_unix_handed = true;
@@ -1159,7 +1209,14 @@ static bool open_unix(const char *path, char *err, size_t errlen)
         return false;
     }
     mode_t old = umask(0177);                   /* 0600: titer's user; root passes anyway */
+#ifdef __OpenBSD__
+    int rc = bind_as_user(c, g_unix, &a);
+    if (rc != 0)
+        rc = bind(g_unix, (struct sockaddr *)&a, sizeof a);
+#else
+    (void)c;
     int rc = bind(g_unix, (struct sockaddr *)&a, sizeof a);
+#endif
     umask(old);
     if (rc != 0 || listen(g_unix, 16) != 0) {
         snprintf(err, errlen, "admin_socket %s: %s", path, strerror(errno));
@@ -1226,7 +1283,7 @@ bool admin_no_login_warning(const config *c, char *out, size_t outlen)
 bool admin_open(const config *c, char *err, size_t errlen)
 {
     metrics_started();
-    if ((c->has_admin && !open_tcp(c, err, errlen)) || (c->admin_unix[0] && !open_unix(c->admin_unix, err, errlen))) {
+    if ((c->has_admin && !open_tcp(c, err, errlen)) || (c->admin_unix[0] && !open_unix(c, err, errlen))) {
         admin_stop();
         return false;
     }
@@ -1237,8 +1294,11 @@ bool admin_start(char *err, size_t errlen)
 {
     if (g_tcp < 0 && g_unix < 0)
         return true;
-    if ((g_ev = eventfd(0, EFD_CLOEXEC)) < 0)
+    int ev[2];
+    if (evq_wake_open(ev) != 0)
         goto fail;
+    g_ev_r = ev[0];
+    g_ev = ev[1];
     if (g_unix >= 0) {                          /* titerctl and HTTP: a thread each */
         if ((errno = pthread_create(&g_th_ctl, NULL, ctl_main, NULL)) != 0)
             goto fail;
@@ -1266,9 +1326,7 @@ fail:
 static void stop(bool unlink_path)
 {
     if (g_ctl_running || g_http_running) {
-        uint64_t one = 1;
-        ssize_t k = write(g_ev, &one, sizeof one);     /* every thread sees it: nothing reads it */
-        (void)k;
+        evq_wake(g_ev);                         /* every thread sees it: nothing reads it */
         if (g_ctl_running)
             pthread_join(g_th_ctl, NULL);
         if (g_http_running)
@@ -1283,8 +1341,8 @@ static void stop(bool unlink_path)
             unlink(g_unix_path);
     }
     if (g_ev >= 0)
-        close(g_ev);
-    g_tcp = g_unix = g_ev = -1;
+        evq_wake_close((int[2]){ g_ev_r, g_ev });
+    g_tcp = g_unix = g_ev = g_ev_r = -1;
     g_unix_path[0] = '\0';
     g_unix_handed = false;
 }

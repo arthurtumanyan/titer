@@ -15,6 +15,7 @@
 #include "ctl.h"
 #include "priv.h"
 #include "syschange.h"
+#include "util.h"
 
 #define CTL_WAIT_MS 30000                   /* for each part of the answer */
 #define CTL_DEFAULT_CONFIG "/etc/titer/titer.conf"
@@ -89,7 +90,7 @@ int ctl_main(int argc, char **argv)
         fprintf(stderr, "titerctl: socket path too long: %s\n", path);
         return 2;
     }
-    strcpy(a.sun_path, path);
+    str_copy(a.sun_path, path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
         fprintf(stderr, "titerctl: %s: %s (is titer running with admin_socket %s?)\n", path, strerror(errno), path);

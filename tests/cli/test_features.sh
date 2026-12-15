@@ -17,8 +17,8 @@ trap 'rm -rf "$tmp"' EXIT
 ok()  { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; [ -n "$TITER_FAIL_FAST" ] && exit 1; }
 
-want=$(echo $2 | tr ' ' '\n' | sort | paste -sd' ')
-got=$("$T" -V | sed -n 's/^features: //p' | tr ' ' '\n' | sort | paste -sd' ')
+want=$(echo $2 | tr ' ' '\n' | sort | paste -sd' ' -)
+got=$("$T" -V | sed -n 's/^features: //p' | tr ' ' '\n' | sort | paste -sd' ' -)
 [ "$got" = "${want:-minimal}" ] && ok || bad "titer -V lists '$got', built: '${want:-minimal}'"
 
 # feature | titer.conf lines (\n separated) | rules (\n separated)

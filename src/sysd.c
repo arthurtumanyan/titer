@@ -128,8 +128,10 @@ static const char *mismatch(int fd, const listener_cfg *l)
         sockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY) != !l->dual_stack)
         return l->dual_stack ? "it is IPv6-only, the listener is for IPv4 and IPv6 (BindIPv6Only=both)"
                              : "it is for IPv4 and IPv6, the listener is IPv6-only (BindIPv6Only=ipv6-only)";
+#ifdef IP_TRANSPARENT
     if (l->mode == LM_TPROXY && sockopt(fd, v6 ? SOL_IPV6 : SOL_IP, v6 ? IPV6_TRANSPARENT : IP_TRANSPARENT) != 1)
         return "a tproxy listener needs a transparent socket (Transparent=yes)";
+#endif
     return NULL;
 }
 

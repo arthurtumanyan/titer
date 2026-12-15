@@ -38,10 +38,11 @@ start() {
     case $1 in
         alpine*|*/alpine*)
             echo "=== $1: container under OpenRC"
-            # busybox init runs OpenRC (rc_sys docker), with syslog in the boot runlevel as on an installed Alpine
+            # busybox init runs OpenRC (rc_sys docker), with syslog in the boot runlevel as on an installed Alpine;
+            # its inittab without the gettys, which would take the host's terminals (packaging/container-init/README)
             prep='apk add -q openrc busybox-openrc logrotate curl procps-ng > /dev/null && sed -i "s/^#rc_sys=\"\"/rc_sys=\"docker\"/" /etc/rc.conf && rc-update -q add syslog boot && exec /sbin/init'
             docker run -d ${PLATFORM:+--platform "$PLATFORM"} --name "$2" --privileged --memory=4g --memory-swap=4g --pids-limit=2048 --tmpfs /run:size=256m --tmpfs /tmp:size=512m \
-                -v "$ROOT":/src:ro -v "$dir":/out "$1" sh -c "$prep" > /dev/null
+                -v "$ROOT/packaging/container-init/alpine-inittab:/etc/inittab:ro" -v "$ROOT":/src:ro -v "$dir":/out "$1" sh -c "$prep" > /dev/null
             # OpenRC has reached the default runlevel (bounded: 300 s)
             i=0
             until docker exec "$2" sh -c 'test -e /run/openrc/softlevel && rc-service syslog status' > /dev/null 2>&1; do
@@ -51,7 +52,8 @@ start() {
         *)
             echo "=== $1: container under systemd"
             # systemd-binfmt is masked: in a privileged container /proc/sys/fs/binfmt_misc is the host's, and at boot it
-            # would unregister the host's entries (qemu-user for make cross and the arm64 images) for the image's own
+            # would unregister the host's entries (qemu-user for make cross and the arm64 images) for the image's own;
+            # it and the other units that would act on the host are masked (packaging/container-init/README)
             nobinfmt='ln -sf /dev/null /etc/systemd/system/systemd-binfmt.service'
             case $1 in
                 # --allowerasing: RHEL 9 and its rebuilds ship curl-minimal, which conflicts with curl; diffutils: cmp,
@@ -60,7 +62,7 @@ start() {
                 *) prep="apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq -y install systemd systemd-sysv curl > /dev/null && $nobinfmt && exec /lib/systemd/systemd" ;;
             esac
             docker run -d ${PLATFORM:+--platform "$PLATFORM"} --name "$2" --privileged --cgroupns=private --memory=4g --memory-swap=4g --pids-limit=2048 --tmpfs /run:size=256m --tmpfs /run/lock:size=16m --tmpfs /tmp:size=512m \
-                -e container=docker -v "$ROOT":/src:ro -v "$dir":/out "$1" sh -c "$prep" > /dev/null
+                -e container=docker -v "$ROOT/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro" -v "$ROOT":/src:ro -v "$dir":/out "$1" sh -c "$prep" > /dev/null
             # systemd is PID 1 once the packages are installed (bounded: 300 s)
             i=0
             until docker exec "$2" sh -c 'test "$(cat /proc/1/comm)" = systemd && systemctl is-system-running --wait > /dev/null 2>&1; s=$(systemctl is-system-running); test "$s" = running -o "$s" = degraded' 2> /dev/null; do

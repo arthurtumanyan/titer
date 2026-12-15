@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Stands in for a program that must not run in a privileged test container (packaging/container-init/README).
+exit 0

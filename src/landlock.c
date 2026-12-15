@@ -6,10 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include "feature.h"
 #include "landlock.h"
@@ -109,6 +112,16 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
 {
     uint64_t lib = exe[0] ? LL_R | LL_EXECUTE : LL_R;   /* an upgrade starts titer, its loader and libraries */
     size_t n = 0;
+#ifdef __OpenBSD__
+    /* titer as root (keep_client_ip: SO_BINDANY; or no user): the files of /etc that name resolution, the time zone
+     * and the user and group databases read, not the directory (master.passwd, spwd.db, the private keys) */
+    static const char *const etc_root[] = { "/etc/resolv.conf", "/etc/hosts", "/etc/services", "/etc/protocols",
+                                            "/etc/localtime", "/etc/pwd.db", "/etc/group", NULL };
+    if (geteuid() == 0)
+        for (const char *const *f = etc_root; *f; f++)
+            n = add(out, n, max, *f, LL_READ_FILE, false);
+    else
+#endif
     n = add(out, n, max, "/etc", LL_R, false);      /* name resolution, time zone, users */
     for (const char *const *f = landlock_name_files; *f; f++) {
         char real[PATH_MAX];
@@ -120,12 +133,14 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
                 k = n;                              /* that directory has its rule already */
         n = k;
     }
-    n = add(out, n, max, "/usr", lib, false);       /* libraries that name resolution loads */
+    n = add(out, n, max, "/usr", lib, false);       /* libraries that name resolution loads; time zones */
+#ifdef __linux__
     n = add(out, n, max, "/lib", lib, false);
     n = add(out, n, max, "/lib64", lib, false);
     n = add(out, n, max, "/sys/devices/system/cpu", LL_R, false);  /* the CPU count (workers auto) */
     /* the local port range, split among the workers: read again by the new titer of an upgrade */
     n = add(out, n, max, "/proc/sys/net/ipv4/ip_local_port_range", LL_READ_FILE, false);
+#endif
 #ifdef LL_SANITIZED
     n = add(out, n, max, "/proc", LL_R, false);
 #endif
@@ -151,11 +166,37 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
     /* reopened after a rotation: maybe a new file; a reload may name one in a new directory beneath */
     if (strcmp(c->access_log, "syslog"))
         n = add(out, n, max, c->access_log, LL_WRITE_FILE | LL_MAKE_REG | LL_MAKE_DIR, true);
+#ifdef __OpenBSD__
+    /* the unix sockets titer sends to: connect(2) and sendto(2) need "w" on the socket under unveil (Landlock does
+     * not restrict them) */
+    n = add(out, n, max, c->classifier, LL_WRITE_FILE, false);
+    for (uint32_t i = 0; i < c->n_events; i++)
+        if (!strncmp(c->events[i], "unix:", 5))
+            n = add(out, n, max, c->events[i] + 5, LL_WRITE_FILE, false);
+#endif
     /* written again by the new titer of an upgrade, removed at the stop */
     n = add(out, n, max, c->pid_file, LL_WRITE_FILE | LL_MAKE_REG | LL_TRUNCATE | LL_REMOVE_FILE, true);
     /* removed at the stop; the new titer of an upgrade that names another one creates it */
     n = add(out, n, max, c->admin_unix, LL_REMOVE_FILE | LL_MAKE_SOCK, true);
     return n;
+}
+
+size_t landlock_merge(ll_rule *r, size_t n)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t j = 0;
+        while (j < k && strcmp(r[j].path, r[i].path))
+            j++;
+        if (j < k) {
+            r[j].access |= r[i].access;
+            continue;
+        }
+        if (k != i)
+            r[k] = r[i];
+        k++;
+    }
+    return k;
 }
 
 #ifdef __NR_landlock_create_ruleset
@@ -247,6 +288,56 @@ void landlock_explain(char *err, size_t errlen)
              "a directory new since the start needs a restart)");
 }
 
+#ifdef __OpenBSD__
+/* The same rules as unveil(2) permissions: reading, writing (truncating), creating or removing, executing. */
+static void unveil_perms(uint64_t a, char out[5])
+{
+    size_t k = 0;
+    if (a & LL_R)
+        out[k++] = 'r';
+    if (a & (LL_WRITE_FILE | LL_TRUNCATE))
+        out[k++] = 'w';
+    if (a & (LL_MAKE_REG | LL_MAKE_DIR | LL_MAKE_SOCK | LL_REMOVE_FILE))
+        out[k++] = 'c';
+    if (a & LL_EXECUTE)
+        out[k++] = 'x';
+    out[k] = '\0';
+}
+
+/* unveil(2) of every path of landlock_rules, then locked: titer sees nothing else of the file system. A path
+ * whose directory does not exist, or that titer's user may not reach (EACCES, EPERM: a directory of another
+ * user), is left out: nothing to allow, as under Landlock. */
+static bool unveil_all(const config *c, const char *conf_path, char *err, size_t errlen)
+{
+    /* as many as restrict_self's, and the unix sockets and the files of /etc of root */
+    static ll_rule r[50 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 3 * CFG_MAX_MSGLOG + 2 * CFG_MAX_PWFILES +
+                     CFG_MAX_EVENTS + 1 + 8];
+    memset(r, 0, sizeof r);
+    size_t n = landlock_rules(c, conf_path, "", r, sizeof r / sizeof r[0]), done = 0;
+    n = landlock_merge(r, n);                   /* one unveil per path: a second call replaces the first */
+    for (size_t i = 0; i < n; i++) {
+        char perms[5];
+        unveil_perms(r[i].access, perms);
+        if (!perms[0])
+            continue;
+        if (unveil(r[i].path, perms) != 0) {
+            if (errno == ENOENT || errno == EACCES || errno == EPERM)
+                continue;
+            snprintf(err, errlen, "landlock: unveil %s \"%s\": %s", r[i].path, perms, strerror(errno));
+            return false;
+        }
+        done++;
+    }
+    if (unveil(NULL, NULL) != 0) {
+        snprintf(err, errlen, "landlock: cannot lock unveil: %s", strerror(errno));
+        return false;
+    }
+    setenv("TITER_LANDLOCK", "yes", 1);             /* landlock_explain */
+    log_info("landlock: file system access restricted to %zu paths (unveil)", done);
+    return true;
+}
+#endif
+
 bool landlock_apply(bool on, const config *c, const char *conf_path, bool inherited, char *err, size_t errlen)
 {
     if (!inherited)
@@ -256,7 +347,9 @@ bool landlock_apply(bool on, const config *c, const char *conf_path, bool inheri
             log_warn("landlock no: the file system rules of the titer before the binary upgrade stay until a restart");
         return true;
     }
-#ifdef __NR_landlock_create_ruleset
+#ifdef __OpenBSD__
+    return unveil_all(c, conf_path, err, errlen);
+#elif defined(__NR_landlock_create_ruleset)
     int abi = (int)syscall(__NR_landlock_create_ruleset, NULL, 0, LL_CREATE_RULESET_VERSION);
     if (!landlock_handled(abi)) {
         int e = errno;

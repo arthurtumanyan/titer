@@ -1,6 +1,6 @@
 # Installing titer
 
-titer is packaged for Fedora, RHEL and CentOS Stream (RPM), for Debian and Ubuntu (deb), for Alpine (apk, with an OpenRC script) and for OpenWrt (ipk or apk, with a procd script), and comes as a container image and as static binaries. All of them contain the same build: every feature of the `full` set (`titer -V` lists them), linked only against the C library (glibc, musl on Alpine and OpenWrt; static in the image). OpenWrt also has two smaller variants. titer is free software (GNU Affero General Public License, version 3 only); a build from the source tree (`make && make install`, docs/DEVELOPER.md) makes the same program.
+titer is packaged for Fedora, RHEL and CentOS Stream (RPM), for Debian and Ubuntu (deb), for Alpine (apk, with an OpenRC script) and for OpenWrt (ipk or apk, with a procd script), and comes as a container image and as static binaries. All of them contain the same build: every feature of the `full` set (`titer -V` lists them), linked only against the C library (glibc, musl on Alpine and OpenWrt; static in the image). OpenWrt also has two smaller variants. On OpenBSD titer is built from the source tree (section "OpenBSD"). titer is free software (GNU Affero General Public License, version 3 only); a build from the source tree (`make && make install`, docs/DEVELOPER.md) makes the same program.
 
 | Package | Features (`titer -V`) | Systems |
 |---|---|---|
@@ -151,7 +151,7 @@ apt install ./titer_1.0.0_amd64.deb ./titer-doc_1.0.0_all.deb
 
 The packages are built for amd64 and arm64 (`titer_1.0.0_arm64.deb`, for a 64-bit ARM system); `titer-doc` is the same for both.
 
-The service is enabled and started on installation, as Debian packages do. The package depends on `adduser` and `procps` (`/bin/kill`, for `systemctl reload` without `admin_socket`); `logrotate` and `titer-doc` are suggested. `titer` holds the manual pages, the README, the changelog and the example configurations; `titer-doc` (Architecture: all, optional) holds the guides and the handbook chapters (`/usr/share/doc/titer/docs/`). The documentation is compressed (`.gz`) as Debian does it. `titer-doc` depends on nothing, so it stays when `titer` is removed (`apt purge titer-doc` removes it). The same source builds and is tested on Debian 12 and 13 and Ubuntu 24.04 and 26.04 (section "Package tests"); on Debian 12, whose debhelper looks for units in `/lib/systemd/system` only, the units are installed there (the same directory on its merged `/usr`).
+The service is enabled and started on installation, as Debian packages do, once the installed binary has taken its configuration (`titer -t` as the unit's user; a refused one leaves it stopped with the reason, section "Removal"). The package depends on `adduser` and `procps` (`/bin/kill`, for `systemctl reload` without `admin_socket`); `logrotate` and `titer-doc` are suggested. `titer` holds the manual pages, the README, the changelog and the example configurations; `titer-doc` (Architecture: all, optional) holds the guides and the handbook chapters (`/usr/share/doc/titer/docs/`). The documentation is compressed (`.gz`) as Debian does it. `titer-doc` depends on nothing, so it stays when `titer` is removed (`apt purge titer-doc` removes it). The same source builds and is tested on Debian 12 and 13 and Ubuntu 24.04 and 26.04 (section "Package tests"); on Debian 12, whose debhelper looks for units in `/lib/systemd/system` only, the units are installed there (the same directory on its merged `/usr`).
 
 ## Raspberry Pi and other ARM boards
 
@@ -288,6 +288,59 @@ What OpenWrt does differently from the other packages:
 - No man pages, logrotate file or documentation on the router; `/etc/titer/examples` holds the example configurations of the variant's features (section "The example configurations").
 
 titer used about 1.5 MB of memory (resident) with the shipped configuration on an aarch64 board.
+
+## OpenBSD
+
+titer builds on OpenBSD from the source tree, with GNU make and the base compiler (clang); it links only libc there too. There is no binary package yet: `packaging/openbsd/port` is a skeleton of a port (packaging/openbsd/README.md says what it still needs). The build leaves out the features that need Linux (`upgrade`, `quic`, `firewall`; `titer -V` lists the rest), and `make FEATURES=...` refuses to name them.
+
+```sh
+pkg_add gmake
+gmake
+gmake test                 # the unit tests and the feature test (bash: pkg_add bash); docs/openbsd/STATUS.md
+doas gmake install-openbsd
+```
+
+`install-openbsd` installs titer and titerctl in /usr/local/sbin, the manual pages in /usr/local/man, the rc.d(8) script `/etc/rc.d/titer`, and `/etc/titer/titer.conf` (the shipped configuration with its run directory in /var/run/titer, `user _titer` and `error_log syslog`) and `/etc/titer/rules.conf`, each only where it does not exist yet. The user and the service:
+
+```sh
+doas groupadd _titer
+doas useradd -g _titer -d /var/empty -s /sbin/nologin -c titer _titer
+doas rcctl enable titer
+doas rcctl start titer
+```
+
+The script creates /var/run/titer for `_titer` (it is emptied at boot; the control socket is bound there as `_titer` and the pid file is written there, so that the user removes both at the stop; `titerctl` without `-s` connects to `/var/run/titer/titer.sock` on OpenBSD) and checks the configuration (`titer -t`) before every start; `rcctl reload titer` sends SIGHUP (titer.conf and the rules read again; refused ones leave those in use), `rcctl stop titer` SIGTERM. titer stays in the foreground and rc.subr(8) puts it in the background. What titer writes to stderr, such as an error that stops it at the start, goes to syslog as `daemon.err` (rc.subr's `daemon_logger`; `rcctl set titer logger FACILITY.LEVEL` changes it). Its own messages (`error_log syslog`) and the access log (`access_log syslog`) go to syslogd through sendsyslog(2), which needs neither a socket nor a path.
+
+What a reload (SIGHUP, `titerctl reload`) cannot change on OpenBSD, where there is no binary upgrade: listeners (`listen` changes are logged as kept until a restart), and the open-file limit, since pledge(2) leaves out `proc`, which setrlimit(2) needs (the start sets it). Under unveil a reopened access log (a rotation, a reload) is opened in its directory, which titer keeps open from the start (links judged as at the start); an access log in another directory is refused until a restart, and the file open until then stays in use.
+
+What titer uses on OpenBSD in place of the Linux interfaces:
+
+| Linux | OpenBSD |
+|---|---|
+| epoll, eventfd | kqueue(2), a pipe for each wake-up |
+| `splice()` relay | `SO_SPLICE` (the kernel moves the data between the two sockets) |
+| inotify (rule and list files) | kqueue `EVFILT_VNODE` on the directories and the files of a list |
+| seccomp (`seccomp yes`, `log`) | pledge(2) with `stdio rpath wpath cpath inet dns unix` (`log`: with `error`, refused calls fail instead of ending titer) |
+| Landlock (`landlock yes`) | unveil(2) of the same paths and permissions, with "w" on the unix sockets titer sends to (classifier and events `unix:` sinks: connect and sendto need it) and, for a titer that runs as root (keep_client_ip, or no user), only /etc/resolv.conf, hosts, services, protocols, localtime, pwd.db and group instead of all of /etc; paths that do not exist are left out, and the permissions of a directory named for several files (titer.conf, the access log, the pid file, the control socket) are joined into one call, since a second unveil of a path replaces the first |
+| `SO_PEERCRED` (control socket) | `SO_PEERCRED` with OpenBSD's `struct sockpeercred`: the uid is checked, uid and pid are logged |
+| capabilities, `user` | titer starts as root, opens its listeners, then switches to `user` |
+| nftables/iptables redirect, `SO_ORIGINAL_DST` | pf `divert-to`; the original destination is the local address of the accepted socket |
+| TPROXY, `IP_TRANSPARENT` (`keep_client_ip`) | `SO_BINDANY`, which only root may set: titer refuses `keep_client_ip` together with `user` |
+| `IP_PKTINFO` (dns listener on 0.0.0.0) | `IP_RECVDSTADDR` and `IP_SENDSRCADDR` |
+| getrandom | arc4random_buf |
+| `keepalive IDLE INTERVAL COUNT` (TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT) and the relay's check of a peer gone with data waiting (TCP_INFO) | `SO_KEEPALIVE` alone: the times are the system's (sysctl `net.inet.tcp.keepidle`, `net.inet.tcp.keepintvl`), and a peer gone with data waiting ends by the kernel's retransmission limit or `idle_timeout` |
+
+Transparent mode on OpenBSD: titer.conf has a `transparent` listener, and pf.conf diverts the clients' connections to it; with `divert-to` the destination address stays as the client sent it, so titer connects there (pf.conf(5); `$lan` is the clients' interface):
+
+```titer-conf-part
+listen 127.0.0.1:8443 transparent name=lan
+```
+
+```
+pass in on $lan inet proto tcp to port { 80 443 } divert-to 127.0.0.1 port 8443
+```
+
+`pfctl -f /etc/pf.conf` loads it. titer has no `firewall` feature on OpenBSD, so it loads and removes nothing in pf itself. An IPv6 listener needs its own `divert-to ::1 port ...` rule (OpenBSD has no IPv4-mapped addresses). A `tproxy` listener is diverted the same way; its `keep_client_ip` (the server sees the client's address) needs titer to run as root (no `user`) and a `divert-reply` rule for the answers to that address (pf.conf(5)). The rule words `dev` and `mark` are Linux only (`titer -t` refuses them); `bind` and `route-to` in pf take their place.
 
 ## Container image
 
@@ -457,7 +510,7 @@ An upgrade of the package keeps the service running: the package tells the runni
 
 | | Fedora | Debian, Ubuntu | Alpine |
 |---|---|---|---|
-| purge | (none) | `apt purge titer`: also the package's files in `/etc/titer`, `/var/lib/titer` and `/var/log/titer`; files made in `/etc/titer` by hand (such as `NAME.conf` of an instance) are kept | (none) |
+| purge | (none) | `apt purge titer`: also the package's files in `/etc/titer`, `/var/lib/titer` and `/var/log/titer` (and the licence at the earlier default `/etc/titer/licence`, see below); files made in `/etc/titer` by hand (such as `NAME.conf` of an instance) are kept | (none) |
 | remove | `dnf remove titer`: service stopped, program and units removed, `/var/lib/titer` and `/var/log/titer` removed; changed configuration files are kept as `.rpmsave` | `apt remove titer`: service stopped, program and units removed, `/etc/titer` kept; `apt remove titer-doc` for the documentation | `apk del titer titer-openrc titer-doc`: service stopped, program and script removed, `/var/lib/titer` and `/var/log/titer` removed once the apk transaction is over; changed configuration files kept, unchanged ones removed |
 
 OpenWrt: `opkg remove titer` (24.10) or `apk del titer` (25.12) stops titer and removes the program, the script, `/var/lib/titer`, `/var/log/titer` and the package's directories once empty; changed configuration files are kept, unchanged ones removed. An upgrade keeps all of it.
@@ -465,6 +518,8 @@ OpenWrt: `opkg remove titer` (24.10) or `apk del titer` (25.12) stops titer and 
 Every removal also takes back the system changes titer recorded in /var/lib/titer/changes.json (`titer system undo`, titer(8) "SYSTEM CHANGES"): the nftables table `inet titer` and the policy routing of `firewall yes`, forwarding to its value before. The journal itself goes with the purge (Debian, Ubuntu) or with the removal (Fedora; Alpine and OpenWrt: once it is empty). `titerctl changes` lists them beforehand.
 
 The system user `titer` stays after removal, so that files it owned are never given to a later user with the same uid.
+
+**A configuration the installed titer refuses.** The deb's scripts start `titer.service` (at installation and upgrade, when it is enabled and not running) only after the installed binary has checked the configuration as the unit's user (`titer -t` with the unit's command line). A configuration it refuses leaves the unit stopped: the package step prints `titer: titer.service not started: the installed titer refuses its configuration:`, the refusal, and the way on (titer.conf changed to what this titer takes; then `systemctl start titer.service`). No start fails, so systemd does not start the unit again and again and dpkg reports no `Could not execute systemctl`.
 
 ## Building the packages
 

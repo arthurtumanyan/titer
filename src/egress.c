@@ -23,6 +23,7 @@ const char *egress_apply(int fd, const rule_t *r, int fam)
 {
     if (!r)
         return NULL;
+#ifdef __linux__                    /* elsewhere the rules refuse both (rules.c) */
     if (r->has_mark) {
         uint32_t m = r->mark;
         if (setsockopt(fd, SOL_SOCKET, SO_MARK, &m, sizeof m) != 0)
@@ -30,6 +31,7 @@ const char *egress_apply(int fd, const rule_t *r, int fam)
     }
     if (r->dev[0] && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, r->dev, (socklen_t)strlen(r->dev) + 1) != 0)
         return "cannot bind to the interface";
+#endif
     if (r->has_bind) {
         struct sockaddr_storage src = *r->bind;
         const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)&src;

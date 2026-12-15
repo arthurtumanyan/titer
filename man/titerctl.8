@@ -39,7 +39,9 @@ and pid. The control socket has a thread of its own in titer: clients of the HTT
 .TP
 .BR \-s ", " \-\-socket " \fIPATH\fR"
 The control socket (default
-.IR /run/titer/titer.sock ).
+.IR /run/titer/titer.sock ,
+.I /var/run/titer/titer.sock
+on OpenBSD).
 .TP
 .BR \-c ", " \-\-config " \fIFILE\fR"
 Take the socket from the

@@ -1,0 +1,15 @@
+@comment the user and group need an id from ports/infrastructure/db/user.list:
+@comment @newgroup _titer:ID
+@comment @newuser _titer:ID:_titer::titer:/var/empty:/sbin/nologin
+@rcscript ${RCDIR}/titer
+@bin sbin/titer
+sbin/titerctl
+@man man/man5/titer.conf.5
+@man man/man8/titer.8
+@man man/man8/titerctl.8
+share/examples/titer/
+share/examples/titer/rules.conf
+@sample ${SYSCONFDIR}/titer/
+@sample ${SYSCONFDIR}/titer/rules.conf
+share/examples/titer/titer.conf
+@sample ${SYSCONFDIR}/titer/titer.conf

@@ -1,0 +1,27 @@
+#!/bin/ksh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# titer under rc.d(8) on OpenBSD (docs/INSTALL.md "OpenBSD"): rcctl enable titer, rcctl start titer.
+# titer stays in the foreground and writes its own pid_file: rc.subr(8) puts it in the background (rc_bg).
+# It starts as root, opens its listeners, then switches to the user of titer.conf(5) (user _titer),
+# unveils the paths it needs and pledges itself (titer.conf(5) landlock, seccomp).
+# reload: SIGHUP (titer.conf and the rules read again; refused ones leave the running set as it is).
+
+daemon="/usr/local/sbin/titer"
+daemon_flags="-c /etc/titer/titer.conf"
+# what titer writes to stderr (an error that stops it at the start) goes to syslog, else it is lost;
+# rcctl set titer logger FACILITY.LEVEL changes it
+daemon_logger="daemon.err"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload_signal=HUP
+
+rc_pre() {
+	# /var/run is emptied at boot: the directory of the admin socket and the pid file
+	install -d -o _titer -g _titer -m 750 /var/run/titer &&
+	${daemon} -t ${daemon_flags} >/dev/null
+}
+
+rc_cmd $1

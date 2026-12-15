@@ -7,9 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -18,6 +15,7 @@
 #include "account.h"
 #include "clientaddr.h"
 #include "dns.h"
+#include "evq.h"
 #include "live.h"
 #include "log.h"
 #include "rules.h"
@@ -163,6 +161,8 @@ typedef struct {
     int      kind;                      /* K_UDP, K_TCPL */
     int      fd;
     uint32_t li;                        /* index of the listener */
+    int      af;                        /* its address family: an IPv4 client is answered by an IPv4 socket */
+    bool     any;                       /* bound to the unspecified address (a reply's source is chosen) */
     bool     paused;                    /* K_TCPL out of the epoll set until g_accept_resume */
 } lsock;
 
@@ -206,10 +206,10 @@ typedef struct pend {                   /* a forwarded query */
 } pend;
 
 static const config *g_c;               /* the configuration started with: the listeners */
-static lsock g_ls[2 * CFG_MAX_LISTENERS];
+static lsock g_ls[4 * CFG_MAX_LISTENERS];   /* UDP and TCP; twice for "*:PORT" on OpenBSD */
 static size_t g_nls;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     /* g_ls against dns_fds */
-static int g_ep = -1, g_wake = -1;
+static int g_ep = -1, g_wake = -1, g_wake_r = -1;   /* its evq; its wake-up (written, waited on) */
 static pthread_t g_th;
 static bool g_running;
 static atomic_bool g_stop, g_drain;
@@ -241,6 +241,26 @@ static bool udp_at(int fd, const void *addr)
            getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 && sockaddr_same(&ss, addr);
 }
 
+static lsock make_lsock(int kind, int fd, uint32_t li, const listener_cfg *l)
+{
+    bool any = l->addr.ss_family == AF_INET6
+                   ? IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)&l->addr)->sin6_addr)
+                   : ((const struct sockaddr_in *)&l->addr)->sin_addr.s_addr == htonl(INADDR_ANY);
+    return (lsock){ .kind = kind, .fd = fd, .li = li, .af = l->addr.ss_family, .any = any };
+}
+
+/* The address an IPv4 query came to, and the reply's source: IP_RECVDSTADDR and IP_SENDSRCADDR (an in_addr)
+ * where the system has them, IP_PKTINFO (an in_pktinfo) on Linux. */
+#ifdef IP_RECVDSTADDR
+#define V4_DST     IP_RECVDSTADDR
+#define V4_DST_STR "IP_RECVDSTADDR"
+#define V4_DST_LEN sizeof(struct in_addr)
+#else
+#define V4_DST     IP_PKTINFO
+#define V4_DST_STR "IP_PKTINFO"
+#define V4_DST_LEN sizeof(struct in_pktinfo)
+#endif
+
 static int open_sock(const listener_cfg *l, int type, char *err, size_t errlen)
 {
     char a[64];
@@ -260,9 +280,15 @@ static int open_sock(const listener_cfg *l, int type, char *err, size_t errlen)
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, any ? &zero : &one, sizeof one);
     }
     /* the address each query came to: the answer's address, and the reply's source */
-    if (type == SOCK_DGRAM && (setsockopt(fd, SOL_IP, IP_PKTINFO, &one, sizeof one) != 0 ||
-                               (v6 && setsockopt(fd, SOL_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) != 0))) {
-        snprintf(err, errlen, "listen %s dns: IP_PKTINFO: %s", a, strerror(errno));
+#ifdef IP_RECVDSTADDR
+    bool v4opt = !v6;                               /* an IPv6 socket takes no IPv4 there */
+#else
+    bool v4opt = true;                              /* IPv4 comes to a dual-stack IPv6 socket too */
+#endif
+    if (type == SOCK_DGRAM && ((v4opt && setsockopt(fd, IPPROTO_IP, V4_DST, &one, sizeof one) != 0) ||
+                               (v6 && setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) != 0))) {
+        snprintf(err, errlen, "listen %s dns: %s: %s", a, v4opt && !v6 ? V4_DST_STR : v6 && !v4opt
+                 ? "IPV6_RECVPKTINFO" : V4_DST_STR "/IPV6_RECVPKTINFO", strerror(errno));
         close(fd);
         return -1;
     }
@@ -294,11 +320,20 @@ bool dns_open(const config *c, char *err, size_t errlen)
         if (u >= 0 && t < 0)
             t = open_sock(l, SOCK_STREAM, err, errlen);
         if (u >= 0)
-            g_ls[g_nls++] = (lsock){ .kind = K_UDP, .fd = u, .li = i };
+            g_ls[g_nls++] = make_lsock(K_UDP, u, i, l);
         if (t >= 0)
-            g_ls[g_nls++] = (lsock){ .kind = K_TCPL, .fd = t, .li = i };
+            g_ls[g_nls++] = make_lsock(K_TCPL, t, i, l);
         if (u < 0 || t < 0)
             return false;
+        listener_cfg v4;
+        if (listener_v4_twin(l, &v4)) {             /* "*:PORT" where IPv6 sockets take no IPv4 */
+            if ((u = open_sock(&v4, SOCK_DGRAM, err, errlen)) < 0)
+                return false;
+            g_ls[g_nls++] = make_lsock(K_UDP, u, i, &v4);
+            if ((t = open_sock(&v4, SOCK_STREAM, err, errlen)) < 0)
+                return false;
+            g_ls[g_nls++] = make_lsock(K_TCPL, t, i, &v4);
+        }
     }
     return true;
 }
@@ -320,22 +355,24 @@ size_t dns_fds(int *out, size_t max)
     return n;
 }
 
-/* false when the socket cannot be watched (epoll_ctl: out of memory, max_user_watches); logged */
+enum { EP_ADD, EP_MOD };
+
+/* false when the socket cannot be watched (out of memory, max_user_watches); logged */
 static bool ep_set(int fd, void *obj, uint32_t events, int op)
 {
-    struct epoll_event e = { .events = events, .data.ptr = obj };
-    if (epoll_ctl(g_ep, op, fd, &e) == 0)
+    uint64_t tag = (uint64_t)(uintptr_t)obj;
+    if ((op == EP_ADD ? evq_add(g_ep, fd, events, tag) : evq_mod(g_ep, fd, EVQ_UNKNOWN, events, tag)) == 0)
         return true;
     int kind = *(const int *)obj;                   /* the first member of each kind */
     if (kind == K_CLIENT || kind == K_UP)
-        log_warn("dns: epoll_ctl: %s: %s", strerror(errno),
+        log_warn("dns: " EVQ_CALL ": %s: %s", strerror(errno),
                  kind == K_CLIENT ? "the TCP client is closed" : "the query gets SERVFAIL");
     return false;
 }
 
 static void close_fd(int fd)
 {
-    epoll_ctl(g_ep, EPOLL_CTL_DEL, fd, NULL);
+    evq_del(g_ep, fd);
     close(fd);
 }
 
@@ -404,14 +441,14 @@ static size_t client_send(client *cl, const uint8_t *m, size_t n)
         free(cl->out);
         cl->out = NULL;
         cl->idle_at = mono_ms() + DNS_TCP_IDLE_MS;
-        if (!ep_set(cl->fd, cl, EPOLLIN, EPOLL_CTL_MOD))
+        if (!ep_set(cl->fd, cl, EVQ_IN, EP_MOD))
             client_free(cl);
     } else if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         client_free(cl);
         return 0;
     } else {
         cl->idle_at = mono_ms() + DNS_TCP_IDLE_MS;  /* the whole answer by then, or closed */
-        if (!ep_set(cl->fd, cl, EPOLLOUT, EPOLL_CTL_MOD))
+        if (!ep_set(cl->fd, cl, EVQ_OUT, EP_MOD))
             client_free(cl);
     }
     return n + 2;
@@ -422,8 +459,8 @@ static size_t udp_send(uint32_t li, const struct sockaddr_storage *peer, const u
                      const uint8_t *m, size_t n)
 {
     int fd = -1;
-    for (size_t i = 0; i < g_nls; i++)
-        if (g_ls[i].kind == K_UDP && g_ls[i].li == li)
+    for (size_t i = 0; i < g_nls; i++)              /* the listener's socket of the client's family, else its one */
+        if (g_ls[i].kind == K_UDP && g_ls[i].li == li && g_ls[i].fd >= 0 && (fd < 0 || g_ls[i].af == peer->ss_family))
             fd = g_ls[i].fd;
     if (fd < 0)
         return 0;                                   /* drained meanwhile */
@@ -584,7 +621,7 @@ static void pend_try(pend *p)
         p->deadline = 0;
         return;
     }
-    if (!ep_set(p->fd, p, p->tcp ? EPOLLOUT : EPOLLIN, EPOLL_CTL_ADD))
+    if (!ep_set(p->fd, p, p->tcp ? EVQ_OUT : EVQ_IN, EP_ADD))
         pend_fail(p);                               /* not another try: the next socket would fail too */
 }
 
@@ -659,7 +696,7 @@ static void forward(const origin *o, const uint8_t *m, size_t n, const dns_quest
         memcpy(p->ctl, o->ctl, o->ctllen);
         p->ctllen = o->ctllen;
     }
-    if (getrandom(&p->id, sizeof p->id, 0) != (ssize_t)sizeof p->id)
+    if (!random_bytes(&p->id, sizeof p->id))
         p->id = (uint16_t)(mono_ms() * 2654435761u >> 7);
     put16(p->msg, p->id);
     p->next = g_pend;
@@ -717,7 +754,7 @@ static void query(const origin *o, const uint8_t *m, size_t n)
     if (l->name[0] && q.name_ok && q.qclass == DNS_IN) {
         conn_facts f = { .host = q.name, .family = peer.ss_family, .listener = l->name,
                          .minute_of_week = minute_of_week_now(), .named_only = true,
-                         .dst_state = DST_NONE };
+                         .dst_state = DST_ABSENT };
         uint8_t a[16];
         sockaddr_to16(&peer, a);
         memcpy(f.client, peer.ss_family == AF_INET ? a + 12 : a, peer.ss_family == AF_INET ? 4 : 16);
@@ -785,7 +822,7 @@ static void udp_read(lsock *s)
 {
     for (int i = 0; i < 64; i++) {
         struct sockaddr_storage peer;
-        uint8_t cbuf[CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(struct in_pktinfo))];
+        uint8_t cbuf[CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(V4_DST_LEN)];
         struct iovec iov = { .iov_base = g_buf, .iov_len = sizeof g_buf };
         struct msghdr mh = { .msg_name = &peer, .msg_namelen = sizeof peer, .msg_iov = &iov, .msg_iovlen = 1,
                              .msg_control = cbuf, .msg_controllen = sizeof cbuf };
@@ -798,20 +835,31 @@ static void udp_read(lsock *s)
         memset(ctl, 0, sizeof ctl);
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
             struct cmsghdr *out = (struct cmsghdr *)ctl;
-            if (cm->cmsg_level == SOL_IP && cm->cmsg_type == IP_PKTINFO) {
-                struct in_pktinfo pi, po = { 0 };
-                memcpy(&pi, CMSG_DATA(cm), sizeof pi);
-                po.ipi_spec_dst = pi.ipi_spec_dst;
+            if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == V4_DST) {
                 struct sockaddr_in *l4 = (struct sockaddr_in *)&o.local;
                 memset(&o.local, 0, sizeof o.local);
                 l4->sin_family = AF_INET;
+#ifdef IP_RECVDSTADDR
+                memcpy(&l4->sin_addr, CMSG_DATA(cm), sizeof l4->sin_addr);
+                if (s->any) {                       /* (a socket bound to one address answers from it) */
+                    out->cmsg_level = IPPROTO_IP;
+                    out->cmsg_type = IP_SENDSRCADDR;
+                    out->cmsg_len = CMSG_LEN(sizeof l4->sin_addr);
+                    memcpy(CMSG_DATA(out), &l4->sin_addr, sizeof l4->sin_addr);
+                    o.ctllen = CMSG_SPACE(sizeof l4->sin_addr);
+                }
+#else
+                struct in_pktinfo pi, po = { 0 };
+                memcpy(&pi, CMSG_DATA(cm), sizeof pi);
+                po.ipi_spec_dst = pi.ipi_spec_dst;
                 l4->sin_addr = pi.ipi_spec_dst;
-                out->cmsg_level = SOL_IP;
+                out->cmsg_level = IPPROTO_IP;
                 out->cmsg_type = IP_PKTINFO;
                 out->cmsg_len = CMSG_LEN(sizeof po);
                 memcpy(CMSG_DATA(out), &po, sizeof po);
                 o.ctllen = CMSG_SPACE(sizeof po);
-            } else if (cm->cmsg_level == SOL_IPV6 && cm->cmsg_type == IPV6_PKTINFO) {
+#endif
+            } else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO) {
                 struct in6_pktinfo pi;
                 memcpy(&pi, CMSG_DATA(cm), sizeof pi);
                 struct sockaddr_in6 *l6 = (struct sockaddr_in6 *)&o.local;
@@ -819,7 +867,7 @@ static void udp_read(lsock *s)
                 l6->sin6_family = AF_INET6;
                 l6->sin6_addr = pi.ipi6_addr;
                 unmap(&o.local);
-                out->cmsg_level = SOL_IPV6;
+                out->cmsg_level = IPPROTO_IPV6;
                 out->cmsg_type = IPV6_PKTINFO;
                 out->cmsg_len = CMSG_LEN(sizeof pi);
                 memcpy(CMSG_DATA(out), &pi, sizeof pi);
@@ -841,7 +889,7 @@ static uint64_t g_accept_resume, g_accept_warn;   /* paused TCP listeners are wa
 static void tcp_pause(lsock *s, int err)
 {
     uint64_t now = mono_ms();
-    epoll_ctl(g_ep, EPOLL_CTL_DEL, s->fd, NULL);
+    evq_del(g_ep, s->fd);
     s->paused = true;
     if (!g_accept_resume)
         g_accept_resume = now + ACCEPT_PAUSE_MS;
@@ -880,7 +928,7 @@ static void tcp_accept(lsock *s)
             g_clients->prev = cl;
         g_clients = cl;
         g_nclients++;
-        if (!ep_set(fd, cl, EPOLLIN, EPOLL_CTL_ADD))
+        if (!ep_set(fd, cl, EVQ_IN, EP_ADD))
             client_free(cl);
     }
 }
@@ -897,17 +945,17 @@ static void client_io(client *cl, uint32_t ev)
             free(cl->out);
             cl->out = NULL;
             cl->idle_at = mono_ms() + DNS_TCP_IDLE_MS;
-            if (!ep_set(cl->fd, cl, EPOLLIN, EPOLL_CTL_MOD))
+            if (!ep_set(cl->fd, cl, EVQ_IN, EP_MOD))
                 client_free(cl);
         }
         return;
     }
     if (cl->busy) {                                 /* only a hang-up is reported now */
-        if (ev & (EPOLLHUP | EPOLLERR))
+        if (ev & (EVQ_HUP | EVQ_ERR))
             client_free(cl);
         return;
     }
-    if (!(ev & (EPOLLIN | EPOLLHUP | EPOLLERR)))
+    if (!(ev & (EVQ_IN | EVQ_HUP | EVQ_ERR)))
         return;
     for (;;) {
         uint8_t *dst = cl->q ? cl->q + cl->have : cl->lenb + cl->have;
@@ -935,7 +983,7 @@ static void client_io(client *cl, uint32_t ev)
             size_t n = cl->len;
             cl->q = NULL;
             cl->have = 0;
-            if (!ep_set(cl->fd, cl, 0, EPOLL_CTL_MOD)) {   /* nothing more is read until it is answered */
+            if (!ep_set(cl->fd, cl, 0, EP_MOD)) {   /* nothing more is read until it is answered */
                 free(m);
                 client_free(cl);
                 return;
@@ -963,7 +1011,7 @@ static void up_io(pend *p, uint32_t ev)
     if (!p->sent) {
         int e = 0;
         socklen_t el = sizeof e;
-        if ((ev & (EPOLLERR | EPOLLHUP)) || getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0 || e) {
+        if ((ev & (EVQ_ERR | EVQ_HUP)) || getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0 || e) {
             try_failed(p);
             pend_try(p);
             return;
@@ -986,7 +1034,7 @@ static void up_io(pend *p, uint32_t ev)
         }
         if (k > 0 && (p->wpos += (size_t)k) == p->len + 2) {
             p->sent = true;
-            if (!ep_set(p->fd, p, EPOLLIN, EPOLL_CTL_MOD))
+            if (!ep_set(p->fd, p, EVQ_IN, EP_MOD))
                 pend_fail(p);
         }
         return;
@@ -1048,7 +1096,7 @@ static int expire(void)
             if (g_ls[i].paused) {
                 g_ls[i].paused = false;
                 if (g_ls[i].fd >= 0 && !g_drained)
-                    ep_set(g_ls[i].fd, &g_ls[i], EPOLLIN, EPOLL_CTL_ADD);
+                    ep_set(g_ls[i].fd, &g_ls[i], EVQ_IN, EP_ADD);
             }
         pthread_mutex_unlock(&g_mu);
     }
@@ -1083,7 +1131,7 @@ static void drain_listeners(void)
     pthread_mutex_lock(&g_mu);
     for (size_t i = 0; i < g_nls; i++)
         if (g_ls[i].fd >= 0 && g_ls[i].kind == K_UDP) {
-            epoll_ctl(g_ep, EPOLL_CTL_DEL, g_ls[i].fd, NULL);
+            evq_del(g_ep, g_ls[i].fd);
         } else if (g_ls[i].fd >= 0) {
             close_fd(g_ls[i].fd);
             g_ls[i].fd = -1;
@@ -1105,7 +1153,7 @@ static void *dns_main(void *arg)
 {
     (void)arg;
     thread_signals();
-    struct epoll_event ev[64];
+    evq_event ev[64];
     for (;;) {
         if (atomic_load(&g_drain) && !g_drained)       /* also one asked for before the thread ran */
             drain_listeners();
@@ -1124,16 +1172,13 @@ static void *dns_main(void *arg)
             }
             break;
         }
-        int n = epoll_wait(g_ep, ev, 64, drain_wait(t, dl, now));
+        int n = evq_wait(g_ep, ev, 64, drain_wait(t, dl, now));
         for (int i = 0; i < n; i++) {
-            void *obj = ev[i].data.ptr;
+            void *obj = (void *)(uintptr_t)EVQ_TAG(ev[i]);
             switch (*(int *)obj) {
-            case K_WAKE: {
-                uint64_t v;
-                ssize_t k = read(g_wake, &v, sizeof v);
-                (void)k;
+            case K_WAKE:
+                evq_wake_drain(g_wake_r);
                 break;
-            }
             case K_UDP:
                 if (!g_drained)
                     udp_read(obj);
@@ -1160,18 +1205,20 @@ bool dns_start(char *err, size_t errlen)
 {
     if (!g_nls)
         return true;
-    g_ep = epoll_create1(EPOLL_CLOEXEC);
-    g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (g_ep < 0 || g_wake < 0) {
-        snprintf(err, errlen, "dns: epoll/eventfd: %s", strerror(errno));
+    int wk[2];
+    g_ep = evq_open();
+    if (g_ep < 0 || evq_wake_open(wk) != 0) {
+        snprintf(err, errlen, "dns: " EVQ_OPEN_CALL ": %s", strerror(errno));
         return false;
     }
+    g_wake_r = wk[0];
+    g_wake = wk[1];
     static int wake_kind = K_WAKE;
-    bool watched = ep_set(g_wake, &wake_kind, EPOLLIN, EPOLL_CTL_ADD);
+    bool watched = ep_set(g_wake_r, &wake_kind, EVQ_IN, EP_ADD);
     for (size_t i = 0; watched && i < g_nls; i++)
-        watched = ep_set(g_ls[i].fd, &g_ls[i], EPOLLIN, EPOLL_CTL_ADD);
+        watched = ep_set(g_ls[i].fd, &g_ls[i], EVQ_IN, EP_ADD);
     if (!watched) {
-        snprintf(err, errlen, "dns: epoll_ctl: %s", strerror(errno));
+        snprintf(err, errlen, "dns: " EVQ_CALL ": %s", strerror(errno));
         return false;
     }
     if (pthread_create(&g_th, NULL, dns_main, NULL) != 0) {
@@ -1205,11 +1252,8 @@ bool dns_serving(void) { return g_nls > 0; }
 
 static void wake(void)
 {
-    uint64_t one = 1;
-    if (g_wake >= 0) {
-        ssize_t k = write(g_wake, &one, sizeof one);
-        (void)k;
-    }
+    if (g_wake >= 0)
+        evq_wake(g_wake);
 }
 
 void dns_drain(uint64_t deadline_ms)
@@ -1244,7 +1288,6 @@ void dns_stop(void)
     g_nls = 0;
     if (g_ep >= 0)
         close(g_ep);
-    if (g_wake >= 0)
-        close(g_wake);
-    g_ep = g_wake = -1;
+    evq_wake_close((int[2]){ g_wake_r, g_wake });
+    g_ep = g_wake = g_wake_r = -1;
 }

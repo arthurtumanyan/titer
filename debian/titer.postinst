@@ -53,14 +53,25 @@ titer_unit_changed() {
     f=$(systemctl show -p FragmentPath -p DropInPaths --value "$1" 2> /dev/null) || return 0
     [ "$(cat "/run/titer-unit/$1" 2> /dev/null)" != "$(systemctl show -p InvocationID --value "$1") $(cat $f | sha256sum)" ]
 }
-# the restart in place of the binary upgrade, after the new binary has checked the unit's configuration as the unit's
-# user (its ExecStart= with -t): a configuration the new version refuses keeps the running titer (status 1: the
-# binary upgrade is tried, which refuses it alike and prints why)
-titer_restart() {
+# the unit's configuration checked by the installed binary as the unit's user (its ExecStart= with -t, the
+# configuration file a drop-in names included): status 1 and the refusal in out when it is refused; 0 when it is
+# taken or cannot be checked (no ExecStart= or User= known, no runuser). The command line is split by set, not by a
+# parameter expansion with a percent sign: the RPM's copy of this text goes through rpm's macro expansion, which halves a doubled one
+titer_check() {
+    out=
     cmd=$(systemctl show -p ExecStart --value "$1" 2> /dev/null | sed -n 's/.*argv\[\]=\([^;]*\) ;.*/\1/p' | head -n 1)
     user=$(systemctl show -p User --value "$1" 2> /dev/null)
-    if [ -n "$cmd" ] && [ -n "$user" ] && command -v runuser > /dev/null 2>&1 &&
-            ! out=$(runuser -u "$user" -- ${cmd%% *} -t ${cmd#* } 2>&1); then
+    [ -n "$cmd" ] && [ -n "$user" ] && command -v runuser > /dev/null 2>&1 || return 0
+    set -- $cmd
+    bin=$1
+    shift
+    out=$(runuser -u "$user" -- "$bin" -t "$@" 2>&1)
+}
+# the restart in place of the binary upgrade, after the new binary has checked the unit's configuration as the unit's
+# user (titer_check): a configuration the new version refuses keeps the running titer (status 1: the binary upgrade
+# is tried, which refuses it alike and prints why)
+titer_restart() {
+    if ! titer_check "$1"; then
         echo "titer: $1 was started from other unit files (or before their record), but the new binary refuses its configuration:" >&2
         echo "$out" | tail -n 6 | sed 's/^/  /' >&2
         echo "titer: once the cause is fixed, systemctl restart $1 starts the new binary with the unit's sandbox" >&2
@@ -108,5 +119,21 @@ if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
     for u in $(systemctl list-units --state=active --plain --no-legend 'titer@*.service' 2> /dev/null | cut -d' ' -f1); do
         titer_update "$u"
     done
+fi
+# the start of titer.service (dh_installsystemd --no-start: its snippet would start it unchecked), as that snippet
+# did: on installation and upgrade, through deb-systemd-invoke (a disabled unit is not started, nor checked); a running unit is
+# left to the upgrade above. A configuration the installed binary refuses (titer -t as the unit's user) leaves the
+# unit stopped, with the reason and the way on: a start would fail and systemd would start it again and again
+# (Restart=always), as after a switch to a titer built with fewer features than its titer.conf needs
+if { [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; } \
+        && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] && ! systemctl is-active -q titer.service 2> /dev/null; then
+    systemctl --system daemon-reload > /dev/null 2>&1 || true
+    if ! systemctl is-enabled -q titer.service 2> /dev/null || titer_check titer.service; then
+        deb-systemd-invoke start titer.service > /dev/null || true
+    else
+        echo "titer: titer.service not started: the installed titer refuses its configuration:" >&2
+        echo "$out" | tail -n 6 | sed 's/^/  /' >&2
+        echo "titer: titer.conf is to be changed to what this titer takes (titer -t as titer's user checks it); then systemctl start titer.service" >&2
+    fi
 fi
 exit 0

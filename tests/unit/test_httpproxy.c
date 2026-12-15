@@ -275,6 +275,7 @@ static void users_timing(void)
     volatile bool sink = false;
     /* one CPU for the whole measurement: on a CPU with fast and slow cores a batch moved between them
      * differs by a quarter and more, whatever the code does */
+#ifdef __linux__
     cpu_set_t was, one;
     bool pinned = sched_getaffinity(0, sizeof was, &was) == 0 && sched_getcpu() >= 0;
     if (pinned) {
@@ -282,6 +283,7 @@ static void users_timing(void)
         CPU_SET(sched_getcpu(), &one);
         pinned = sched_setaffinity(0, sizeof one, &one) == 0;
     }
+#endif
     /* up to three whole measurements: a machine busy with other work (parallel package builds) can still spread
      * one by more than the bound; a comparison whose time depends on the input exceeds it in every one
      * */
@@ -315,8 +317,10 @@ static void users_timing(void)
         }
         med_ratio = hi * 1000 / (lo ? lo : 1);
     }
+#ifdef __linux__
     if (pinned)
         sched_setaffinity(0, sizeof was, &was);
+#endif
     CHECK(!sink);
     if (med_ratio > RATIO_MAX || getenv("TITER_TEST_TIMING_SHOW"))
         fprintf(stderr, "px_users_check: slowest/fastest median of the cases %llu/1000; medians (ns per %d calls): "

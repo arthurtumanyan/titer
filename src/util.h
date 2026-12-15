@@ -10,7 +10,20 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/socket.h>
+
+/* n bytes from the kernel's random source (getrandom(2) on Linux, arc4random_buf(3) on OpenBSD and the
+ * other BSDs); false when none could be had. */
+bool random_bytes(void *p, size_t n);
+
+/* strcpy(3) for a destination already known to hold s and its NUL; returns d. (OpenBSD's linker warns at
+ * every program that calls strcpy.) */
+static inline char *str_copy(char *d, const char *s)
+{
+    size_t n = strlen(s) + 1;
+    return memcpy(d, s, n);
+}
 
 /* Unsigned decimal or 0x-hex integer in [0, max]. */
 bool parse_uint(const char *s, uint64_t max, uint64_t *out);

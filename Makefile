@@ -2,14 +2,21 @@
 # Copyright (c) 2026 Arthur Tumanyan
 # titer build. Default build links only libc. The gate targets are described in docs/DEVELOPER.md.
 
-# the recipes are bash's (pipefail, PIPESTATUS, substitutions)
-SHELL := /bin/bash
+# the test and release recipes are bash's (pipefail, PIPESTATUS, substitutions); building titer needs only sh
+# (OpenBSD: bash is a package, /usr/local/bin/bash)
+SHELL := $(or $(wildcard /bin/bash),$(wildcard /usr/local/bin/bash),/bin/sh)
+# the system titer is built for: Linux, or OpenBSD (docs/INSTALL.md)
+UNAME_S ?= $(shell uname -s)
 
 CC       ?= cc
 CFLAGS   ?= -O2 -g
 PREFIX   ?= /usr/local
 SBINDIR  ?= $(PREFIX)/sbin
+ifeq ($(UNAME_S),OpenBSD)
+MANDIR   ?= $(PREFIX)/man
+else
 MANDIR   ?= $(PREFIX)/share/man
+endif
 SYSCONFDIR ?= /etc
 DOCDIR   ?= $(PREFIX)/share/doc/titer
 UNITDIR  ?= $(PREFIX)/lib/systemd/system
@@ -22,7 +29,13 @@ WARN     := -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Wmissing-prot
 THREADS  := -pthread
 CPPFLAGS += -D_GNU_SOURCE -Isrc
 # Hardening is on by default; distributions may pass their own flags on top.
+ifeq ($(UNAME_S),OpenBSD)
+# OpenBSD's clang has no -fstack-clash-protection (the kernel's guard pages and W^X take its place) and its
+# C library no _FORTIFY_SOURCE
+HARDEN   ?= -fstack-protector-strong -fPIE
+else
 HARDEN   ?= -fstack-protector-strong -fstack-clash-protection -fPIE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
+endif
 HARDEN_LD ?= -pie -Wl,-z,relro,-z,now,-z,noexecstack
 WERROR   ?=
 # Targets without lock-free 8-byte atomics (32-bit mips, for example) get them from libatomic, the
@@ -48,8 +61,16 @@ endif
 FULL_FEATURES := ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers \
                  upgrade dns quic firewall
 PRESET_forward := httpproxy headers lists via
+# Linux-only features: OpenBSD builds without them (full there means the others), and refuses them by name
+LINUX_FEATURES := upgrade quic firewall
+ifeq ($(UNAME_S),OpenBSD)
+  SYS_FEATURES := $(filter-out $(LINUX_FEATURES),$(FULL_FEATURES))
+  $(if $(filter $(LINUX_FEATURES),$(FEATURES)),$(error feature(s) $(filter $(LINUX_FEATURES),$(FEATURES)) are Linux-only))
+else
+  SYS_FEATURES := $(FULL_FEATURES)
+endif
 FEATURES ?= full
-override FEATURES := $(foreach f,$(FEATURES),$(if $(filter full,$(f)),$(FULL_FEATURES),$(if $(filter forward,$(f)),$(PRESET_forward),$(if $(filter minimal,$(f)),,$(f)))))
+override FEATURES := $(foreach f,$(FEATURES),$(if $(filter full,$(f)),$(SYS_FEATURES),$(if $(filter forward,$(f)),$(PRESET_forward),$(if $(filter minimal,$(f)),,$(f)))))
 FEAT_ON  := $(filter $(FEATURES),$(FULL_FEATURES))
 # the features left out (the CLI and documentation tests need none of them missing)
 FEAT_OFF := $(filter-out $(FEAT_ON),$(FULL_FEATURES))
@@ -88,8 +109,14 @@ TEST_LDFLAGS ?=
 FEAT_STAMP := $(OBJDIR)/features.$(subst $(space),-,$(or $(strip $(FEAT_ON)),none))
 CPPFLAGS += $(FEAT_DEFS)
 
+# the system calls of each system: seccomp-bpf on Linux, pledge(2) on OpenBSD (titer.conf(5) seccomp)
+ifeq ($(UNAME_S),OpenBSD)
+  SYS_OUT := src/seccomp.c
+else
+  SYS_OUT := src/pledge.c
+endif
 # sort: a file shared by two features (sha256.c: ja4 and quic) is built once
-SRC      := $(sort $(filter-out $(FEAT_FILES),$(wildcard src/*.c) $(wildcard src/vendor/*.c)) \
+SRC      := $(sort $(filter-out $(FEAT_FILES) $(SYS_OUT),$(wildcard src/*.c) $(wildcard src/vendor/*.c)) \
             $(foreach f,$(FEAT_ON),$(files_$(f))) $(foreach f,$(FEAT_OFF),src/off/$(f).c))
 LIBSRC   := $(filter-out src/main.c,$(SRC))
 HDR      := $(wildcard src/*.h) $(wildcard src/vendor/*.h)
@@ -116,11 +143,17 @@ needs_test_dns_thread := dns
 needs_test_quic       := quic
 needs_test_quicrelay  := quic
 needs_test_fwlog      := firewall
-needs_test_oom        := $(FULL_FEATURES)
+needs_test_journal_json := firewall
+needs_test_oom        := $(SYS_FEATURES)
 needs_test_rules      := $(FULL_FEATURES)
 needs_test_config     := $(FULL_FEATURES)
 TESTS_ALL := $(patsubst tests/unit/%.c,%,$(wildcard tests/unit/test_*.c))
+# tests of Linux interfaces (seccomp-bpf, Landlock, epoll, eventfd, capabilities, namespaces): Linux only
+LINUX_TESTS := test_seccomp test_landlock test_dns_thread test_priv test_util
 TESTS    := $(foreach t,$(TESTS_ALL),$(if $(filter-out $(FEAT_ON),$(needs_$(t))),,$(t)))
+ifeq ($(UNAME_S),OpenBSD)
+  TESTS  := $(filter-out $(LINUX_TESTS),$(TESTS))
+endif
 SANFLAGS := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 
 all: titer
@@ -613,6 +646,21 @@ install-systemd:
 	sed -e 's,/usr/sbin/titer,$(SBINDIR)/titer,g' -e 's,/etc/titer/,$(SYSCONFDIR)/titer/,g' packaging/systemd/titer-system@.service > '$(DESTDIR)$(UNITDIR)/titer-system@.service'
 	chmod 644 $(DESTDIR)$(UNITDIR)/titer.service '$(DESTDIR)$(UNITDIR)/titer@.service' $(DESTDIR)$(UNITDIR)/titer-system.service '$(DESTDIR)$(UNITDIR)/titer-system@.service'
 
+# OpenBSD (docs/INSTALL.md "OpenBSD"): titer, titerctl and the manual pages, the rc.d(8) script, and titer.conf
+# with its sockets in /var/run/titer and the user _titer (an existing titer.conf or rules.conf is kept)
+install-openbsd: titer
+	install -d -m 755 $(DESTDIR)$(SBINDIR) $(DESTDIR)$(MANDIR)/man5 $(DESTDIR)$(MANDIR)/man8 \
+	  $(DESTDIR)$(SYSCONFDIR)/rc.d $(DESTDIR)$(SYSCONFDIR)/titer
+	install -m 755 titer $(DESTDIR)$(SBINDIR)/titer
+	ln -sf titer $(DESTDIR)$(SBINDIR)/titerctl
+	install -m 644 man/titer.8 man/titerctl.8 $(DESTDIR)$(MANDIR)/man8/
+	install -m 644 man/titer.conf.5 $(DESTDIR)$(MANDIR)/man5/
+	sed 's,/usr/local/sbin/titer,$(SBINDIR)/titer,g' packaging/openbsd/titer.rc > $(DESTDIR)$(SYSCONFDIR)/rc.d/titer
+	chmod 555 $(DESTDIR)$(SYSCONFDIR)/rc.d/titer
+	test -e $(DESTDIR)$(SYSCONFDIR)/titer/titer.conf || { sed 's,/run/titer/,/var/run/titer/,g' packaging/etc/titer.conf; \
+	  printf '\n# the user titer switches to once its listeners are open\nuser _titer\n# titer'"'"'s own messages (rc.d puts it in the background)\nerror_log syslog\n'; } > $(DESTDIR)$(SYSCONFDIR)/titer/titer.conf
+	test -e $(DESTDIR)$(SYSCONFDIR)/titer/rules.conf || install -m 644 packaging/etc/rules.conf $(DESTDIR)$(SYSCONFDIR)/titer/rules.conf
+
 # the OpenRC script and its settings (Alpine; docs/INSTALL.md "Alpine")
 install-openrc:
 	install -D -m 755 packaging/openrc/titer.initd $(DESTDIR)$(SYSCONFDIR)/init.d/titer
@@ -800,4 +848,4 @@ test-unit-restart:
 clean:
 	rm -rf build titer
 
-.PHONY: gate servers-images integ-servers integ-handbook monitoring-tools integ-dashboard integ-cloud integ-kube integ-proxyproto-servers integ-units integ-dhcp integ-messages monitoring-password monitoring-up monitoring-down all features-matrix features-labs sizes sizes-measure cross cross-glibc check-min test-bins test check integ integ-quick integ-balance integ-sources integ-main integ-admin integ-headers integ-proxy integ-dns integ-quic integ-faults integ-hardening integ-upgrade integ-systemd asan tsan valgrind test-only clean-test mutate static install install-systemd install-openrc install-monitoring install-monitoring-systemd install-monitoring-openrc install-examples list-examples config-tarball install-config install-doc install-licences install-package dist rpm deb apk container container-test docker-test openwrt openwrt-test clean
+.PHONY: gate servers-images integ-servers integ-handbook monitoring-tools integ-dashboard integ-cloud integ-kube integ-proxyproto-servers integ-units integ-dhcp integ-messages monitoring-password monitoring-up monitoring-down all features-matrix features-labs sizes sizes-measure cross cross-glibc check-min test-bins test check integ integ-quick integ-balance integ-sources integ-main integ-admin integ-headers integ-proxy integ-dns integ-quic integ-faults integ-hardening integ-upgrade integ-systemd asan tsan valgrind test-only clean-test mutate static install install-systemd install-openbsd install-openrc install-monitoring install-monitoring-systemd install-monitoring-openrc install-examples list-examples config-tarball install-config install-doc install-licences install-package dist rpm deb apk container container-test docker-test openwrt openwrt-test clean

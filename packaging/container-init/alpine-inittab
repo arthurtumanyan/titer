@@ -1,0 +1,8 @@
+# /etc/inittab of Alpine for a privileged test container: the stock file without its getty lines. A privileged
+# container sees the host's /dev/tty1../dev/tty63; a getty there takes the host's virtual terminal and ends the
+# graphical session on it (packaging/container-init/README).
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown

@@ -83,6 +83,10 @@ static void on_upgrade(int sig)
 /* Each connection needs up to 6 descriptors (2 sockets, 2 pipes), each quic flow 2 (max_connections
  * of them besides the connections), dns listeners one per forwarded query and TCP client; each worker
  * keeps up to PROXY_PIPE_POOL empty pipes (2 descriptors each) for its next connections. */
+/* OpenBSD: pledge(2) is in effect (titer.conf(5) seccomp). setrlimit(2) needs the "proc" promise, which titer
+ * does not keep: a reload leaves the open-file limit as the start set it and only warns. */
+static bool g_pledged;
+
 static void raise_fd_limit(const config *c)
 {
     struct rlimit rl;
@@ -98,6 +102,8 @@ static void raise_fd_limit(const config *c)
     rlim_t need = (rlim_t)c->max_connections * (quic ? 8 : 6) + (dns ? DNS_PENDING + DNS_TCP_CLIENTS : 0) +
                   workers * PROXY_PIPE_POOL * 2 + 64;
     rlim_t want = need + 960;
+    if (g_pledged)
+        want = rl.rlim_cur;
     if (want > rl.rlim_max) {
         /* started as root (OpenWrt's procd, a container's titer as root): the hard limit raised too, before the user
          * switch; otherwise (EPERM) up to the hard limit the service manager set (LimitNOFILE= of titer.service) */
@@ -131,6 +137,12 @@ static void on_config(const config *c)
         landlock_explain(err, sizeof err);
         log_warn("%s; the access log stays in the file open until now", err);
     }
+}
+
+static bool bundle_sandbox(const config *c)
+{
+    (void)c;
+    return true;
 }
 
 int main(int argc, char **argv)
@@ -307,9 +319,12 @@ int main(int argc, char **argv)
 #endif
     bool dropped = admin_open(&cfg, err, sizeof err);
     upgrade_close_rest();                               /* what the previous titer handed over and is not used */
-    dropped = dropped && priv_drop(&cfg, now, err, sizeof err) &&
+    dropped = dropped && priv_drop(&cfg, now, err, sizeof err) && bundle_sandbox(&cfg) &&
               landlock_apply(cfg.landlock, &cfg, conf_path, upgrade_inherited(), err, sizeof err) &&
               seccomp_apply(cfg.seccomp, upgrade_inherited(), err, sizeof err);
+#ifdef __OpenBSD__
+    g_pledged = dropped && cfg.seccomp != SC_NO;
+#endif
     rules_release(now);
     if (!dropped || !events_start(&cfg, err, sizeof err) || !dns_start(err, sizeof err) ||
         !quic_start(err, sizeof err)) {

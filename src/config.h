@@ -206,6 +206,11 @@ void config_keepalive(int fd, int fam, const config *c);
  * use (live_fixed_keep); nothing to do without a dns listener. */
 bool config_dns_upstreams(config *c, const char *origin, const char *resolv_conf, char *err, size_t errlen);
 
+/* A "*:PORT" listener on a system whose IPv6 sockets never take IPv4 (OpenBSD has no IPv4-mapped
+ * addresses): true, with the listener for its second socket, 0.0.0.0:PORT, in *v4. Elsewhere false: one
+ * socket takes both. */
+bool listener_v4_twin(const listener_cfg *l, listener_cfg *v4);
+
 /* Read a whole text file, at most max bytes; NUL bytes are an error. Caller frees. */
 char *read_text_file(const char *path, size_t max, char *err, size_t errlen);
 /* The same from an open descriptor of a regular file (path only names it in err); fd is closed. */

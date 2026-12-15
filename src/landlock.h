@@ -42,6 +42,12 @@ typedef struct {
  * to each in out; the count, at most max. A path too long for a rule is left out. */
 size_t landlock_rules(const config *c, const char *conf_path, const char *exe, ll_rule *out, size_t max);
 
+/* Rules of the same path made one, their access joined, in the order of their first rule; the count left.
+ * Landlock adds up the rules of a path, unveil(2) replaces a path's permissions with the last call's: so
+ * titer.conf's directory, also the access log's, pid file's and admin socket's, kept only "c" and a reload
+ * could not read titer.conf. */
+size_t landlock_merge(ll_rule *r, size_t n);
+
 /* The files name resolution reads in /etc (NULL-terminated). One that is a link out of /etc
  * (Ubuntu: /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf) gets the directory it
  * links to, read only. Replaced by the unit test. */

@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 
 #include "clientaddr.h"
 #include "priv.h"
@@ -62,7 +61,7 @@ bool clientaddr_init(const config *c, char *err, size_t errlen)
             snprintf(err, errlen, "client_address hash: %s: expected 32 hex digits (16 random bytes)", c->client_key);
             return false;
         }
-    } else if (c->client_address == CA_HASH && getrandom(key, sizeof key, 0) != (ssize_t)sizeof key) {
+    } else if (c->client_address == CA_HASH && !random_bytes(key, sizeof key)) {
         snprintf(err, errlen, "client_address hash: no random key: %s", strerror(errno));
         return false;
     }
@@ -72,7 +71,7 @@ bool clientaddr_init(const config *c, char *err, size_t errlen)
     if (c->log_user == LU_HASH) {
         if (c->client_address == CA_HASH)
             memcpy(g_user_key, key, sizeof key);
-        else if (getrandom(g_user_key, sizeof g_user_key, 0) != (ssize_t)sizeof g_user_key) {
+        else if (!random_bytes(g_user_key, sizeof g_user_key)) {
             snprintf(err, errlen, "log_user hash: no random key: %s", strerror(errno));
             return false;
         }

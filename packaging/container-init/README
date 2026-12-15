@@ -1,0 +1,38 @@
+Files mounted into the privileged containers that boot an init (systemd, busybox init with OpenRC, procd) for
+the package and unit tests.
+
+A privileged container shares the host's devices and kernel settings: /dev/tty0../dev/tty63 and /dev/ttyS* are
+the host's terminals (seen in a privileged alpine:latest container), /sys and /proc/sys are writable. An init
+booted there can act on the host.
+
+Observed once (2026-12-14, the package removal test, a privileged debian:13 container booting systemd
+without -e container=docker): in the second its systemd started, the host's kernel logged "fbcon: Taking over
+console", Xorg failed with "VT_GETSTATE failed: Input/output error" and the graphical session ended; a
+systemd-sysctl of the container (PID 42) appeared in the host's kernel log. Which unit took the terminal was not
+isolated: the image enabled getty@tty1, and systemd-logind, systemd-vconsole-setup and PID 1 itself also open
+terminals. The other units masked here (sysctl, modules-load, udev, rfkill, pstore, TPM, EFI, binfmt) are masked
+because they write to /proc/sys, /sys or firmware, not because they were seen to do harm. Alpine's inittab runs
+a getty on tty1..tty6 and OpenWrt's a login on ttyS0, hvc0 and tty1; procd runs udevtrigger at boot, which
+writes to the uevent files of /sys.
+
+systemd-masks/  symlinks to /dev/null, mounted read-only at /etc/systemd/system.control (the unit directory of
+                the highest priority, so the masks hold over any unit an image enables); the container is also
+                started with -e container=docker, so that systemd runs as in a container:
+                    -e container=docker -v "$ROOT/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro"
+alpine-inittab  Alpine's /etc/inittab without its gettys:  -v "$ROOT/packaging/container-init/alpine-inittab:/etc/inittab:ro"
+openwrt-inittab OpenWrt's /etc/inittab without its console logins (ttyS0, hvc0, tty1), and noop in place of
+                udevtrigger, which procd runs at boot:
+                    -v "$ROOT/packaging/container-init/openwrt-inittab:/etc/inittab:ro"
+                    -v "$ROOT/packaging/container-init/noop:/sbin/udevtrigger:ro"
+
+A new privileged container that boots an init takes the same mounts. The host's /dev/null is not mounted over a
+terminal to disarm a getty: on 2026-12-15, with -v /dev/null:/dev/ttyN (N 1..6) in a privileged Alpine container
+whose inittab ran gettys there, writes of a user to the host's /dev/null were refused ("Permission denied") until
+it was made again (mknod -m 666 /dev/null c 1 3). That getty's change of its terminal's owner and mode reached the
+host's /dev/null through the bind mount is the likely cause, not checked.
+
+Checked on 2026-12-15 (each run with the host's active terminal read before and after, tty7 throughout): privileged
+boots with systemd-masks of titer-extraremoval:debian-13 and titer-unitcheck:debian-12, ubuntu-24.04,
+ubuntu-26.04, rockylinux-9, almalinux-9, almalinux-10 and fedora-latest: system running, no failed unit,
+getty@tty1, systemd-logind and systemd-sysctl masked. Not checked: a privileged boot of the stock Alpine and
+OpenWrt inittabs, so whether their gettys alone end the session is not known.

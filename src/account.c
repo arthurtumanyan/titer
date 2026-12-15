@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <time.h>
 
 #include "account.h"
@@ -84,7 +83,7 @@ bool account_init(uint32_t max, bool clients)
         g_t[t].max = max;
         atomic_store(&g_t[t].other.state, READY);
     }
-    if (getrandom(g_nkey, sizeof g_nkey, 0) != (ssize_t)sizeof g_nkey) {
+    if (!random_bytes(g_nkey, sizeof g_nkey)) {
         uint64_t t = now_ms() ^ (uint64_t)(uintptr_t)&g_nkey;      /* no entropy: still not known before the start */
         memcpy(g_nkey, &t, sizeof t);
     }
@@ -363,7 +362,7 @@ void account_bytes(const char *host, const char *client, uint64_t up, uint64_t d
 
 static void row_of(const table *t, const slot *s, acc_row *r)
 {
-    strcpy(r->key, key_of(t, s));
+    str_copy(r->key, key_of(t, s));
     r->conns = atomic_load_explicit(&s->conns, memory_order_relaxed);
     r->denied = atomic_load_explicit(&s->denied, memory_order_relaxed);
     r->up = atomic_load_explicit(&s->up, memory_order_relaxed);

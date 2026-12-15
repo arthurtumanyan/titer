@@ -7,11 +7,14 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#ifdef __GLIBC__
 #include <malloc.h>
+#endif
 #include <stdlib.h>
 #include <time.h>
 #include "t.h"
 #include "rules.h"
+#include "util.h"
 
 static char err[512];
 
@@ -280,12 +283,12 @@ static void dst_condition(void)
     set_dst(&f, "169.254.169.254");        CHECK_EQ(line_of(rs, &f), 2);
     set_dst(&f, "128.0.0.1");              CHECK_EQ(line_of(rs, &f), 5);
     set_dst(&f, "::2");                    CHECK_EQ(line_of(rs, &f), 5);
-    f.dst_state = DST_NONE;                CHECK_EQ(line_of(rs, &f), 5);   /* none: 'dst' rules do not match */
+    f.dst_state = DST_ABSENT;                CHECK_EQ(line_of(rs, &f), 5);   /* none: 'dst' rules do not match */
     CHECK(rules_match_dst(rs, &f, &need) == rules_get(rs, 4) && !need);
     /* 'dst' with other conditions: the address is needed only when they hold */
     f = F("b.com"); set_dst(&f, "10.1.2.3"); CHECK_EQ(line_of(rs, &f), 3);
     set_dst(&f, "11.1.2.3");               CHECK_EQ(line_of(rs, &f), 4);
-    f.dst_state = DST_NONE;                CHECK_EQ(line_of(rs, &f), 4);
+    f.dst_state = DST_ABSENT;                CHECK_EQ(line_of(rs, &f), 4);
     f = F("c.com"); set_dst(&f, "10.1.2.3"); CHECK_EQ(line_of(rs, &f), 5);
     /* the client address is not the destination */
     f = F("x.com"); inet_pton(AF_INET, "127.0.0.1", f.client); set_dst(&f, "8.8.8.8");
@@ -306,7 +309,7 @@ static void dst_condition(void)
     BAD("dst 10.0.0.0/8 dst 11.0.0.0/8 -> deny", "dst");
 
     facts_buf fb;
-    CHECK(facts_parse("host a.com", 0, &fb, err, sizeof err) && fb.f.dst_state == DST_NONE);
+    CHECK(facts_parse("host a.com", 0, &fb, err, sizeof err) && fb.f.dst_state == DST_ABSENT);
     CHECK(facts_parse("dst 10.1.2.3", 0, &fb, err, sizeof err) && fb.f.dst_state == DST_KNOWN &&
           fb.f.dst_family == AF_INET && fb.f.dst[0] == 10 && fb.f.dst[3] == 3);
     CHECK(facts_parse("dst 2001:db8::1", 0, &fb, err, sizeof err) && fb.f.dst_family == AF_INET6);
@@ -461,7 +464,7 @@ static void differential(void)
                 char name[64];
                 uint32_t k = rnd(10);
                 rand_name(name, 3);
-                if (k == 0) strcpy(pats[i][j], "*");
+                if (k == 0) str_copy(pats[i][j], "*");
                 else if (k < 4) snprintf(pats[i][j], 80, "*.%s", name);
                 else if (k < 6) snprintf(pats[i][j], 80, ".%s", name);
                 else snprintf(pats[i][j], 80, "%s", name);
@@ -614,13 +617,13 @@ static void limits(void)
     line[4095] = ' '; line[4096] = '\0';
     BAD(line, "longer than 4095");
     /* 64 words accepted, 65 refused */
-    strcpy(line, "*");
+    str_copy(line, "*");
     strcat(line, " ->");
     for (int i = 0; i < 31; i++) strcat(line, " log");       /* 'log' twice is an error, so use pairs below */
     rs = rules_parse(line, "t", err, sizeof err);
     CHECK(rs == NULL); CHECK(strstr(err, "given twice") != NULL);
     rules_free(rs);
-    strcpy(line, "client 10.0.0.0/8");
+    str_copy(line, "client 10.0.0.0/8");
     for (int i = 0; i < 30; i++) strcat(line, " time * 00:00-01:00");   /* 'time' twice: error once parsed */
     strcat(line, " -> allow");
     rs = rules_parse(line, "t", err, sizeof err);

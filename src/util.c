@@ -11,8 +11,31 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 
 #include "util.h"
+
+bool random_bytes(void *p, size_t n)
+{
+#ifdef __linux__
+    uint8_t *b = p;
+    while (n) {
+        ssize_t k = getrandom(b, n, 0);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return false;
+        b += k;
+        n -= (size_t)k;
+    }
+    return true;
+#else
+    arc4random_buf(p, n);
+    return true;
+#endif
+}
 
 bool parse_uint(const char *s, uint64_t max, uint64_t *out)
 {

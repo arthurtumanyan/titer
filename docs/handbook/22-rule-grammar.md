@@ -123,11 +123,11 @@ Connect to the destination from this local address. bind classifier asks the cla
 
 `dev IFNAME`
 
-Connect through this network interface (needs a route over it and CAP\_NET\_RAW).
+Connect through this network interface (needs a route over it and CAP\_NET\_RAW). Linux only: titer -t refuses it on OpenBSD.
 
 `mark N`
 
-The outgoing connection gets this firewall mark (decimal or 0x hex, up to 0xffffffff), for ip rule fwmark policy routing.
+The outgoing connection gets this firewall mark (decimal or 0x hex, up to 0xffffffff), for ip rule fwmark policy routing. Linux only: titer -t refuses it on OpenBSD (pf's route-to and a bind address take its place).
 
 `upstream HOST:PORT[@WEIGHT][, ...]`
 

@@ -17,9 +17,11 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIR=$(realpath "${1:-}" 2> /dev/null) && ls "$DIR"/titer_*.deb > /dev/null 2>&1 || { echo "usage: $0 DIR (with titer_*.deb)"; exit 2; }
 # the RPM scriptlet (packaging/titer.spec %postun) runs the same functions, not run here: held to the deb's text
-for fn in titer_unit_changed titer_restart titer_update; do
-    a=$(sed -n "/^$fn() {/,/^}/p" "$ROOT/debian/titer.postinst"); b=$(sed -n "/^$fn() {/,/^}/p" "$ROOT/packaging/titer.spec")
-    if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "ok   $fn: the same in debian/titer.postinst and packaging/titer.spec"
+# (titer_check is in the spec twice, in %posttrans and in %postun: each copy held to the deb's)
+for fn in titer_unit_changed titer_check titer_restart titer_update; do
+    a=$(sed -n "/^$fn() {/,/^}/p" "$ROOT/debian/titer.postinst"); n=$(grep -c "^$fn() {" "$ROOT/packaging/titer.spec")
+    b=$(sed -n "/^$fn() {/,/^}/p" "$ROOT/packaging/titer.spec"); c=$a; i=1; while [ $i -lt "$n" ]; do c=$(printf '%s\n%s' "$c" "$a"); i=$((i + 1)); done
+    if [ -n "$a" ] && [ "$n" -ge 1 ] && [ "$c" = "$b" ]; then echo "ok   $fn: the same in debian/titer.postinst and packaging/titer.spec ($n)"
     else echo "FAIL $fn differs between debian/titer.postinst and packaging/titer.spec"; exit 1; fi
 done
 command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1 || exit 77
@@ -100,9 +102,8 @@ check "+u3: the instance (its own configuration valid) restarted with the new un
 echo "fails=$fails"
 EOS
 docker run -d --name $name --label titer-test --privileged --cgroupns=private --network none --memory 1g --memory-swap 1g \
-    --pids-limit 1024 --tmpfs /run --tmpfs /run/lock --tmpfs /tmp -v /dev/null:/etc/systemd/system/systemd-binfmt.service:ro \
-    -v /dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.automount:ro \
-    -v /dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.mount:ro -v "$T":/t:ro \
+    --pids-limit 1024 --tmpfs /run --tmpfs /run/lock --tmpfs /tmp -e container=docker \
+    -v "$ROOT/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro" -v "$T":/t:ro \
     --entrypoint /lib/systemd/systemd $IMG > /dev/null || { echo "FAIL: the container with systemd did not start"; exit 1; }
 i=0
 until st=$(docker exec $name systemctl is-system-running 2> /dev/null); [ "$st" = running ] || [ "$st" = degraded ]; do

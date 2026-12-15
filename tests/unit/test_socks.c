@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include "t.h"
 #include "socks.h"
+#include "util.h"
 
 #define B(...) (const uint8_t[]){ __VA_ARGS__ }, sizeof((const uint8_t[]){ __VA_ARGS__ })
 
@@ -51,9 +52,9 @@ static void login(void)
     CHECK(sk_login(B(1, 0), u, p) == SK_BAD);                         /* known as soon as it is there */
     CHECK(sk_login(B(1, 1, 'a', 0), u, p) == SK_BAD);                 /* empty password */
     /* a NUL inside, or longer than any user: consumed, and cannot match */
-    strcpy(u, "x"); strcpy(p, "y");
+    str_copy(u, "x"); str_copy(p, "y");
     CHECK(sk_login(B(1, 3, 'b', 0, 'b', 1, 'p'), u, p) == 7 && !u[0] && !p[0]);
-    strcpy(u, "x"); strcpy(p, "y");
+    str_copy(u, "x"); str_copy(p, "y");
     CHECK(sk_login(B(1, 1, 'a', 2, 'p', 0), u, p) == 6 && !u[0] && !p[0]);
     uint8_t l[3 + 255 + 1] = { 1, 63 };
     memset(l + 2, 'u', 63);

@@ -296,12 +296,40 @@ static int upgraded(void)
         return 12;
     if (!seccomp_apply(SC_YES, true, err, sizeof err) || filters() != 2)    /* stricter: added */
         return 13;
-    if (strcmp(getenv("TITER_SECCOMP"), "yes"))
+    if (strncmp(getenv("TITER_SECCOMP"), "yes:", 4))
         return 14;
     if (!seccomp_apply(SC_YES, false, err, sizeof err) || filters() != 3)   /* not from an upgrade: added */
         return 15;
     syscall(__NR_unshare, 0);
     return 16;
+}
+
+/* a binary upgrade from a titer whose filter is another binary's (another version or build: another identity in
+ * TITER_SECCOMP) is refused, since that filter stays and would end this process at a call it does not allow; the
+ * same identity, and the mode alone that a titer before the identity sets, are taken */
+static int other_filter(void)
+{
+    if (!seccomp_apply(SC_YES, false, err, sizeof err) || filters() != 1)
+        return 10;
+    const char *v = getenv("TITER_SECCOMP");
+    if (!v || strncmp(v, "yes:", 4) || strlen(v) != 20 || strspn(v + 4, "0123456789abcdef") != 16)
+        return 11;
+    char mine[32], other[32];
+    snprintf(mine, sizeof mine, "%s", v);
+    if (!seccomp_apply(SC_YES, true, err, sizeof err) || filters() != 1)            /* the same binary: kept */
+        return 12;
+    snprintf(other, sizeof other, "yes:%016llx", strtoull(mine + 4, NULL, 16) ^ 1);
+    setenv("TITER_SECCOMP", other, 1);
+    err[0] = '\0';
+    if (seccomp_apply(SC_YES, true, err, sizeof err) || !strstr(err, "is not this binary's") || filters() != 1)
+        return 13;
+    err[0] = '\0';
+    if (seccomp_apply(SC_NO, true, err, sizeof err) || !strstr(err, "is not this binary's"))  /* weaker: refused too */
+        return 14;
+    setenv("TITER_SECCOMP", "yes", 1);              /* the form of a titer before the identity: taken as before */
+    if (!seccomp_apply(SC_YES, true, err, sizeof err) || filters() != 1)
+        return 15;
+    return 0;
 }
 
 /* filters pile up until the kernel's limit (32768 instructions on a path): then the install
@@ -532,6 +560,10 @@ int main(void)
     CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS);
     CHECK(strstr(out, "seccomp no: the filter of the titer before the binary upgrade (seccomp log) stays") != NULL);
     CHECK_EQ(count(out, "stays until a restart"), 1);        /* only for the weaker mode, not the same one */
+    st = child(other_filter, out, sizeof out);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st))
+        fprintf(stderr, "other_filter: status %d: %s", st, out);
     st = child(refused_in_thread, out, sizeof out);
     CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS);
     snprintf(want, sizeof want, "titer: seccomp: system call %d is not allowed", __NR_unshare);

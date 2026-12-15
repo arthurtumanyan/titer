@@ -45,7 +45,10 @@ version 3 only (LICENSE).
 Summary:        Prometheus and Grafana for titer, started on request
 License:        AGPL-3.0-only
 BuildArch:      noarch
-Requires:       titer
+# a weak dependency: titer-monitoring holds no titer on the machine (the removal of the package that provides titer
+# takes neither titer-monitoring with it nor brings another titer in); Prometheus keeps its target, down until a titer
+# runs again
+Recommends:     titer
 Recommends:     prometheus
 Recommends:     grafana
 %{?systemd_requires}
@@ -146,14 +149,25 @@ titer_unit_changed() {
     f=$(systemctl show -p FragmentPath -p DropInPaths --value "$1" 2> /dev/null) || return 0
     [ "$(cat "/run/titer-unit/$1" 2> /dev/null)" != "$(systemctl show -p InvocationID --value "$1") $(cat $f | sha256sum)" ]
 }
-# the restart in place of the binary upgrade, after the new binary has checked the unit's configuration as the unit's
-# user (its ExecStart= with -t): a configuration the new version refuses keeps the running titer (status 1: the
-# binary upgrade is tried, which refuses it alike and prints why)
-titer_restart() {
+# the unit's configuration checked by the installed binary as the unit's user (its ExecStart= with -t, the
+# configuration file a drop-in names included): status 1 and the refusal in out when it is refused; 0 when it is
+# taken or cannot be checked (no ExecStart= or User= known, no runuser). The command line is split by set, not by a
+# parameter expansion with a percent sign: the RPM's copy of this text goes through rpm's macro expansion, which halves a doubled one
+titer_check() {
+    out=
     cmd=$(systemctl show -p ExecStart --value "$1" 2> /dev/null | sed -n 's/.*argv\[\]=\([^;]*\) ;.*/\1/p' | head -n 1)
     user=$(systemctl show -p User --value "$1" 2> /dev/null)
-    if [ -n "$cmd" ] && [ -n "$user" ] && command -v runuser > /dev/null 2>&1 &&
-            ! out=$(runuser -u "$user" -- ${cmd%% *} -t ${cmd#* } 2>&1); then
+    [ -n "$cmd" ] && [ -n "$user" ] && command -v runuser > /dev/null 2>&1 || return 0
+    set -- $cmd
+    bin=$1
+    shift
+    out=$(runuser -u "$user" -- "$bin" -t "$@" 2>&1)
+}
+# the restart in place of the binary upgrade, after the new binary has checked the unit's configuration as the unit's
+# user (titer_check): a configuration the new version refuses keeps the running titer (status 1: the binary upgrade
+# is tried, which refuses it alike and prints why)
+titer_restart() {
+    if ! titer_check "$1"; then
         echo "titer: $1 was started from other unit files (or before their record), but the new binary refuses its configuration:" >&2
         echo "$out" | tail -n 6 | sed 's/^/  /' >&2
         echo "titer: once the cause is fixed, systemctl restart $1 starts the new binary with the unit's sandbox" >&2

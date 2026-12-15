@@ -12,6 +12,7 @@
 #include "metrics.h"
 #include "sbuf.h"
 #include "t.h"
+#include "util.h"
 
 static void names(void)
 {
@@ -34,8 +35,7 @@ static void watch_errors(void)
     pend p = { .kind = K_UP };
     lsock l = { .kind = K_UDP };
     /* g_ep is -1: epoll_ctl fails (EBADF), as it does without memory or watches */
-    bool r3 = ep_set(0, &l, EPOLLIN, EPOLL_CTL_ADD), r1 = ep_set(0, &c, EPOLLIN, EPOLL_CTL_ADD),
-         r2 = ep_set(0, &p, EPOLLIN, EPOLL_CTL_ADD);
+    bool r3 = ep_set(0, &l, EVQ_IN, EP_ADD), r1 = ep_set(0, &c, EVQ_IN, EP_ADD), r2 = ep_set(0, &p, EVQ_IN, EP_ADD);
     fflush(stderr);
     dup2(keep, 2);
     close(keep);
@@ -55,7 +55,7 @@ static void watch_errors(void)
     config_defaults(&cfg);
     cfg.n_listeners = 1;
     cfg.listeners[0].mode = LM_DNS;
-    strcpy(cfg.listeners[0].name, "d");
+    str_copy(cfg.listeners[0].name, "d");
     g_c = &cfg;
     sbuf m;
     sbuf_init(&m, (size_t)4 << 20);
@@ -100,7 +100,7 @@ static void clients(void)
     c->out = malloc(4);
     memcpy(c->out, "abcd", 4);
     c->olen = 4;
-    client_io(c, EPOLLOUT);
+    client_io(c, EVQ_OUT);
     CHECK(g_clients == NULL && g_dead_clients == c);
     free_dead();
 }
@@ -157,9 +157,12 @@ static void start(void)
     atomic_store(&g_stop, false);
     atomic_store(&g_drain, false);
     g_drained = false;
-    g_ep = epoll_create1(EPOLL_CLOEXEC);
-    g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    CHECK(g_ep >= 0 && g_wake >= 0 && ep_set(g_wake, &wk, EPOLLIN, EPOLL_CTL_ADD));
+    int fd[2];
+    g_ep = evq_open();
+    CHECK(g_ep >= 0 && evq_wake_open(fd) == 0);
+    g_wake_r = fd[0];
+    g_wake = fd[1];
+    CHECK(ep_set(g_wake_r, &wk, EVQ_IN, EP_ADD));
 }
 
 static void threads(void)

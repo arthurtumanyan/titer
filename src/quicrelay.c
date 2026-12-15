@@ -675,7 +675,7 @@ static void hello_facts(const flow *f, const tls_hello *th, conn_facts *fs, char
     else if (f->ddst.ss_family)
         facts_set_dst(fs, &f->ddst);
     else
-        fs->dst_state = DST_NONE;               /* unknown once a name is read, below */
+        fs->dst_state = DST_ABSENT;             /* unknown once a name is read, below */
     host[0] = '\0';
     if (!th)
         return;
@@ -894,7 +894,7 @@ static void resolved(flow *f, res_job *j)
         } else {
             log_info("cannot resolve %s: %s", j->host, j->err ? gai_strerror(j->err) : "no address");
             memset(&f->dst, 0, sizeof f->dst);
-            h->f.dst_state = DST_NONE;
+            h->f.dst_state = DST_ABSENT;
         }
         free(j);
         const rule_t *r = f->rs ? rules_match(f->rs, &h->f) : NULL;

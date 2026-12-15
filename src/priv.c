@@ -7,12 +7,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+
 #include <linux/capability.h>
+#endif
 
 #include "feature.h"
 #include "log.h"
@@ -24,6 +27,7 @@ static bool fail(char *err, size_t errlen, const char *what, const char *user)
     return false;
 }
 
+#ifdef __linux__
 static int caps_get(struct __user_cap_data_struct d[2])
 {
     struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
@@ -46,6 +50,15 @@ bool priv_has_cap(int cap)
     return caps_get(d) == 0 && (d[cap / 32].effective >> (cap % 32) & 1);
 }
 
+#else
+/* No capabilities here (OpenBSD): root has them all, another user none. */
+bool priv_has_cap(int cap)
+{
+    (void)cap;
+    return geteuid() == 0;
+}
+#endif
+
 bool priv_check(const config *c, char *err, size_t errlen)
 {
     if (!c->user[0])
@@ -66,6 +79,7 @@ bool priv_check(const config *c, char *err, size_t errlen)
     return true;
 }
 
+#ifdef __linux__
 static uint64_t caps_needed(const config *c, const ruleset *rs)
 {
     uint64_t m = 0;
@@ -185,6 +199,95 @@ bool priv_drop(const config *c, const ruleset *rs, char *err, size_t errlen)
              keep & 1ULL << CAP_NET_RAW ? ", keeping CAP_NET_RAW" : "");
     return true;
 }
+#else
+/* The admin socket titer bound at path, handed to uid:gid. One bound as uid already (admin.c bind_as_user, in a
+ * directory uid may write) is left as it is. Without O_PATH a socket cannot be opened: its name is
+ * changed (AT_SYMLINK_NOFOLLOW) in its directory, and only where no one but root or titer may change that
+ * directory, so that no other file can take the name between the check and the change. False with errno:
+ * EPERM for such a directory, ESTALE when path is not that socket any more. */
+static bool hand_socket(const char *path, uid_t uid, gid_t gid)
+{
+    char dir[CFG_PATH_MAX];
+    const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
+    snprintf(dir, sizeof dir, "%.*s", slash ? (slash == path ? 1 : (int)(slash - path)) : 1, slash ? path : ".");
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0)
+        return false;
+    struct stat d, st;
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == uid &&
+        st.st_gid == gid) {
+        close(dfd);
+        return true;
+    }
+    bool ok = fstat(dfd, &d) == 0;
+    if (ok && ((d.st_uid != 0 && d.st_uid != geteuid()) || (d.st_mode & (S_IWGRP | S_IWOTH)))) {
+        errno = EPERM;
+        ok = false;
+    }
+    ok = ok && fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (ok && (!S_ISSOCK(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid())) {
+        errno = ESTALE;
+        ok = false;
+    }
+    ok = ok && fchownat(dfd, name, uid, gid, AT_SYMLINK_NOFOLLOW) == 0;
+    int e = errno;
+    close(dfd);
+    errno = e;
+    return ok;
+}
+
+/* The switch without capabilities (OpenBSD): the user keeps no privilege. keep_client_ip binds to the client's
+ * address (SO_BINDANY), which only root may do; such a configuration keeps root, restricted by pledge and
+ * unveil. */
+bool priv_drop(const config *c, const ruleset *rs, char *err, size_t errlen)
+{
+    (void)rs;
+    const struct passwd *pw = c->user[0] ? getpwnam(c->user) : NULL;
+    if (c->user[0] && !pw)
+        return priv_check(c, err, errlen);
+    if (!pw || geteuid() == pw->pw_uid) {       /* no user, already that user (root as root) */
+        if (pw)
+            log_info("running as user %s (uid %u, gid %u), started as that user: nothing to switch", c->user,
+                     (unsigned)pw->pw_uid, (unsigned)getegid());
+        return true;
+    }
+    for (uint32_t i = 0; i < c->n_listeners; i++)
+        if (c->listeners[i].keep_client_ip) {
+            snprintf(err, errlen, "user %s: keep_client_ip binds to the client's address (SO_BINDANY), which only "
+                     "root may do here: leave 'user' out (pledge and unveil restrict titer as root too)", c->user);
+            return false;
+        }
+    uid_t uid = pw->pw_uid;
+    gid_t gid = pw->pw_gid;
+    if (c->admin_unix[0] && !hand_socket(c->admin_unix, uid, gid)) {
+        if (errno == ESTALE) {
+            snprintf(err, errlen, "user %s: cannot hand the admin socket over: %s is not the socket titer made "
+                     "(a link or another file took its place)", c->user, c->admin_unix);
+            return false;
+        }
+        if (errno == EPERM) {
+            snprintf(err, errlen, "user %s: cannot hand the admin socket over: users other than root may change "
+                     "the directory of %s; put the socket in a directory of root's (/var/run) or of %s alone "
+                     "(/var/run/titer of rc.d)", c->user, c->admin_unix, c->user);
+            return false;
+        }
+        return fail(err, errlen, "cannot hand the admin socket over", c->user);
+    }
+    if (initgroups(c->user, gid) != 0)
+        return fail(err, errlen, "cannot set its groups", c->user);
+    if (setresgid(gid, gid, gid) != 0)
+        return fail(err, errlen, "cannot switch the group", c->user);
+    if (setresuid(uid, uid, uid) != 0)
+        return fail(err, errlen, "cannot switch to it", c->user);
+    errno = EPERM;
+    if (setuid(0) == 0 || (gid != 0 && setgid(0) == 0)) {
+        snprintf(err, errlen, "user %s: titer could switch back to root after switching to it", c->user);
+        return false;
+    }
+    log_info("running as user %s (uid %u, gid %u)", c->user, (unsigned)uid, (unsigned)gid);
+    return true;
+}
+#endif
 
 static char g_default_user[64];
 

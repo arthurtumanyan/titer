@@ -9,12 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
-#include <sys/inotify.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "evq.h"
 #include "feature.h"
 #include "fetch.h"
 #include "landlock.h"
@@ -23,6 +23,14 @@
 #include "priv.h"
 #include "proxy.h"
 #include "sources.h"
+#include "util.h"
+
+#ifdef TITER_KQUEUE
+#include <sys/types.h>
+#include <sys/event.h>
+#else
+#include <sys/inotify.h>
+#endif
 
 /* ---- network sources: the last good copy of each ---------------------------- */
 typedef struct {
@@ -437,8 +445,13 @@ static bool refresh_net(const config *c)
 
 /* ---- the control thread -------------------------------------------------- */
 typedef struct {
-    int  wd;                          /* inotify watch of the file's directory */
+    int  wd;                          /* inotify: the watch of the file's directory; kqueue: that directory, open */
     char name[NAME_MAX + 1];          /* the file's name in it; "" = any file (a list directory) */
+#ifdef TITER_KQUEUE
+    int  fd;                          /* the file itself, open, for writes in place (-1: none) */
+    struct stat sig;                  /* the file as last seen: a change of the directory that leaves it
+                                       * alike is another file's */
+#endif
 } watch;
 
 static const config *g_c;             /* a version from live.h; changed only by this thread, under
@@ -455,8 +468,10 @@ static char g_ans[1024];
 static const char *g_req_why = "titerctl reload";   /* the reason the waited reload logs (a string constant) */
 static pthread_t g_th;
 static bool g_running;
-static int g_ev = -1, g_in = -1;      /* eventfd: 1 = reload, 2^32 = stop; inotify */
-static int g_stopfd = -1;             /* eventfd, written by sources_stop: ends a fetch that is under way */
+static int g_ev = -1, g_ev_r = -1;    /* wake-up (written, waited on): g_reload_req or g_stop is set */
+static int g_in = -1;                 /* inotify, or the kqueue of the watched files (kqueue(2) EVFILT_VNODE) */
+static int g_stop_w = -1, g_stop_r = -1;   /* written by sources_stop: ends a fetch that is under way */
+static atomic_bool g_reload_req;      /* SIGHUP or titerctl reload */
 static atomic_bool g_stop;
 /* a file, and for a symbolic link the names its target goes through (watch_file) */
 #define WATCH_LINKS 4
@@ -682,10 +697,10 @@ int sources_reload_wait(const char *why, char *err, size_t errlen)
         snprintf(err, errlen, "titer is stopping");
         return 0;
     }
-    uint64_t me = ++g_req, one = 1;
+    uint64_t me = ++g_req;
     g_req_why = why;
-    ssize_t r = write(g_ev, &one, sizeof one);
-    (void)r;
+    atomic_store(&g_reload_req, true);
+    evq_wake(g_ev);
     struct timespec end;
     clock_gettime(CLOCK_MONOTONIC, &end);
     end.tv_sec += SOURCES_RELOAD_WAIT_MS / 1000;
@@ -738,7 +753,7 @@ bool sources_overlay_add(const char *line, char *err, size_t errlen)
     char *t = n < OVERLAY_MAX ? malloc(ol + strlen(line) + 2) : NULL;
     if (t) {
         memcpy(t, g_overlay ? g_overlay : "", ol);
-        strcpy(t + ol, line);
+        str_copy(t + ol, line);
         strcat(t + ol, "\n");
     }
     if (!t) {
@@ -910,6 +925,92 @@ void sources_rules_show(sbuf *out)
     rules_release(rs);
 }
 
+#ifdef TITER_KQUEUE
+/* kqueue watches descriptors, not names: a directory's (NOTE_WRITE: an entry added, removed or renamed) and
+ * the file's own (written in place). A change of the directory is the file's when the file it names differs
+ * from the one last seen (sig_differs). Writes are seen while they happen, not when the file is closed: the
+ * settling time (SOURCES_SETTLE_MS) waits for the writer to finish. */
+#ifndef NOTE_REVOKE
+#define NOTE_REVOKE 0
+#endif
+#ifdef NOTE_TRUNCATE
+#define FILE_NOTES (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE | NOTE_TRUNCATE)
+#else
+#define FILE_NOTES (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)
+#endif
+#define DIR_NOTES (NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)
+
+static bool vnode_add(int fd, uint32_t notes, uint32_t i)
+{
+    struct kevent k;
+    EV_SET(&k, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, notes, 0, (void *)(uintptr_t)i);
+    return kevent(g_in, &k, 1, NULL, 0, NULL) == 0;
+}
+
+/* The file of watch w open again (after a rename over it, or once it exists), and its signature taken. */
+static void watch_reopen(watch *w, uint32_t i)
+{
+    if (w->fd >= 0)
+        close(w->fd);                       /* (its filter goes with it) */
+    w->fd = -1;
+    memset(&w->sig, 0, sizeof w->sig);
+    if (!w->name[0] || fstatat(w->wd, w->name, &w->sig, 0) != 0)
+        return;
+    if (S_ISREG(w->sig.st_mode) && (w->fd = openat(w->wd, w->name, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) >= 0 &&
+        !vnode_add(w->fd, FILE_NOTES, i)) {
+        close(w->fd);
+        w->fd = -1;
+    }
+}
+
+static bool sig_differs(const watch *w)
+{
+    struct stat sb;
+    if (fstatat(w->wd, w->name, &sb, 0) != 0)
+        return w->sig.st_ino != 0;          /* gone (or still missing) */
+    return sb.st_ino != w->sig.st_ino || sb.st_dev != w->sig.st_dev || sb.st_size != w->sig.st_size ||
+           sb.st_mtim.tv_sec != w->sig.st_mtim.tv_sec || sb.st_mtim.tv_nsec != w->sig.st_mtim.tv_nsec ||
+           sb.st_ctim.tv_sec != w->sig.st_ctim.tv_sec || sb.st_ctim.tv_nsec != w->sig.st_ctim.tv_nsec;
+}
+
+/* Watch the directory dir for changes to name ("" = any visible file in it: those are watched one by one as
+ * well, for writes in place). */
+static void watch_dir(const char *dir, const char *name)
+{
+    if (g_nw == sizeof g_w / sizeof g_w[0]) {
+        log_warn("watching files: too many watched names; changes of %s/%s are seen on SIGHUP only", dir, name);
+        return;
+    }
+    watch *w = &g_w[g_nw];
+    w->wd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (w->wd < 0 || !vnode_add(w->wd, DIR_NOTES, g_nw)) {
+        log_warn("watching files: cannot watch %s: %s; changes there are seen on SIGHUP only", dir, strerror(errno));
+        if (w->wd >= 0)
+            close(w->wd);
+        return;
+    }
+    snprintf(w->name, sizeof w->name, "%s", name);
+    w->fd = -1;
+    watch_reopen(w, g_nw);
+    g_nw++;
+    if (name[0])
+        return;
+    int dfd = dup(w->wd);
+    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
+    if (!d) {
+        if (dfd >= 0)
+            close(dfd);
+        return;
+    }
+    rewinddir(d);
+    for (struct dirent *e; (e = readdir(d));) {
+        size_t n = strlen(e->d_name);
+        if (n && e->d_name[0] != '.' && e->d_name[n - 1] != '~')
+            watch_dir(dir, e->d_name);
+    }
+    closedir(d);
+}
+#else
 /* Watch the directory dir for changes to name ("" = any visible file in it). */
 static void watch_dir(const char *dir, const char *name)
 {
@@ -928,6 +1029,7 @@ static void watch_dir(const char *dir, const char *name)
     snprintf(g_w[g_nw].name, sizeof g_w[g_nw].name, "%s", name);
     g_nw++;
 }
+#endif
 
 /* A file is watched through its directory: an editor that writes a new file and renames it
  * over the old one leaves a watch on the file itself looking at the deleted copy. A symbolic link
@@ -944,7 +1046,7 @@ static void watch_file_at(const char *path, int depth)
         memcpy(dir, path, dl);
         dir[dl] = '\0';
     } else {
-        strcpy(dir, ".");
+        str_copy(dir, ".");
     }
     watch_dir(dir, slash ? slash + 1 : path);
     char t[CFG_PATH_MAX], next[CFG_PATH_MAX];
@@ -992,6 +1094,61 @@ static void add_watches(void)
     }
 }
 
+#ifdef TITER_KQUEUE
+/* The watches set again after a reload: the new ones opened before the old ones are closed (closing a
+ * descriptor removes its filter and the events it has queued; an event that names an index whose watch has
+ * changed meanwhile is told apart by its descriptor). */
+static void rewatch(void)
+{
+    int old[2 * (sizeof g_w / sizeof g_w[0])];
+    uint32_t nold = 0;
+    for (uint32_t i = 0; i < g_nw; i++) {
+        old[nold++] = g_w[i].wd;
+        if (g_w[i].fd >= 0)
+            old[nold++] = g_w[i].fd;
+    }
+    g_nw = 0;
+    add_watches();
+    for (uint32_t i = 0; i < nold; i++)
+        close(old[i]);
+}
+
+static void unwatch_all(void)
+{
+    for (uint32_t i = 0; i < g_nw; i++) {
+        close(g_w[i].wd);
+        if (g_w[i].fd >= 0)
+            close(g_w[i].fd);
+    }
+    g_nw = 0;
+}
+
+/* The queued events of the watched files: did one of the rule or list files change? */
+static bool watch_events(void)
+{
+    bool hit = false;
+    struct kevent kv[64];
+    struct timespec zero = { 0, 0 };
+    int n;
+    while ((n = kevent(g_in, NULL, 0, kv, 64, &zero)) > 0)
+        for (int k = 0; k < n; k++) {
+            uint32_t i = (uint32_t)(uintptr_t)kv[k].udata;
+            if (kv[k].filter != EVFILT_VNODE || i >= g_nw)
+                continue;
+            watch *w = &g_w[i];
+            int fd = (int)kv[k].ident;
+            if (fd == w->fd) {                  /* the file itself */
+                hit = true;
+                if (kv[k].fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE))
+                    watch_reopen(w, i);         /* the name may have another file now */
+            } else if (fd == w->wd && (!w->name[0] || sig_differs(w))) {
+                hit = true;
+                watch_reopen(w, i);
+            }
+        }
+    return hit;
+}
+#else
 /* The watches set again after a reload: the new ones added before the old ones are removed. A directory watched
  * before and after keeps its watch descriptor (inotify_add_watch on the same directory returns it), so a change
  * already queued for it (a rule file replaced while the reload ran) is still read and acted on; a
@@ -1015,6 +1172,8 @@ static void rewatch(void)
     }
 }
 
+static void unwatch_all(void) { g_nw = 0; }
+
 /* Did this batch of events touch one of the rule or list files? */
 static bool relevant(const char *buf, ssize_t len)
 {
@@ -1031,6 +1190,18 @@ static bool relevant(const char *buf, ssize_t len)
     }
     return hit;
 }
+
+/* The queued events of the watched directories: did one of the rule or list files change? */
+static bool watch_events(void)
+{
+    char buf[16384] __attribute__((aligned(__alignof__(struct inotify_event))));
+    ssize_t n;
+    bool changed = false;
+    while ((n = read(g_in, buf, sizeof buf)) > 0)
+        changed = relevant(buf, n) || changed;
+    return changed;
+}
+#endif
 
 /* ---- Redis: SUBSCRIBE to the reload channel, one connection per server ------- */
 #define MAX_SUBS 16
@@ -1181,7 +1352,7 @@ static void *sources_main(void *arg)
 {
     (void)arg;
     thread_signals();
-    fetch_cancel_fd(g_stopfd);
+    fetch_cancel_fd(g_stop_r);
     uint64_t first = 0, due = 0;              /* a change is pending since first, rebuild at due */
     bool net = has_net();
     uint64_t next_poll = net ? mono_ms() + g_c->source_interval_ms : 0;
@@ -1192,7 +1363,7 @@ static void *sources_main(void *arg)
                 sub_open(&g_sub[i]);
         struct pollfd pf[2 + MAX_SUBS];
         uint32_t nf = 0, sidx[MAX_SUBS];
-        pf[nf++] = (struct pollfd){ .fd = g_ev, .events = POLLIN };
+        pf[nf++] = (struct pollfd){ .fd = g_ev_r, .events = POLLIN };
         pf[nf++] = (struct pollfd){ .fd = g_in, .events = POLLIN };     /* -1 is ignored by poll */
         uint32_t ns = 0;
         for (uint32_t i = 0; i < g_nsub; i++)
@@ -1213,10 +1384,10 @@ static void *sources_main(void *arg)
         now = mono_ms();
         bool changed = false;
         if (pf[0].revents & POLLIN) {
-            uint64_t v = 0;
-            if (read(g_ev, &v, sizeof v) == sizeof v && v >= (1ULL << 32))
-                break;                        /* stop */
-            if (v) {                          /* SIGHUP or titerctl reload */
+            evq_wake_drain(g_ev_r);
+            if (atomic_load(&g_stop))
+                break;
+            if (atomic_exchange(&g_reload_req, false)) {     /* SIGHUP or titerctl reload */
                 pthread_mutex_lock(&g_req_lock);
                 uint64_t asked = g_req;
                 bool ctl = asked > g_done;
@@ -1239,12 +1410,8 @@ static void *sources_main(void *arg)
                 continue;
             }
         }
-        if (g_in >= 0 && (pf[1].revents & POLLIN)) {
-            char buf[16384] __attribute__((aligned(__alignof__(struct inotify_event))));
-            ssize_t n;
-            while ((n = read(g_in, buf, sizeof buf)) > 0)
-                changed = relevant(buf, n) || changed;
-        }
+        if (g_in >= 0 && (pf[1].revents & POLLIN))
+            changed = watch_events();
         for (uint32_t j = 0; j < ns; j++)
             if (pf[2 + j].revents && sub_read(&g_sub[sidx[j]]))
                 changed = true;
@@ -1296,6 +1463,13 @@ static void *sources_main(void *arg)
     return NULL;
 }
 
+static void close_wakes(void)
+{
+    evq_wake_close((int[2]){ g_ev_r, g_ev });
+    evq_wake_close((int[2]){ g_stop_r, g_stop_w });
+    g_ev = g_ev_r = g_stop_r = g_stop_w = -1;
+}
+
 bool sources_start(const config *c, const char *conf_path, bool (*check)(const ruleset *, char *, size_t),
                    void (*apply)(const config *))
 {
@@ -1306,17 +1480,25 @@ bool sources_start(const config *c, const char *conf_path, bool (*check)(const r
     atomic_store(&g_stop, false);
     static pthread_once_t cv_once = PTHREAD_ONCE_INIT;
     pthread_once(&cv_once, req_cv_init);
-    if ((g_ev = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0 ||
-        (g_stopfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) {
-        if (g_ev >= 0)
-            close(g_ev);
-        g_ev = -1;
+    int ev[2], st[2] = { -1, -1 };
+    if (evq_wake_open(ev) != 0 || evq_wake_open(st) != 0) {
+        evq_wake_close(ev);
         live_release(g_c);
         g_c = NULL;
         return false;
     }
+    g_ev_r = ev[0];
+    g_ev = ev[1];
+    g_stop_r = st[0];
+    g_stop_w = st[1];
+    atomic_store(&g_reload_req, false);
+#ifdef TITER_KQUEUE
+    if ((g_in = evq_open()) < 0)
+        log_warn("kqueue: %s; rule files are reloaded on SIGHUP only", strerror(errno));
+#else
     if ((g_in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
         log_warn("inotify: %s; rule files are reloaded on SIGHUP only", strerror(errno));
+#endif
     add_watches();
     add_subs();
     pthread_mutex_lock(&g_req_lock);
@@ -1324,10 +1506,8 @@ bool sources_start(const config *c, const char *conf_path, bool (*check)(const r
     pthread_mutex_unlock(&g_req_lock);
     if (pthread_create(&g_th, NULL, sources_main, NULL) != 0) {
         g_running = false;
-        close(g_ev);
-        g_ev = -1;
-        close(g_stopfd);
-        g_stopfd = -1;
+        close_wakes();
+        unwatch_all();
         if (g_in >= 0)
             close(g_in);
         g_in = -1;
@@ -1340,10 +1520,9 @@ bool sources_start(const config *c, const char *conf_path, bool (*check)(const r
 
 void sources_reload(void)
 {
-    uint64_t one = 1;
     if (g_ev >= 0) {
-        ssize_t r = write(g_ev, &one, sizeof one);
-        (void)r;
+        atomic_store(&g_reload_req, true);
+        evq_wake(g_ev);
     }
 }
 
@@ -1352,10 +1531,8 @@ void sources_stopping(void)
     if (!g_running)
         return;
     atomic_store(&g_stop, true);                /* a reload under way is not applied */
-    uint64_t one = 1;
-    ssize_t r = write(g_stopfd, &one, sizeof one);   /* its fetch ends now: a titerctl reload waiting for it gets
-                                                        its answer, and admin_stop does not wait for that */
-    (void)r;
+    evq_wake(g_stop_w);                         /* its fetch ends now: a titerctl reload waiting for it gets
+                                                   its answer, and admin_stop does not wait for that */
 }
 
 void sources_stop(void)
@@ -1363,19 +1540,14 @@ void sources_stop(void)
     if (!g_running)
         return;
     atomic_store(&g_stop, true);
-    uint64_t stop = 1ULL << 32, one = 1;
-    ssize_t r = write(g_ev, &stop, sizeof stop);
-    r = write(g_stopfd, &one, sizeof one);       /* a fetch under way (a slow server) ends now */
-    (void)r;
+    evq_wake(g_ev);
+    evq_wake(g_stop_w);                         /* a fetch under way (a slow server) ends now */
     pthread_join(g_th, NULL);
-    close(g_ev);
-    g_ev = -1;
-    close(g_stopfd);
-    g_stopfd = -1;
+    close_wakes();
+    unwatch_all();
     if (g_in >= 0)
         close(g_in);
     g_in = -1;
-    g_nw = 0;
     pthread_mutex_lock(&g_req_lock);
     g_running = false;
     pthread_mutex_unlock(&g_req_lock);

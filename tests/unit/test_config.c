@@ -16,6 +16,13 @@
 #include "hostset.h"
 #include "rules.h"
 
+/* the per-socket keepalive options are Linux's; OpenBSD has system-wide ones only (sysctl net.inet.tcp) */
+#if defined(TCP_KEEPIDLE) && defined(TCP_USER_TIMEOUT)
+#define CHECK_TCPOPT(fd, opt, v) CHECK_EQ(sockopt(fd, IPPROTO_TCP, opt), v)
+#else
+#define CHECK_TCPOPT(fd, opt, v) ((void)(fd))
+#endif
+
 static config c;
 static char err[512];
 
@@ -873,27 +880,27 @@ static void keepalive(void)
     CHECK(OK(L "keepalive 2s 1s 3\n"));
     config_keepalive(fd, AF_INET, &c);
     CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
-    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE), 2);
-    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL), 1);
-    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT), 3);
+    CHECK_TCPOPT(fd, TCP_KEEPIDLE, 2);
+    CHECK_TCPOPT(fd, TCP_KEEPINTVL, 1);
+    CHECK_TCPOPT(fd, TCP_KEEPCNT, 3);
     /* no TCP_USER_TIMEOUT: it would end a receiver that keeps its window closed and answers the window probes
      *; the relay's keepalive check covers a peer gone with data waiting */
-    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+    CHECK_TCPOPT(fd, TCP_USER_TIMEOUT, 0);
     close(fd);
     fd = socket(AF_INET6, SOCK_STREAM, 0);
     if (fd >= 0) {                                   /* a kernel without IPv6 has no such socket */
         CHECK(OK(L "keepalive 32767s 32767s 127\n"));
         config_keepalive(fd, AF_INET6, &c);
         CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
-        CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT), 127);
-        CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+        CHECK_TCPOPT(fd, TCP_KEEPCNT, 127);
+        CHECK_TCPOPT(fd, TCP_USER_TIMEOUT, 0);
         close(fd);
     }
     fd = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(OK(L "keepalive off\n"));
     config_keepalive(fd, AF_INET, &c);
     CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 0);             /* off: nothing set */
-    CHECK_EQ(sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
+    CHECK_TCPOPT(fd, TCP_USER_TIMEOUT, 0);
     close(fd);
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     CHECK(OK(L "keepalive 2s 1s 3\n"));

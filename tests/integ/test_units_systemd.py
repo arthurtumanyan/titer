@@ -61,7 +61,7 @@ NAME = f"titer-units-{os.getpid()}"
 
 def boot(name, image, prep):
     sh("docker", "run", "-d", "--memory=4g", "--memory-swap=4g", "--pids-limit=2048", "--name", name, "--privileged", "--cgroupns=private", "--tmpfs", "/run:size=256m", "--tmpfs",
-       "/run/lock:size=16m", "--tmpfs", "/tmp:size=512m", "-e", "container=docker", "-v", f"{W}:/w:ro", image, "sh", "-c", prep)
+       "/run/lock:size=16m", "--tmpfs", "/tmp:size=512m", "-e", "container=docker", "-v", f"{ROOT}/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro", "-v", f"{W}:/w:ro", image, "sh", "-c", prep)
     end = time.time() + 300
     while time.time() < end:
         r = sh("docker", "exec", name, "sh", "-c", 'test "$(cat /proc/1/comm)" = systemd && s=$(systemctl '

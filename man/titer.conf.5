@@ -359,6 +359,14 @@ listeners.
 and
 .BR quic )
 connects to the destination from the client's own address, so that the server sees the real client.
+On OpenBSD a
+.B tproxy
+listener is an ordinary socket that a pf
+.B divert\-to
+rule sends connections to, and
+.B keep_client_ip
+binds with SO_BINDANY, which only root may set: titer refuses it together with
+.BR user .
 .B elite
 (not on
 .B dns
@@ -459,6 +467,10 @@ and
 titer sets no_new_privs and cuts its capability bounding set down to the capabilities it keeps (all those it
 holds when it does not switch), so that no program it starts, the new process of a binary upgrade included,
 gains a capability from file capabilities or a set-user-ID bit.
+On OpenBSD there are no capabilities to keep: the user switch is setresgid and setresuid alone, and
+.B keep_client_ip
+cannot be used with
+.BR user .
 Everything later runs as the user: rule files, lists and the key file of
 .B client_address hash
 are read with its rights when they are reloaded, a reload that brings a
@@ -466,7 +478,9 @@ are read with its rights when they are reloaded, a reload that brings a
 rule while titer has no CAP_NET_ADMIN is refused, and the pid file and the
 .B admin_socket
 (handed over to the user on the socket's own descriptor; when a link or another file has taken the
-socket's place by then, the start is refused) are removed at the stop only when the user may remove them.
+socket's place by then, the start is refused; on OpenBSD, which cannot open a socket's descriptor, it is
+bound as the user when the user may write its directory, as /var/run/titer of the rc.d script, and else
+handed over by name only in a directory that only root may change) are removed at the stop only when the user may remove them.
 The files titer opens as root before the switch
 .RB ( access_log
 and
@@ -516,6 +530,17 @@ or from
 to
 .B log
 applies after a restart.
+A titer whose filter in mode
+.B yes
+is not the one this binary makes (another version or build, with other system calls) is not taken over: the
+new titer ends before it serves, the running one goes on, and a restart starts the new binary (the filter
+before would end the new process at the first call it does not allow).
+On OpenBSD titer calls pledge(2) instead, at the same point, with the promises
+.IR "stdio rpath wpath cpath inet dns unix" ;
+.B log
+adds
+.IR error ,
+so that a refused call fails with ENOSYS and the kernel logs it instead of ending titer.
 .TP
 .BR landlock " yes|no"
 Landlock file system rules, set after the
@@ -563,6 +588,13 @@ A binary upgrade cannot lift them: the new titer adds its own for its titer.conf
 (until the kernel's limit of 16 nested rule sets; then the inherited ones stay), and a switch to
 .B no
 applies after a restart.
+On OpenBSD the same paths with the same permissions are passed to unveil(2) (paths that do not exist and paths
+titer's user may not reach, such as another user's directory, are left out, as under Landlock, and the Linux-only ones such as /proc and /sys are not named), then unveil is locked; a path outside
+fails with ENOENT.
+The unix sockets titer sends to (classifier and events unix: sinks) are unveiled with "w", which connect(2) and
+sendto(2) need there.
+A titer that runs as root (keep_client_ip, or no user) is given /etc/resolv.conf, /etc/hosts, /etc/services,
+/etc/protocols, /etc/localtime, /etc/pwd.db and /etc/group instead of the whole /etc directory.
 .TP
 .BR workers " auto|" \fIN\fR
 Worker threads (1\-1024). Default
@@ -646,6 +678,12 @@ plus two
 .IR INTERVAL s.
 TCP_USER_TIMEOUT is not set: since Linux 5.11 it also ends a receiver that keeps its window closed that long
 although it answers the window probes.
+On OpenBSD only SO_KEEPALIVE is set: the system has no per-socket times (sysctl
+.I net.inet.tcp.keepidle
+and
+.I net.inet.tcp.keepintvl
+hold for every socket), and its TCP_INFO gives an unprivileged process no count of unacknowledged data, so the
+check of a relayed connection with data waiting is not made there.
 .I IDLE
 and
 .I INTERVAL
@@ -2047,11 +2085,21 @@ uses the default route.
 .BI dev " IFNAME"
 Connect through this network interface (needs a route over it and
 .BR CAP_NET_RAW ).
+Linux only:
+.B titer \-t
+refuses it on OpenBSD.
 .TP
 .BI mark " N"
 The outgoing connection gets this firewall mark (decimal or 0x hex, up to 0xffffffff), for
 .B ip rule fwmark
 policy routing.
+Linux only:
+.B titer \-t
+refuses it on OpenBSD (pf's
+.B route\-to
+and a
+.B bind
+address take its place).
 .TP
 .BI upstream " HOST:PORT" [@ WEIGHT "][, ...]"
 Connect here instead of the original destination. IPv6 addresses in brackets. A

@@ -227,11 +227,53 @@ static const char *mode_name(int mode) { return mode == SC_LOG ? "log" : mode ==
 /* how much a mode refuses: no < log < yes */
 static int strength(const char *name) { return !name ? 0 : !strcmp(name, "yes") ? 2 : !strcmp(name, "log"); }
 
+/* the identity of a filter program: FNV-1a 64 of its instructions, 16 hex digits in id */
+static void prog_id(const struct sock_filter *f, size_t n, char id[17])
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t w[2] = { (uint32_t)f[i].code | (uint32_t)f[i].jt << 16 | (uint32_t)f[i].jf << 24, f[i].k };
+        for (size_t b = 0; b < 8; b++) {
+            h ^= (uint8_t)(w[b / 4] >> (8 * (b % 4)));
+            h *= 1099511628211ULL;
+        }
+    }
+    snprintf(id, 17, "%016llx", (unsigned long long)h);
+}
+
 bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen)
 {
     if (!inherited)
         unsetenv("TITER_SECCOMP");                  /* only a titer before an upgrade sets it */
-    const char *had = inherited && prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 2 ? getenv("TITER_SECCOMP") : NULL;
+    const char *env = inherited && prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 2 ? getenv("TITER_SECCOMP") : NULL;
+    /* "MODE:ID" (MODE alone from a titer before the identity was added) */
+    char had_mode[8] = "";
+    const char *had = NULL, *had_id = NULL;
+    if (env) {
+        const char *colon = strchr(env, ':');
+        size_t ml = colon ? (size_t)(colon - env) : strlen(env);
+        if (ml < sizeof had_mode) {
+            memcpy(had_mode, env, ml);
+            had_mode[ml] = '\0';
+            had = had_mode;
+            had_id = colon ? colon + 1 : NULL;
+        }
+    }
+    struct sock_filter f[N_CALLS + 6 + 2 * X32 + SC_CLONE + SC_IOCTL];
+    char id[17];
+    /* a filter that ends the process stays with every process it starts: one that allows other calls than this
+     * binary's (another version or build, or other filter settings) would end this process at the first
+     * call it does not allow, so this binary does not take over */
+    if (had && !strcmp(had, "yes") && had_id && SC_ARCH) {
+        size_t n = seccomp_build(SC_YES, f, sizeof f / sizeof f[0]);
+        prog_id(f, n, id);
+        if (n && strcmp(had_id, id)) {
+            snprintf(err, errlen, "seccomp: the system call filter of the titer before the binary upgrade is not "
+                     "this binary's (another version or build) and cannot be lifted; this binary does not take "
+                     "over: a restart starts it (titer.conf(5) seccomp)");
+            return false;
+        }
+    }
     int want = mode == SC_YES ? 2 : mode == SC_LOG;
     if (strength(had) > want)
         log_warn("seccomp %s: the filter of the titer before the binary upgrade (seccomp %s) stays until a restart",
@@ -251,7 +293,6 @@ bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen)
         snprintf(err, errlen, "seccomp log: this kernel cannot log refused system calls (Linux 4.14 or later)");
         return false;
     }
-    struct sock_filter f[N_CALLS + 6 + 2 * X32 + SC_CLONE + SC_IOCTL];
     struct sock_fprog prog = { .len = (unsigned short)seccomp_build(mode, f, sizeof f / sizeof f[0]), .filter = f };
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -263,7 +304,10 @@ bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen)
         snprintf(err, errlen, "seccomp: cannot install the system call filter: %s", strerror(errno));
         return false;
     }
-    setenv("TITER_SECCOMP", mode_name(mode), 1);    /* for a binary upgrade */
+    char val[8 + sizeof id];                        /* for a binary upgrade: the mode and the filter's identity */
+    prog_id(f, prog.len, id);
+    snprintf(val, sizeof val, "%s:%s", mode_name(mode), id);
+    setenv("TITER_SECCOMP", val, 1);
     log_info("seccomp: system call filter in place (seccomp %s, %u instructions)", mode_name(mode), prog.len);
     return true;
 }

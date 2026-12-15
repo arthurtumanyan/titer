@@ -247,8 +247,8 @@ src/sources.c:sources_main:ge->gt | if (g_sub[i].fd >= 0) { | fd 0 is stdin, nev
 src/sources.c:sources_main:lt->le | if (next_poll && (!wake || next_poll < wake)) | only for next_poll == wake: the same value either way
 src/sources.c:sources_main:lt->le@2 | if (g_sub[i].fd < 0 && (!wake || g_sub[i].retry_at < wake)) | only for retry_at == wake: the same value either way
 src/sources.c:sources_main:gt->ge | int timeout = wake ? (wake > now ? (int)(wake - now) : 0) : -1; | wake == now gives a timeout of 0 either way
-src/sources.c:sources_main:ge->gt | if (g_in >= 0 && (pf[1].revents & POLLIN)) { | fd 0 is stdin, never the inotify descriptor
-src/sources.c:sources_main:and->or | if (g_in >= 0 && (pf[1].revents & POLLIN)) { | differs only without inotify (g_in -1): read(-1) fails with EBADF and nothing is read
+src/sources.c:sources_main:ge->gt | if (g_in >= 0 && (pf[1].revents & POLLIN)) | fd 0 is stdin, never the inotify descriptor
+src/sources.c:sources_main:and->or | if (g_in >= 0 && (pf[1].revents & POLLIN)) | differs only without inotify (g_in -1): read(-1) fails with EBADF and nothing is read
 src/sources.c:sources_main:gt->ge | while ((n = read(g_in, buf, sizeof buf)) > 0) | a non-blocking inotify read returns events or -1 (EAGAIN), never 0
 src/sources.c:sources_main:ge->gt | if (due && now >= due) { | 1 ms later: poll() wakes again when it is due
 src/sources.c:sources_main:ge->gt | } else if (next_poll && now >= next_poll) { | 1 ms later: poll() wakes again when it is due
@@ -280,7 +280,6 @@ src/admin.c:ctl_main:ne->eq | if (poll(pf, 2, -1) < 0 && errno != EINTR) | the t
 src/admin.c:ctl_main:ge->gt | if (fd >= 0) { | fd 0 is stdin, never a new descriptor
 src/admin.c:open_unix:lt->le | if ((g_unix = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0) { | fd 0 is stdin, never a new descriptor
 src/admin.c:open_tcp:ge->gt | if (g_tcp >= 0) | fd 0 is stdin, never a new descriptor
-src/admin.c:admin_start:lt->le | if ((g_ev = eventfd(0, EFD_CLOEXEC)) < 0) | fd 0 is stdin, never a new descriptor
 src/admin.c:admin_start:lt->le | if (g_tcp < 0 && g_unix < 0) | fd 0 is stdin, never a new descriptor
 src/admin.c:admin_start:lt->le@2 | if (g_tcp < 0 && g_unix < 0) | fd 0 is stdin, never a new descriptor
 src/admin.c:open_unix:ge->gt | if (strlen(path) >= sizeof a.sun_path) { | the configuration refuses admin_socket paths of 108 bytes and more
@@ -450,7 +449,6 @@ src/http_host.c:http_via_collect:lt->le | if (hl < 4) | a head of 4 bytes is the
 src/http_host.c:http_via_collect:lt->le | for (p = p ? p + 2 : end; p < end;) { | at p == end the field search finds the final CRLF at once: no field, the loop ends
 src/proxy.c:via_loop:true->false | return true; | not observable without allocation failures in the running proxy
 src/http_host.c:http_via_collect:lt->le | while (v < ve && (*v == ' ' || *v == '\t')) | ve is the CR that ends the field, still inside the head: CR is no space, so the loop stops there
-src/proxy.c:proxy_listen:ne->eq | if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) | the fallback also makes a name of titer- and 8 hex digits; which source the bits came from is not observable
 src/admin.c:serve:lt->le | write_all(fd, no, sizeof no - 1, n < 0 ? mono_ms() + ADMIN_TIMEOUT_MS : deadline); | n == 0: the peer closed before the deadline, so both deadlines are in the future and the refusal is written the same
 src/clientaddr.c:clientaddr_init:false->true:3 | return false; | not reachable: getrandom() with flags 0 blocks until the pool is ready and never fails or returns short for 16 bytes
 src/clientaddr.c:mask:gt->ge | for (unsigned i = 0; i < len; i++, bits = bits > 8 ? bits - 8 : 0) | bits == 8 gives 0 either way
@@ -530,8 +528,8 @@ src/admin.c:unix_at:or->and | if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &v, 
 src/log.c:same_file:ge->gt | return fl >= 0 && (fl & O_APPEND) && fstat(fd, &a) == 0 && S_ISREG(a.st_mode) && stat(arg, &b) == 0 && | an open descriptor's flags with O_APPEND are never 0
 src/proxy.c:listener_add:ge->gt | if (k >= g_nw ? r % g_nw == i : r == i % k) { | at k == workers both give worker i the socket r == i
 src/proxy.c:listener_add:lt->le | .shared = k < g_nw }; | at k == workers each socket is in one epoll set: EPOLLEXCLUSIVE there changes nothing
-src/proxy.c:proxy_listen:ge->gt | m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 1; | at k == workers both give 1
-src/proxy.c:proxy_listen:-1->-0 | m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 1; | m only sizes the calloc: the mutant gives room for one socket more at most
+src/proxy.c:proxy_listen:ge->gt | m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 2;     /* (2: room for an IPv4 twin) */ | at k == workers both give 1
+src/proxy.c:proxy_listen:-1->-0 | m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 2;     /* (2: room for an IPv4 twin) */ | m only sizes the calloc: the mutant gives room for one socket more at most
 src/proxy.c:proxy_run:gt->ge | uint64_t t = next ? (next > now ? next - now : 0) : UINT64_MAX; | at next == now both give 0
 src/proxy.c:proxy_run:lt->le | if (left && left < t) | at left == t both give the same timeout
 src/proxy.c:proxy_run:gt->ge | poll(p, 2, t > INT_MAX ? (t == UINT64_MAX ? -1 : INT_MAX) : (int)t); | at t == INT_MAX both give INT_MAX
@@ -629,8 +627,8 @@ src/dns.c:query:and->or | if (at.ss_family == AF_INET && ((const struct sockaddr
 src/dns.c:query:and->or | } else if (at.ss_family == AF_INET6 && !IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)&at)->sin6_addr)) { | the address is always known (IP_PKTINFO or IPV6_PKTINFO on UDP, getsockname on TCP): the fallback to the listener's address never runs
 src/dns.c:udp_read:lt->le | for (int i = 0; i < 64; i++) { | only how many datagrams are read in a row before epoll is asked again; the rest are read after
 src/dns.c:udp_read:lt->le | if (n < 0) | an empty datagram (n 0): the original drops it as too short, the mutant stops this round; epoll reports the socket again for the rest
-src/dns.c:udp_read:and->or | if (cm->cmsg_level == SOL_IP && cm->cmsg_type == IP_PKTINFO) { | only IP_PKTINFO and IPV6_PKTINFO messages are asked for: no other message has either the level or the type
-src/dns.c:udp_read:and->or | } else if (cm->cmsg_level == SOL_IPV6 && cm->cmsg_type == IPV6_PKTINFO) { | only IP_PKTINFO and IPV6_PKTINFO messages are asked for: no other message has either the level or the type
+src/dns.c:udp_read:and->or | if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == V4_DST) { | only the IPv4 destination message and IPV6_PKTINFO messages are asked for: no other message has either the level or the type
+src/dns.c:udp_read:and->or | } else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO) { | only the IPv4 destination message and IPV6_PKTINFO messages are asked for: no other message has either the level or the type
 src/dns.c:tcp_accept:lt->le | if (fd < 0) | not observable: socket descriptors are never 0
 src/dns.c:client_io:lt->le | if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { | write of at least 1 byte never returns 0
 src/dns.c:client_io:gt->ge | if (k > 0 && (cl->opos += (size_t)k) == cl->olen) { | write of at least 1 byte never returns 0
@@ -659,7 +657,7 @@ src/dns.c:dns_start:lt->le@2 | if (g_ep < 0 || g_wake < 0) { | not observable: e
 src/dns.c:dns_start:or->and | if (g_ep < 0 || g_wake < 0) { | not observable: epoll_create1 and eventfd do not fail in tests
 src/dns.c:dns_start:false->true | return false; | not observable: epoll_create1 and eventfd do not fail in tests
 src/dns.c:dns_start:false->true:2 | return false; | not observable: pthread_create does not fail in tests
-src/dns.c:wake:ge->gt | if (g_wake >= 0) { | not observable: eventfd descriptors are never 0
+src/dns.c:wake:ge->gt | if (g_wake >= 0) | not observable: wake-up descriptors are never 0
 src/dns.c:dns_stop:false->true | g_running = false; | g_running is read only by dns_stop, which ends the process
 src/dns.c:dns_stop:lt->le | for (size_t i = 0; i < g_nls; i++) | g_ls[g_nls] is all zero: the mutant closes fd 0 (stdin) at the end of the process
 src/dns.c:dns_stop:ge->gt | if (g_ls[i].fd >= 0) | not observable: socket descriptors are never 0
@@ -708,7 +706,6 @@ src/quicrelay.c:quic_stop:ge->gt | if (g_wake >= 0) | not observable: the eventf
 src/quicrelay.c:open_sock:ret-drop:3 | return -1; | IP_RECVORIGDSTADDR cannot fail on a UDP socket that exists; the error branch is not reachable
 src/quicrelay.c:quic_open:lt->le | for (uint32_t i = 0; i < c->n_listeners; i++) { | the slot after the last listener is zeroed: mode transparent, skipped as not quic
 src/quicrelay.c:expire:le->lt | } else if (at <= now) | at equality the deadline is handled on the next round: expire returns 0 and the thread polls without waiting until the millisecond has passed, at most 1 ms of CPU once per deadline (one per flow end), not per timer tick as proxy.c's rate-limit timers
-src/quicrelay.c:quic_start:ne->eq | if (getrandom(&g_seed, sizeof g_seed, 0) != sizeof g_seed) | the seed only spreads the hash buckets; any value gives the same behaviour
 src/quicrelay.c:quic_start:or->and | if (g_ep < 0 || g_wake < 0) { | epoll_create1 and eventfd fail only when titer is out of descriptors or memory at the start; not provokable in a test
 src/quicrelay.c:quic_start:lt->le@2 | if (g_ep < 0 || g_wake < 0) { | not observable: the eventfd is never descriptor 0
 src/quicrelay.c:quic_start:false->true | return false; | epoll_create1 and eventfd fail only when titer is out of descriptors or memory at the start; not provokable in a test
@@ -724,7 +721,7 @@ src/quicrelay.c:quic_stop:lt->le | for (size_t i = 0; i < g_nls; i++) | the slot
 src/quicrelay.c:quic_start:lt->le | if (g_ep < 0 || g_wake < 0) { | not observable: the epoll descriptor is never 0
 src/quicrelay.c:new_connection:lt->le | if (n < 6 || !quic_peek_version(d, n)) | a datagram of exactly 6 bytes cannot hold an Initial that authenticates: quic_hello_feed refuses it as well, so both return false
 src/quicrelay.c:new_connection:ge->gt | if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0) | a datagram that ends right after the DCID cannot authenticate: quic_hello_feed refuses it, so both return false
-src/proxy.c:worker_main:and->or | if ((e & EPOLLERR) && !(c->ev[side] & EPOLLIN)) { | without EPOLLERR, SO_ERROR is 0 (epoll reports EPOLLERR exactly while the socket has an error; TCP has no error queue here), so the extra getsockopt changes nothing
+src/proxy.c:worker_main:and->or | if ((e & EVQ_ERR) && !(c->ev[side] & EVQ_IN)) { | without EPOLLERR, SO_ERROR is 0 (epoll reports EPOLLERR exactly while the socket has an error; TCP has no error queue here), so the extra getsockopt changes nothing
 src/proxy.c:worker_main:and->or | if (getsockopt(cl ? c->cfd : c->ufd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err) { | reached only with EPOLLERR, which epoll reports only while SO_ERROR is set: err is never 0 there
 src/util.c:binds:lt->le | if (fd < 0) | socket() never returns descriptor 0 here: 0 is standard input, open in every titer process and test
 src/util.c:addr_is_local:eq->ne | if (a.ss_family == AF_INET) { | the probe becomes the wildcard address, which always binds, so every answer comes from the route test; that agrees with bind() for every local address (a local route, AnyIP too, takes the destination itself as the source) and 127/8 is taken first

@@ -10,19 +10,25 @@
  *           chosen from the rule's list; a failed attempt moves on to the next upstream;
  *   CLASSIFY  with 'bind classifier': ask the classifier for the source address (cached);
  *   VIA     with a 'via' proxy: the SOCKS5 or HTTP CONNECT handshake;
- *   RELAY   send the buffered bytes, then move data both ways with splice(2)
- *           through a pipe per direction, with backpressure and half-close.
+ *   RELAY   send the buffered bytes, then move data both ways with backpressure
+ *           and half-close: on Linux with splice(2) through a pipe per direction,
+ *           on OpenBSD with socket splicing (SO_SPLICE) in the kernel, elsewhere
+ *           and for rate-limited directions through a buffer per direction.
  *
- * Each worker owns its epoll instance, its SO_REUSEPORT listening sockets and
- * its connections; nothing on the data path is shared between threads.
+ * Each worker owns its epoll or kqueue instance (evq.h), its listening sockets
+ * (its own SO_REUSEPORT socket on Linux, one socket shared by every worker
+ * elsewhere) and its connections; nothing on the data path is shared between
+ * threads.
  */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef __linux__
 #include <linux/capability.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6/ip6_tables.h>
+#endif
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -33,10 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
 #include <sys/ioctl.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -55,6 +58,7 @@
 #include "egress.h"
 #include "feature.h"
 #include "events.h"
+#include "evq.h"
 #include "fetch.h"
 #include "headers.h"
 #include "health.h"
@@ -91,6 +95,34 @@
 #define PX_RESP_MAX(c) ((void)(c), PX_RESP_HEAD_MAX)
 #define PIPE_POOL   PROXY_PIPE_POOL
 
+/* How a relay direction holds the bytes read from one side and not yet written to the other (pump):
+ * on Linux a pipe, filled and drained with splice(2), so that the bytes never enter user space; elsewhere
+ * (and with -DTITER_RELAY_COPY, which tests that path on Linux) a buffer of PIPE_CHUNK bytes, taken when
+ * bytes are read and given back to the worker once they are written. With SO_SPLICE (OpenBSD) a direction
+ * without a rate limit is spliced in the kernel instead (setsockopt(2) SO_SPLICE): the buffer is then
+ * only used by rate-limited directions. */
+#if defined(__linux__) && !defined(TITER_RELAY_COPY)
+#define RELAY_PIPE 1
+typedef struct {
+    int      fd[2];
+} rhold;
+#else
+#if defined(SO_SPLICE)
+#define RELAY_SPLICE 1
+#endif
+/* (one pointer in struct conn, as large as the pipe's two descriptors: the state is in the block) */
+typedef struct {
+    uint32_t off;                 /* d[off .. off + pend) waits to be written */
+    bool     spliced;             /* the kernel moves this direction (a block without d): its source is
+                                   * readable when that ends */
+    uint64_t seen;                /* the bytes of that splice counted already (getsockopt SO_SPLICE) */
+    uint8_t  d[];                 /* PIPE_CHUNK bytes */
+} rbuf;
+typedef struct {
+    rbuf    *b;                   /* while bytes wait or the direction is spliced, else NULL */
+} rhold;
+#endif
+
 enum cstate { CS_HELLO, CS_CLASSIFY, CS_CONNECT, CS_VIA, CS_RELAY, CS_PXREQ, CS_RESOLVE, CS_SOCKS, CS_LINGER,
               CS_UDP, CS_COUNT };
 enum via_step { VS_NONE, VS_SOCKS_METHOD, VS_SOCKS_REPLY, VS_HTTP_REPLY };
@@ -103,7 +135,7 @@ typedef struct {
     _Alignas(8) int fd;
     uint32_t index;               /* into config listeners */
     bool     own;                 /* its socket's first holder: the one a binary upgrade hands over */
-    bool     shared;              /* other workers wait on the same socket (EPOLLEXCLUSIVE) */
+    bool     shared;              /* other workers wait on the same socket (EVQ_EXCLUSIVE) */
     bool     paused;              /* out of the epoll set until the worker's resume_at (accept_pause) */
 } lsock;
 
@@ -124,8 +156,8 @@ typedef struct conn {
     struct sockaddr_storage peer, dst;
     uint8_t  *buf;                /* hello bytes; freed once sent upstream */
     uint32_t  blen, boff;
-    int       pipe_cu[2], pipe_uc[2];
-    uint32_t  pend_cu, pend_uc;   /* bytes sitting in each pipe */
+    rhold     h_cu, h_uc;         /* what holds each direction's bytes (rhold) */
+    uint32_t  pend_cu, pend_uc;   /* bytes sitting in each */
     bool      eof_c, eof_u, shut_u, shut_c;
     uint32_t  ev[2];              /* events currently registered, by side (client, upstream) */
     uint64_t  up, down;
@@ -223,8 +255,10 @@ typedef struct conn {
 /* A held connection costs little more than this struct (its calloc chunk; the hello buffer is freed once the
  * relay starts), so a larger one is a decision of its own: the bound moves with the reason in the same change
  * (docs/DEVELOPER.md, src/proxy.c row). The bound is its size on 64-bit targets rounded up to 16 bytes, the
- * step of malloc's chunks; 32-bit targets stay below it. */
-_Static_assert(sizeof(conn) <= 2000, "struct conn grew: the memory of every open connection grows with it");
+ * step of malloc's chunks; 32-bit targets stay below it. The six struct sockaddr_storage in it are 128 bytes on
+ * Linux and 256 on OpenBSD, so the bound there is 768 bytes higher (2768). */
+_Static_assert(sizeof(conn) <= 2000 + 6 * (sizeof(struct sockaddr_storage) - 128),
+               "struct conn grew: the memory of every open connection grows with it");
 
 enum early_kind { EK_NONE, EK_HTTP, EK_SOCKS5, EK_SOCKS4 };
 
@@ -240,7 +274,7 @@ typedef struct {
 
 typedef struct worker {
     pthread_t th;
-    int       ep, wake;
+    int       ep, wake, wake_r;   /* its evq, and its wake-up descriptor (written, waited on) */
     lsock    *ls;
     uint32_t  n_ls;
     theap     timers;
@@ -265,7 +299,11 @@ typedef struct worker {
     uint64_t  accept_warn_at;     /* the last accept warning, so that one is written a second at most */
     atomic_bool exited;
     res_done_q resq;              /* names resolved for this worker's connections */
+#ifdef RELAY_PIPE
     int       pipes[PIPE_POOL][2];/* empty pipes of closed connections, taken before pipe2 makes new ones */
+#else
+    rbuf     *bufs[PIPE_POOL];    /* relay buffers given back, taken before malloc makes new ones */
+#endif
     uint32_t  n_pipes;
     uint32_t  port_range;         /* IP_LOCAL_PORT_RANGE for upstream connects: this worker's share, 0 = none */
     /* a connection's socket(2) or pipe2(2) that failed (enum fd_err): when its last line was written, and how many
@@ -318,7 +356,8 @@ static atomic_uint g_sig_uid;
 static atomic_uint g_drain_cut;                    /* connections closed at the drain's deadline */
 static atomic_bool g_term_seen;                   /* a SIGTERM came during the drain (a second one stops) */
 static atomic_uint_fast64_t g_term_note;          /* its deadline, for the main thread to log (0: nothing) */
-static int g_main_wake = -1;                      /* the main thread's eventfd: a worker exited, an upgrade */
+static int g_main_wake = -1, g_main_wake_r = -1;  /* the main thread's wake-up (written, waited on): a worker
+                                                     exited, an upgrade */
 static atomic_bool g_upgrade_req;
 static pthread_mutex_t g_ls_lock = PTHREAD_MUTEX_INITIALIZER;   /* no listener closes while it is held */
 /* how denials were answered (enum deny_answer) */
@@ -402,17 +441,16 @@ static int ep_set(worker *w, conn *c, int side, uint32_t ev)
     uint32_t *cur = &c->ev[side];
     if (fd < 0 || *cur == ev)
         return 0;
-    struct epoll_event e = { .events = ev, .data.u64 = tag(c, side) };
+    uint32_t old = *cur;
     *cur = ev;
-    return epoll_ctl(w->ep, EPOLL_CTL_MOD, fd, &e);
+    return evq_mod(w->ep, fd, old, ev, tag(c, side));
 }
 
 static int ep_add(worker *w, conn *c, int side, uint32_t ev)
 {
     int fd = side == SIDE_CLIENT ? c->cfd : c->ufd;
-    struct epoll_event e = { .events = ev, .data.u64 = tag(c, side) };
     c->ev[side] = ev;
-    return epoll_ctl(w->ep, EPOLL_CTL_ADD, fd, &e);
+    return evq_add(w->ep, fd, ev, tag(c, side));
 }
 
 /* SOCKS5 UDP ASSOCIATE (see the section of that name) */
@@ -536,7 +574,7 @@ static void close_fd(worker *w, int *fd, bool reset)
 {
     if (*fd < 0)
         return;
-    epoll_ctl(w->ep, EPOLL_CTL_DEL, *fd, NULL);
+    evq_del(w->ep, *fd);
     if (reset) {
         struct linger l = { 1, 0 };   /* close with RST */
         setsockopt(*fd, SOL_SOCKET, SO_LINGER, &l, sizeof l);
@@ -545,22 +583,26 @@ static void close_fd(worker *w, int *fd, bool reset)
     *fd = -1;
 }
 
+#ifdef RELAY_PIPE
+static void hold_init(rhold *h) { h->fd[0] = h->fd[1] = -1; }
+
 /* A pipe for a connection's relay: an empty one of the worker's pool, or a new one. */
-static int pipe_get(worker *w, int p[2])
+static int hold_get(worker *w, rhold *h)
 {
     if (w->n_pipes) {
         w->n_pipes--;
-        p[0] = w->pipes[w->n_pipes][0];
-        p[1] = w->pipes[w->n_pipes][1];
+        h->fd[0] = w->pipes[w->n_pipes][0];
+        h->fd[1] = w->pipes[w->n_pipes][1];
         return 0;
     }
-    return pipe2(p, O_NONBLOCK | O_CLOEXEC);
+    return pipe2(h->fd, O_NONBLOCK | O_CLOEXEC);
 }
 
 /* A connection's pipe after its end: kept for the next connection only when it is empty (`pend`
  * says so, and the kernel agrees: a byte left behind would reach another client), else closed. */
-static void pipe_put(worker *w, int p[2], uint32_t pend)
+static void hold_put(worker *w, rhold *h, uint32_t pend)
 {
+    int *p = h->fd;
     if (p[0] < 0)
         return;
     int left = -1;
@@ -574,6 +616,83 @@ static void pipe_put(worker *w, int p[2], uint32_t pend)
     }
     p[0] = p[1] = -1;
 }
+
+static void hold_pool_free(worker *w)
+{
+    for (uint32_t j = 0; j < w->n_pipes; j++) {
+        close(w->pipes[j][0]);
+        close(w->pipes[j][1]);
+    }
+    w->n_pipes = 0;
+}
+#else
+static void hold_init(rhold *h) { memset(h, 0, sizeof *h); }
+
+/* Nothing is taken when the relay starts: a buffer only once bytes are read (hold_buf). */
+static int hold_get(worker *w, rhold *h)
+{
+    (void)w;
+    (void)h;
+    return 0;
+}
+
+/* A buffer for bytes about to be read: one of the worker's pool, or a new one; NULL when out of memory. */
+static uint8_t *hold_buf(worker *w, rhold *h)
+{
+    if (!h->b && !(h->b = w->n_pipes ? w->bufs[--w->n_pipes] : malloc(sizeof(rbuf) + PIPE_CHUNK)))
+        return NULL;
+    h->b->off = 0;
+    h->b->spliced = false;
+    return h->b->d;
+}
+
+/* A buffer whose bytes were all written goes back to the pool (or is freed when the pool is full).
+ * Whatever it still held is not looked at again: the next connection reads over it. */
+static void hold_put(worker *w, rhold *h, uint32_t pend)
+{
+    (void)pend;
+    if (!h->b)
+        return;
+    if (!h->b->spliced && w->n_pipes < PIPE_POOL)
+        w->bufs[w->n_pipes++] = h->b;
+    else
+        free(h->b);
+    h->b = NULL;
+}
+
+static void hold_pool_free(worker *w)
+{
+    for (uint32_t j = 0; j < w->n_pipes; j++)
+        free(w->bufs[j]);
+    w->n_pipes = 0;
+}
+
+#ifdef RELAY_SPLICE
+/* The bytes a direction's splice has moved since the last look, added to count; true when there were any. */
+static bool splice_count(int src, rhold *h, uint64_t *count)
+{
+    off_t n = 0;
+    socklen_t l = sizeof n;
+    if (getsockopt(src, SOL_SOCKET, SO_SPLICE, &n, &l) != 0 || n < 0 || (uint64_t)n <= h->b->seen)
+        return false;
+    *count += (uint64_t)n - h->b->seen;
+    h->b->seen = (uint64_t)n;
+    return true;
+}
+
+/* The bytes the spliced directions of c moved since the last look, counted; true when there were any
+ * (the kernel moves them without an event: the idle timer and the end of a connection ask). */
+static bool splice_settle(conn *c)
+{
+    bool any = false;
+    if (c->h_cu.b && c->h_cu.b->spliced && splice_count(c->cfd, &c->h_cu, &c->up))
+        any = true;
+    if (c->h_uc.b && c->h_uc.b->spliced && splice_count(c->ufd, &c->h_uc, &c->down))
+        any = true;
+    return any;
+}
+#endif
+#endif
 
 /* Closes everything now; the memory is released after the current event batch, because
  * a later event of the same batch may still refer to this connection. */
@@ -664,6 +783,9 @@ static void conn_free(worker *w, conn *c, const char *result, bool reset_c, bool
     /* the slot is free before the client can see the close (and before the access-log line) */
     if (c->limit_held)
         climit_release(g_climit, c->limit_addr);
+#ifdef RELAY_SPLICE
+    splice_settle(c);
+#endif
     access_log(c, result);
     account_end(c, result);
     {
@@ -674,8 +796,8 @@ static void conn_free(worker *w, conn *c, const char *result, bool reset_c, bool
     theap_del(&w->timers, &c->tn);
     close_fd(w, &c->cfd, reset_c);
     close_fd(w, &c->ufd, reset_u);
-    pipe_put(w, c->pipe_cu, c->pend_cu);
-    pipe_put(w, c->pipe_uc, c->pend_uc);
+    hold_put(w, &c->h_cu, c->pend_cu);
+    hold_put(w, &c->h_uc, c->pend_uc);
     bytes_flush(w, c);
     atomic_fetch_add(&st_closed, 1);
     atomic_fetch_sub(&st_active, 1);
@@ -783,6 +905,7 @@ static bool original_dst(conn *c)
 {
     socklen_t l = sizeof c->dst;
     memset(&c->dst, 0, sizeof c->dst);
+#ifdef SO_ORIGINAL_DST
     if (g_cfg->listeners[c->listener].mode != LM_TRANSPARENT) {
         /* tproxy: the socket's local address is the original destination;
          * reverse: titer's own address (used in logs and in PROXY headers) */
@@ -806,6 +929,11 @@ static bool original_dst(conn *c)
             return false;
     }
     return true;
+#else
+    /* pf divert-to (OpenBSD): the socket's local address is the original destination, for transparent
+     * and tproxy listeners alike; reverse: titer's own address */
+    return getsockname(c->cfd, (struct sockaddr *)&c->dst, &l) == 0;
+#endif
 }
 
 static void start_connect(worker *w, conn *c);
@@ -905,17 +1033,17 @@ static void dst_fact(conn *c, conn_facts *f)
         if (find_orig(c))
             facts_set_dst(f, &c->orig);
         else
-            f->dst_state = DST_NONE;
+            f->dst_state = DST_ABSENT;
         return;
     case LM_SNI:
-        f->dst_state = c->host[0] ? DST_UNKNOWN : DST_NONE;
+        f->dst_state = c->host[0] ? DST_UNKNOWN : DST_ABSENT;
         return;
     case LM_PROXY:
     case LM_SOCKS:
-        f->dst_state = c->px_target[0] ? DST_UNKNOWN : DST_NONE;
+        f->dst_state = c->px_target[0] ? DST_UNKNOWN : DST_ABSENT;
         return;
     default:
-        f->dst_state = DST_NONE;
+        f->dst_state = DST_ABSENT;
     }
 }
 
@@ -1129,7 +1257,7 @@ static void decide(worker *w, conn *c, const tls_hello *th, const http_req *hr)
     if (rules_have_dst(c->rs))
         dst_fact(c, f);
     else
-        f->dst_state = DST_NONE;
+        f->dst_state = DST_ABSENT;
     /* the name the client sent, to an address it chose: whether that address is one of the name's is known only
      * after a lookup, made when a rule asks for connect_mismatch */
     if (f->host && !f->early && rules_have_cmismatch(c->rs) && addr_destination(c))
@@ -1311,9 +1439,15 @@ static const char *prepare_upstream(conn *c, int fam)
         ((struct sockaddr_in *)&src)->sin_port = 0;
     else
         ((struct sockaddr_in6 *)&src)->sin6_port = 0;
+#ifdef SO_BINDANY
+    /* the answers come back to this machine through a pf divert-reply rule */
+    if (setsockopt(c->ufd, SOL_SOCKET, SO_BINDANY, &one, sizeof one) != 0)
+        return "cannot use the client's address (SO_BINDANY needs root)";
+#else
     if (setsockopt(c->ufd, fam == AF_INET ? SOL_IP : SOL_IPV6, fam == AF_INET ? IP_TRANSPARENT : IPV6_TRANSPARENT,
                    &one, sizeof one) != 0)
         return "cannot use the client's address (needs CAP_NET_ADMIN)";
+#endif
     return egress_bind(c->ufd, &src, fam);
 }
 
@@ -1471,7 +1605,7 @@ static void classify_done(worker *w, conn *c, const struct sockaddr_storage *add
     if (cache && g_ccache && c->cfg->classifier_ttl_ms) {
         pthread_mutex_lock(&g_ccache_lock);
         ccache_ent *e = &g_ccache[host_hash(c->host) % CCACHE];
-        strcpy(e->host, c->host);
+        str_copy(e->host, c->host);
         e->exp = w->now_ms + c->cfg->classifier_ttl_ms;
         e->none = !addr;
         if (addr)
@@ -1531,7 +1665,7 @@ static void classify_start(worker *w, conn *c)
         }
     }
     struct sockaddr_un su = { .sun_family = AF_UNIX };
-    strcpy(su.sun_path, g_cfg->classifier);
+    str_copy(su.sun_path, g_cfg->classifier);
     char req[TITER_HOST_MAX + 64];
     int rl = snprintf(req, sizeof req, "GET /cc HTTP/1.0\r\nHost: %s\r\nConnection: Close\r\n\r\n", c->host);
     c->ufd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1543,7 +1677,7 @@ static void classify_start(worker *w, conn *c)
     }
     c->via_len = 0;
     c->state = CS_CLASSIFY;
-    if (ep_set(w, c, SIDE_CLIENT, 0) != 0 || ep_add(w, c, SIDE_UPSTREAM, EPOLLIN) != 0 ||
+    if (ep_set(w, c, SIDE_CLIENT, 0) != 0 || ep_add(w, c, SIDE_UPSTREAM, EVQ_IN) != 0 ||
         !timer_set(w, c, w->now_ms + c->cfg->classifier_timeout_ms)) {
         conn_free(w, c, "error", true, false);
         return;
@@ -1578,7 +1712,7 @@ static bool early_open(worker *w, conn *c)
         conn_free(w, c, "client-error", true, true);
         return false;
     }
-    if (ep_set(w, c, SIDE_CLIENT, EPOLLIN | EPOLLRDHUP) != 0) {   /* muted while it was resolved or connected */
+    if (ep_set(w, c, SIDE_CLIENT, EVQ_IN | EVQ_RDHUP) != 0) {   /* muted while it was resolved or connected */
         conn_free(w, c, "error", true, true);
         return false;
     }
@@ -1910,11 +2044,13 @@ static const char *attempt(worker *w, conn *c)
     }
     int one = 1;
     setsockopt(c->ufd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef __linux__
 #ifndef IP_LOCAL_PORT_RANGE
 #define IP_LOCAL_PORT_RANGE 51
 #endif
     if (w->port_range)
         setsockopt(c->ufd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, &w->port_range, sizeof w->port_range);
+#endif
     const char *why = prepare_upstream(c, fam);
     if (why) {
         c->cerr = errno;
@@ -1924,11 +2060,13 @@ static const char *attempt(worker *w, conn *c)
     }
     socklen_t dl = fam == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
     int cr = connect(c->ufd, (const struct sockaddr *)hop, dl);
+#ifdef __linux__
     if (cr != 0 && errno == EADDRNOTAVAIL && w->port_range) {     /* this worker's share is used up: all ports */
         uint32_t none = 0;
         setsockopt(c->ufd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, &none, sizeof none);
         cr = connect(c->ufd, (const struct sockaddr *)hop, dl);
     }
+#endif
     if (cr != 0 && errno != EINPROGRESS) {
         c->cerr = errno;
         sockaddr_format(hop, a, sizeof a);
@@ -1936,7 +2074,7 @@ static const char *attempt(worker *w, conn *c)
         return "connect-failed";
     }
     c->state = CS_CONNECT;
-    if (ep_set(w, c, SIDE_CLIENT, 0) != 0 || ep_add(w, c, SIDE_UPSTREAM, EPOLLOUT) != 0 ||
+    if (ep_set(w, c, SIDE_CLIENT, 0) != 0 || ep_add(w, c, SIDE_UPSTREAM, EVQ_OUT) != 0 ||
         !timer_set(w, c, w->now_ms + c->cfg->connect_timeout_ms))
         return "error";
     return NULL;
@@ -2077,7 +2215,7 @@ static void via_start(worker *w, conn *c)
         return;
     }
     c->state = CS_VIA;
-    if (ep_set(w, c, SIDE_UPSTREAM, EPOLLIN) != 0 || !timer_set(w, c, w->now_ms + c->cfg->connect_timeout_ms))
+    if (ep_set(w, c, SIDE_UPSTREAM, EVQ_IN) != 0 || !timer_set(w, c, w->now_ms + c->cfg->connect_timeout_ms))
         connect_failed(w, c, "error");
 }
 
@@ -2170,17 +2308,17 @@ static void begin_relay(worker *w, conn *c)
     c->via_buf = NULL;
     c->via_step = VS_NONE;
     if (c->early) {
-        /* a CONNECT: its upstream is connected, so it gets success now; the upstream waits (EPOLLET: its end
+        /* a CONNECT: its upstream is connected, so it gets success now; the upstream waits (EVQ_ET: its end
          * is not reported again and again) while the tunnel's first bytes are read and decided again */
         c->preconn = true;
-        if (ep_set(w, c, SIDE_UPSTREAM, EPOLLET) != 0) {
+        if (ep_set(w, c, SIDE_UPSTREAM, EVQ_ET) != 0) {
             conn_free(w, c, "error", true, true);
             return;
         }
         early_open(w, c);
         return;
     }
-    if (pipe_get(w, c->pipe_cu) != 0 || pipe_get(w, c->pipe_uc) != 0) {
+    if (hold_get(w, &c->h_cu) != 0 || hold_get(w, &c->h_uc) != 0) {
         fd_err(w, FE_PIPE, errno);
         conn_free(w, c, "error", true, true);
         return;
@@ -2244,8 +2382,12 @@ static const char *side_failed(bool client)
     return "error";
 }
 
-static int pump(int src, int pfd[2], uint32_t *pend, int dst, bool *eof, uint64_t *count, bool *moved, rl_gate *g)
+#ifdef RELAY_PIPE
+static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof, uint64_t *count, bool *moved,
+                rl_gate *g)
 {
+    (void)w;
+    int *pfd = h->fd;
     for (;;) {
         if (*pend) {
             ssize_t n = splice(pfd[0], NULL, dst, NULL, *pend, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
@@ -2282,6 +2424,117 @@ static int pump(int src, int pfd[2], uint32_t *pend, int dst, bool *eof, uint64_
         *moved = true;
     }
 }
+#else
+#ifdef RELAY_SPLICE
+/* The splice of a direction has ended (its source became readable): its last bytes counted. A
+ * socket error of either side ends the relay; else the direction goes on through the buffer, whose
+ * first read sees the end of stream that ended the splice. */
+static int splice_ended(int src, rhold *h, int dst, uint64_t *count, bool *moved)
+{
+    if (splice_count(src, h, count))
+        *moved = true;
+    free(h->b);
+    h->b = NULL;
+    int err = 0;
+    socklen_t l = sizeof err;
+    if (getsockopt(src, SOL_SOCKET, SO_ERROR, &err, &l) == 0 && err) {
+        errno = err;
+        return PUMP_SRC;
+    }
+    l = sizeof err;
+    if (getsockopt(dst, SOL_SOCKET, SO_ERROR, &err, &l) == 0 && err) {
+        errno = err;
+        return PUMP_DST;
+    }
+    return 0;
+}
+#endif
+
+static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof, uint64_t *count, bool *moved,
+                rl_gate *g)
+{
+#ifdef RELAY_SPLICE
+    /* a splice that has just ended is not made again in this call: its source is read through the buffer,
+     * so that the end of stream that ended it is seen (spliced again, it would end at once and the
+     * connection would stay open until idle_timeout) */
+    bool ended = false;
+    if (h->b && h->b->spliced) {
+        /* pump runs on any event of the connection: the splice has ended only once its source is
+         * readable (setsockopt(2)) */
+        struct pollfd pf = { .fd = src, .events = POLLIN };
+        if (poll(&pf, 1, 0) <= 0)
+            return 0;
+        int rc = splice_ended(src, h, dst, count, moved);
+        if (rc)
+            return rc;
+        ended = true;
+    }
+#endif
+    for (;;) {
+        if (*pend) {
+            ssize_t n = send(dst, h->b->d + h->b->off, *pend, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n < 0)
+                return errno == EAGAIN ? 0 : PUMP_DST;
+            *pend -= (uint32_t)n;
+            h->b->off += (uint32_t)n;
+            *count += (uint64_t)n;
+            *moved = true;
+            if (*pend)
+                return 0;                       /* dst is full */
+            hold_put(w, h, 0);
+        }
+        if (*eof)
+            return 0;
+        size_t want = PIPE_CHUNK;
+        if (FEAT_ratelimit && g->tat) {
+            uint64_t a = rl_allowed(g->tat, g->rate, g->now_us);
+            if (a < rl_chunk(g->rate)) {
+                g->blocked = true;              /* wait until a chunk's worth is allowed */
+                return 0;
+            }
+            if (a < want)
+                want = (size_t)a;
+        }
+#ifdef RELAY_SPLICE
+        else if (!h->b && !ended) {
+            /* no limit: the kernel moves the bytes from now on, with what the source holds already; its
+             * source is readable again only when the splice ends (the end of stream, an error) */
+            struct splice sp = { .sp_fd = dst };
+            if (!(h->b = calloc(1, sizeof *h->b))) {
+                errno = ENOMEM;
+                return PUMP_SRC;
+            }
+            h->b->spliced = true;
+            if (setsockopt(src, SOL_SOCKET, SO_SPLICE, &sp, sizeof sp) == 0)
+                return 0;
+            free(h->b);
+            h->b = NULL;
+            if (errno != EPROTONOSUPPORT && errno != EOPNOTSUPP && errno != EINVAL)
+                return PUMP_SRC;
+            /* a pair of sockets that cannot be spliced: through the buffer */
+        }
+#endif
+        uint8_t *buf = hold_buf(w, h);
+        if (!buf) {
+            errno = ENOMEM;
+            return PUMP_SRC;
+        }
+        ssize_t n = recv(src, buf, want, MSG_DONTWAIT);
+        if (n <= 0) {
+            hold_put(w, h, 0);
+            if (n == 0) {
+                *eof = true;
+                return 0;
+            }
+            return errno == EAGAIN ? 0 : PUMP_SRC;
+        }
+        if (FEAT_ratelimit && g->tat)
+            rl_consume(g->tat, g->rate, (uint64_t)n, g->now_us);
+        *pend += (uint32_t)n;
+        *moved = true;
+    }
+}
+#endif
 
 /* c->buf (the hello, or a piece of a request body) to the upstream. These helpers of relay()
  * may close the connection: the caller looks at c->dead. */
@@ -2575,6 +2828,12 @@ static void relay(worker *w, conn *c)
  * Returns: 0 nothing waiting, 1 waiting, 2 unanswered for the total, 3 gone. */
 static int ka_side(const conn *c, int side, uint64_t now)
 {
+#ifndef __linux__
+    /* OpenBSD's struct tcp_info gives an unprivileged process no count of unacknowledged bytes or probes:
+     * nothing is known to wait, and the system's own keepalive (SO_KEEPALIVE) and idle_timeout end the side */
+    (void)c, (void)side, (void)now;
+    return 0;
+#else
     int fd = side == SIDE_CLIENT ? c->cfd : c->ufd;
     /* tcpi_notsent_bytes is read at the kernel's fixed offset (Linux 3.15: after four 64-bit counters, segs_out
      * and segs_in), not through the C library's struct tcp_info, whose length differs between C libraries (older
@@ -2603,6 +2862,7 @@ static int ka_side(const conn *c, int side, uint64_t now)
     if ((c->ka_bits & (1u << side)) && ka_sec(ack_at) < c->ka_s)
         return 3;
     return 2;
+#endif
 }
 
 /* A relayed connection's keepalive check (its ka_due reached): ends it as client-gone or upstream-gone, or
@@ -2646,7 +2906,7 @@ static void relay_once(worker *w, conn *c)
         if (c->dead)
             return;
     } else if (!c->buf && !c->hold && !(hd && c->upg && !c->rh_done) &&
-               (rc = pump(c->cfd, c->pipe_cu, &c->pend_cu, c->ufd, &c->eof_c, &c->up, &moved, &gu)) < 0) {
+               (rc = pump(w, c->cfd, &c->h_cu, &c->pend_cu, c->ufd, &c->eof_c, &c->up, &moved, &gu)) < 0) {
         conn_free(w, c, side_failed(rc == PUMP_SRC), true, true);
         return;
     }
@@ -2660,7 +2920,7 @@ static void relay_once(worker *w, conn *c)
         return;
     }
     if ((!hd || (c->rh_done && !c->ro && !c->rframed)) &&
-        (rc = pump(c->ufd, c->pipe_uc, &c->pend_uc, c->cfd, &c->eof_u, &c->down, &moved, &gd)) < 0) {
+        (rc = pump(w, c->ufd, &c->h_uc, &c->pend_uc, c->cfd, &c->eof_u, &c->down, &moved, &gd)) < 0) {
         conn_free(w, c, side_failed(rc == PUMP_DST), true, true);
         return;
     }
@@ -2683,15 +2943,15 @@ static void relay_once(worker *w, conn *c)
         c->last_ms = w->now_ms;
     /* interest: read a side only while its pipe is empty; write a side while data waits for it */
     uint32_t evc = 0, evu = 0;
-    if (!c->eof_c && !c->buf && !c->pend_cu && !c->rl_block[0] && !(hd && c->upg && !c->rh_done)) evc |= EPOLLIN;
-    if (c->pend_uc || c->ro) evc |= EPOLLOUT;
-    if (!c->eof_u && !c->pend_uc && !c->ro && !c->rl_block[1]) evu |= EPOLLIN;
-    if (c->pend_cu || c->buf || (c->hold && c->switched)) evu |= EPOLLOUT;
+    if (!c->eof_c && !c->buf && !c->pend_cu && !c->rl_block[0] && !(hd && c->upg && !c->rh_done)) evc |= EVQ_IN;
+    if (c->pend_uc || c->ro) evc |= EVQ_OUT;
+    if (!c->eof_u && !c->pend_uc && !c->ro && !c->rl_block[1]) evu |= EVQ_IN;
+    if (c->pend_cu || c->buf || (c->hold && c->switched)) evu |= EVQ_OUT;
     /* nothing wanted from a side: its hang-up (always reported) only once, not on every wait */
     if (!evc)
-        evc = EPOLLET;
+        evc = EVQ_ET;
     if (!evu)
-        evu = EPOLLET;
+        evu = EVQ_ET;
     if (ep_set(w, c, SIDE_CLIENT, evc) != 0 || ep_set(w, c, SIDE_UPSTREAM, evu) != 0) {
         conn_free(w, c, "error", true, true);
         return;
@@ -2755,7 +3015,7 @@ static void linger_read(worker *w, conn *c)
 }
 
 /* LINGER with an answer not sent whole yet (c->ro from c->rooff): more of it. True once it is all
- * sent and the sending side shut; false while some waits (EPOLLOUT) or after the connection was freed. */
+ * sent and the sending side shut; false while some waits (EVQ_OUT) or after the connection was freed. */
 static bool linger_send(worker *w, conn *c)
 {
     while (c->rooff < c->rolen) {
@@ -2774,7 +3034,7 @@ static bool linger_send(worker *w, conn *c)
     c->ro = NULL;
     c->rolen = c->rooff = 0;
     shutdown(c->cfd, SHUT_WR);
-    if (c->eof_c || ep_set(w, c, SIDE_CLIENT, EPOLLIN) != 0 || !timer_set(w, c, w->now_ms + LINGER_MS)) {
+    if (c->eof_c || ep_set(w, c, SIDE_CLIENT, EVQ_IN) != 0 || !timer_set(w, c, w->now_ms + LINGER_MS)) {
         conn_free(w, c, c->linger_result, false, false);   /* the client sent all it will: nothing to wait for */
         return false;
     }
@@ -2782,8 +3042,8 @@ static bool linger_send(worker *w, conn *c)
 }
 
 /* LINGER while an answer is still being sent: what the client sends meanwhile is read and dropped (else its
- * unread input keeps EPOLLIN ready and the worker spins), at most LINGER_MAX bytes; after its end of stream
- * only EPOLLOUT is waited for. False: the connection was freed. */
+ * unread input keeps EVQ_IN ready and the worker spins), at most LINGER_MAX bytes; after its end of stream
+ * only EVQ_OUT is waited for. False: the connection was freed. */
 static bool linger_drop(worker *w, conn *c)
 {
     uint8_t junk[16384];
@@ -2799,7 +3059,7 @@ static bool linger_drop(worker *w, conn *c)
         }
         if (n == 0) {
             c->eof_c = true;
-            if (ep_set(w, c, SIDE_CLIENT, EPOLLOUT) != 0) {
+            if (ep_set(w, c, SIDE_CLIENT, EVQ_OUT) != 0) {
                 conn_free(w, c, c->linger_result, false, false);
                 return false;
             }
@@ -2827,7 +3087,7 @@ static void answer_close(worker *w, conn *c, const void *m, size_t n, const char
     if (c->buf)                                 /* the request is not needed any more, and may hold a login */
         explicit_bzero(c->buf, c->blen);
     c->blen = 0;                                /* from now on: the bytes dropped */
-    if (ep_set(w, c, SIDE_CLIENT, EPOLLIN) != 0 || !timer_set(w, c, w->now_ms + LINGER_MS)) {
+    if (ep_set(w, c, SIDE_CLIENT, EVQ_IN) != 0 || !timer_set(w, c, w->now_ms + LINGER_MS)) {
         conn_free(w, c, result, false, false);
         return;
     }
@@ -2848,7 +3108,7 @@ static void answer_owned(worker *w, conn *c, uint8_t *m, size_t n, const char *r
     if (c->buf)
         explicit_bzero(c->buf, c->blen);
     c->blen = 0;
-    if (ep_set(w, c, SIDE_CLIENT, c->eof_c ? EPOLLOUT : EPOLLIN | EPOLLOUT) != 0 ||
+    if (ep_set(w, c, SIDE_CLIENT, c->eof_c ? EVQ_OUT : EVQ_IN | EVQ_OUT) != 0 ||
         !timer_set(w, c, w->now_ms + ANSWER_MS)) {
         conn_free(w, c, result, false, false);
         return;
@@ -3070,7 +3330,7 @@ static void udp_dest_close(worker *w, udp_dest *d)
         d->res = NULL;
     }
     if (d->fd >= 0) {
-        epoll_ctl(w->ep, EPOLL_CTL_DEL, d->fd, NULL);       /* as close_fd */
+        evq_del(w->ep, d->fd);                              /* as close_fd */
         close(d->fd);
     }
     free(d->pend);
@@ -3099,7 +3359,7 @@ static const rule_t *udp_decide(worker *w, conn *c, udp_dest *d, bool *ok, const
     if (d->dst.ss_family)
         facts_set_dst(&f, &d->dst);
     else
-        f.dst_state = d->name[0] ? DST_UNKNOWN : DST_NONE;
+        f.dst_state = d->name[0] ? DST_UNKNOWN : DST_ABSENT;
     bool need_dst;
     const rule_t *r = c->rs ? rules_match_dst(c->rs, &f, &need_dst) : NULL;
     if (c->rs && need_dst) {            /* a 'dst' rule: the name is looked up, udp_open decides */
@@ -3140,10 +3400,9 @@ static bool udp_open(worker *w, conn *c, udp_dest *d)
     if (ok) {
         int fam = d->dst.ss_family;
         socklen_t l = fam == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
-        struct epoll_event e = { .events = EPOLLIN, .data.u64 = (uint64_t)(uintptr_t)d | SIDE_UDP };
         d->fd = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         why = d->fd < 0 ? "socket" : egress_apply(d->fd, r, fam);
-        if (!why && (connect(d->fd, (struct sockaddr *)&d->dst, l) != 0 || epoll_ctl(w->ep, EPOLL_CTL_ADD, d->fd, &e) != 0))
+        if (!why && (connect(d->fd, (struct sockaddr *)&d->dst, l) != 0 || evq_add(w->ep, d->fd, EVQ_IN, (uint64_t)(uintptr_t)d | SIDE_UDP) != 0))
             why = strerror(errno);
         ok = !why;
         if (!ok && d->fd >= 0) {
@@ -3386,7 +3645,7 @@ static void udp_start(worker *w, conn *c, const sk_req *q)
     c->proto = P_UDP;
     c->dst = bnd;                       /* the access log's destination: the relay's own address */
     c->last_ms = w->now_ms;
-    if (ep_add(w, c, SIDE_UPSTREAM, EPOLLIN) != 0 || !timer_set(w, c, w->now_ms + c->cfg->idle_timeout_ms))
+    if (ep_add(w, c, SIDE_UPSTREAM, EVQ_IN) != 0 || !timer_set(w, c, w->now_ms + c->cfg->idle_timeout_ms))
         conn_free(w, c, "error", true, false);
     return;
 fail:
@@ -3623,9 +3882,7 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
 /* ---- accepting ---------------------------------------------------------- */
 static void listener_watch(worker *w, lsock *l)
 {
-    struct epoll_event le = { .events = EPOLLIN | (l->shared ? EPOLLEXCLUSIVE : 0),
-                              .data.u64 = (uint64_t)(uintptr_t)l | SIDE_LISTENER };
-    epoll_ctl(w->ep, EPOLL_CTL_ADD, l->fd, &le);
+    evq_add(w->ep, l->fd, EVQ_IN | (l->shared ? EVQ_EXCLUSIVE : 0), (uint64_t)(uintptr_t)l | SIDE_LISTENER);
 }
 
 /* accept failed for want of descriptors or memory, with a client still waiting: the listener is level-triggered,
@@ -3633,7 +3890,7 @@ static void listener_watch(worker *w, lsock *l)
  * the clients wait in the kernel's backlog meanwhile, and connections that end free what the next try needs. */
 static void accept_pause(worker *w, lsock *l, int err)
 {
-    epoll_ctl(w->ep, EPOLL_CTL_DEL, l->fd, NULL);
+    evq_del(w->ep, l->fd);
     l->paused = true;
     if (!w->resume_at)
         w->resume_at = w->now_ms + ACCEPT_PAUSE_MS;
@@ -3706,7 +3963,8 @@ static void accept_all(worker *w, lsock *l)
         config_keepalive(fd, peer.ss_family, w->cfg);    /* the configuration of now: a reload takes new ones */
         c->ufd = -1;
         c->upi = -1;
-        c->pipe_cu[0] = c->pipe_cu[1] = c->pipe_uc[0] = c->pipe_uc[1] = -1;
+        hold_init(&c->h_cu);
+        hold_init(&c->h_uc);
         theap_node_init(&c->tn);
         c->buf = buf;
         c->cfg = live_retain(w->cfg);
@@ -3723,7 +3981,7 @@ static void accept_all(worker *w, lsock *l)
         w->n_conns++;
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        if (ep_add(w, c, SIDE_CLIENT, EPOLLIN | EPOLLRDHUP) != 0 ||
+        if (ep_add(w, c, SIDE_CLIENT, EVQ_IN | EVQ_RDHUP) != 0 ||
             !timer_set(w, c, w->now_ms + w->cfg->hello_timeout_ms)) {
             conn_free(w, c, "error", true, false);
             continue;
@@ -3732,6 +3990,22 @@ static void accept_all(worker *w, lsock *l)
 }
 
 /* ---- timers ------------------------------------------------------------- */
+/* An idle connection whose spliced directions moved bytes since the last look is not idle: its last
+ * activity becomes now. */
+static bool spliced_moved(worker *w, conn *c)
+{
+#ifdef RELAY_SPLICE
+    if (c->state == CS_RELAY && splice_settle(c)) {
+        c->last_ms = w->now_ms;
+        return true;
+    }
+#else
+    (void)w;
+    (void)c;
+#endif
+    return false;
+}
+
 static void expire(worker *w)
 {
     theap_node *t;
@@ -3764,7 +4038,7 @@ static void expire(worker *w)
         } else if (c->wake_ms && c->wake_ms <= w->now_ms) {
             c->wake_ms = 0;                     /* a rate-limited direction may read again */
             relay(w, c);
-        } else if (c->last_ms + c->cfg->idle_timeout_ms <= w->now_ms) {
+        } else if (c->last_ms + c->cfg->idle_timeout_ms <= w->now_ms && !spliced_moved(w, c)) {
             conn_free(w, c, "idle-timeout", true, true);
         } else if (c->state == CS_RELAY && c->ka_s && ka_due(c) <= w->now_ms) {
             ka_check(w, c);                     /* ends it, or re-arms the timer */
@@ -3859,11 +4133,9 @@ static bool ctl_all(ctl_req *r)
         return false;
     }
     r->done = 0;
-    uint64_t one = 1;
     for (uint32_t i = 0; i < g_nw; i++) {
         atomic_store(&g_w[i].req, r);
-        ssize_t k = write(g_w[i].wake, &one, sizeof one);
-        (void)k;
+        evq_wake(g_w[i].wake);
     }
     uint32_t gone = 0;
     pthread_mutex_lock(&g_ctl_lock);
@@ -3955,11 +4227,9 @@ void proxy_drain(uint64_t timeout_ms)
              timeout_ms ? " or at the deadline" : "");
     dns_drain(atomic_load(&g_drain_deadline));
     quic_drain(atomic_load(&g_drain_deadline));
-    uint64_t one = 1;
     pthread_mutex_lock(&g_ctl_one);
     for (uint32_t i = 0; g_w && i < g_nw; i++) {
-        ssize_t k = write(g_w[i].wake, &one, sizeof one);
-        (void)k;
+        evq_wake(g_w[i].wake);
     }
     pthread_mutex_unlock(&g_ctl_one);
 }
@@ -3970,7 +4240,7 @@ static bool drained(worker *w)
     if (!w->draining) {
         pthread_mutex_lock(&g_ls_lock);
         for (uint32_t j = 0; j < w->n_ls; j++) {
-            epoll_ctl(w->ep, EPOLL_CTL_DEL, w->ls[j].fd, NULL);   /* a shared socket stays open */
+            evq_del(w->ep, w->ls[j].fd);                        /* a shared socket stays open */
             close(w->ls[j].fd);
             w->ls[j].fd = -1;
         }
@@ -3991,7 +4261,7 @@ static bool drained(worker *w)
 static void *worker_main(void *arg)
 {
     worker *w = arg;
-    struct epoll_event ev[EV_BATCH];
+    evq_event ev[EV_BATCH];
     thread_signals();                           /* signals go to the main thread */
     tick(w);
     while (!atomic_load(&g_stop)) {
@@ -4004,15 +4274,13 @@ static void *worker_main(void *arg)
             timeout = w->resume_at <= w->now_ms ? 0 : (int)(w->resume_at - w->now_ms);
         if (w->acc_n && (int64_t)(w->acc_at - w->now_ms) < timeout)
             timeout = w->acc_at <= w->now_ms ? 0 : (int)(w->acc_at - w->now_ms);
-        int n = epoll_wait(w->ep, ev, EV_BATCH, timeout);
+        int n = evq_wait(w->ep, ev, EV_BATCH, timeout);
         tick(w);
         for (int i = 0; i < n; i++) {
-            uint64_t t = ev[i].data.u64;
+            uint64_t t = EVQ_TAG(ev[i]);
             int side = (int)(t & TAG_BITS);
             if (side == SIDE_WAKE) {
-                uint64_t v;
-                ssize_t k = read(w->wake, &v, sizeof v);
-                (void)k;
+                evq_wake_drain(w->wake_r);
                 serve_req(w);
                 for (res_job *j = resolve_take(&w->resq), *nx; j; j = nx) {
                     nx = j->next;
@@ -4040,26 +4308,26 @@ static void *worker_main(void *arg)
                 continue;
             switch (c->state) {
             case CS_HELLO:
-                if (side == SIDE_CLIENT)        /* an upstream connected for a CONNECT waits (EPOLLET) */
+                if (side == SIDE_CLIENT)        /* an upstream connected for a CONNECT waits (EVQ_ET) */
                     hello_read(w, c, false);
                 break;
             case CS_CLASSIFY:
                 if (FEAT_classifier && side == SIDE_UPSTREAM)
                     classify_read(w, c);
-                else if (e & (EPOLLHUP | EPOLLERR))
+                else if (e & (EVQ_HUP | EVQ_ERR))
                     conn_free(w, c, "client-closed", false, true);
                 break;
             case CS_CONNECT:
             case CS_VIA:
                 if (side == SIDE_UPSTREAM)
                     (!FEAT_via || c->state == CS_CONNECT) ? connected(w, c) : via_read(w, c);
-                else if (e & (EPOLLHUP | EPOLLERR))
+                else if (e & (EVQ_HUP | EVQ_ERR))
                     conn_free(w, c, "client-closed", false, true);
                 break;
             case CS_RELAY:
                 /* a reset on a side that is not read now would otherwise go unseen (a side being read
                  * gives its last bytes first, then the error) */
-                if ((e & EPOLLERR) && !(c->ev[side] & EPOLLIN)) {
+                if ((e & EVQ_ERR) && !(c->ev[side] & EVQ_IN)) {
                     bool cl = side == SIDE_CLIENT;
                     int err = 0;
                     socklen_t el = sizeof err;
@@ -4095,7 +4363,7 @@ static void *worker_main(void *arg)
                 break;
             case CS_RESOLVE:
                 /* the end of an upstream connected for a CONNECT: decided() connects again */
-                if ((e & (EPOLLHUP | EPOLLERR)) && !(side == SIDE_UPSTREAM && c->preconn))
+                if ((e & (EVQ_HUP | EVQ_ERR)) && !(side == SIDE_UPSTREAM && c->preconn))
                     conn_free(w, c, "client-closed", false, true);
                 break;
             }
@@ -4116,9 +4384,7 @@ static void *worker_main(void *arg)
     w->acc = NULL;
     w->acc_n = w->acc_cap = 0;
     atomic_store(&w->exited, true);
-    uint64_t one = 1;
-    ssize_t k = write(g_main_wake, &one, sizeof one);
-    (void)k;
+    evq_wake(g_main_wake);
     return NULL;
 }
 
@@ -4140,11 +4406,13 @@ bool proxy_check_rules(const ruleset *rs, char *err, size_t errlen)
     if (rs) {
         for (size_t i = 0; i < rules_count(rs) && ok; i++) {
             const rule_t *r = rules_get(rs, i);
+#ifdef __linux__
             if (r->has_mark && !priv_has_cap(CAP_NET_ADMIN)) {
                 snprintf(err, errlen, "%s: 'mark' needs CAP_NET_ADMIN, which titer does not have (with 'user', "
                          "titer keeps it only when the rules it starts with use a mark)", rules_origin(rs, r));
                 ok = false;
             }
+#endif   /* elsewhere the rules refuse a mark (rules.c) */
             if (ok && r->bind_classifier && g_check_cfg && !g_check_cfg->classifier[0]) {
                 snprintf(err, errlen, "%s: 'bind classifier' needs a classifier (the 'classifier' directive)",
                          rules_origin(rs, r));
@@ -4166,11 +4434,13 @@ static int open_listener(const listener_cfg *l, char *err, size_t errlen)
     }
     int one = 1, zero = 0;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef __linux__
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
         snprintf(err, errlen, "listen %s: SO_REUSEPORT: %s", a, strerror(errno));
         close(fd);
         return -1;
     }
+#endif
     if (l->addr.ss_family == AF_INET6) {
         /* "*:PORT" means IPv4 and IPv6; an explicit [::] or IPv6 address means IPv6 only,
          * so that "0.0.0.0:P" and "[::]:P" can be configured side by side */
@@ -4178,6 +4448,7 @@ static int open_listener(const listener_cfg *l, char *err, size_t errlen)
         bool any = IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr) && l->dual_stack;
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, any ? &zero : &one, sizeof one);
     }
+#ifdef IP_TRANSPARENT
     if (l->mode == LM_TPROXY &&
         setsockopt(fd, l->addr.ss_family == AF_INET ? SOL_IP : SOL_IPV6,
                    l->addr.ss_family == AF_INET ? IP_TRANSPARENT : IPV6_TRANSPARENT, &one, sizeof one) != 0) {
@@ -4185,6 +4456,9 @@ static int open_listener(const listener_cfg *l, char *err, size_t errlen)
         close(fd);
         return -1;
     }
+#endif
+    /* elsewhere (OpenBSD) a tproxy listener is an ordinary socket that a pf divert-to rule sends the
+     * connections to, as a transparent one */
     if (bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0) {
         snprintf(err, errlen, "listen %s: bind: %s", a, strerror(errno));
         close(fd);
@@ -4215,7 +4489,25 @@ static bool listener_add(worker *w, uint32_t i, uint32_t j, uint32_t k, const sy
         return true;
     if (!k) {
         lsock *l = &w->ls[w->n_ls++];
+#ifdef __linux__
         *l = (lsock){ .fd = open_listener(&c->listeners[j], err, errlen), .index = j, .own = true };
+#else
+        /* SO_REUSEPORT does not spread connections over the sockets of a port here: one socket, which
+         * every worker waits on (the first worker opens it, the others take copies) */
+        static int first[CFG_MAX_LISTENERS], first4[CFG_MAX_LISTENERS];
+        int fd = i == 0 ? (first[j] = open_listener(&c->listeners[j], err, errlen)) : fcntl(first[j], F_DUPFD_CLOEXEC, 3);
+        if (fd < 0 && i > 0)
+            snprintf(err, errlen, "listen: a copy of a listening socket: %s", strerror(errno));
+        *l = (lsock){ .fd = fd, .index = j, .own = i == 0, .shared = g_nw > 1 };
+        listener_cfg v4;
+        if (fd >= 0 && listener_v4_twin(&c->listeners[j], &v4)) {    /* "*:PORT": IPv4 on a socket of its own */
+            l = &w->ls[w->n_ls++];
+            fd = i == 0 ? (first4[j] = open_listener(&v4, err, errlen)) : fcntl(first4[j], F_DUPFD_CLOEXEC, 3);
+            if (fd < 0 && i > 0)
+                snprintf(err, errlen, "listen: a copy of a listening socket: %s", strerror(errno));
+            *l = (lsock){ .fd = fd, .index = j, .own = i == 0, .shared = g_nw > 1 };
+        }
+#endif
         return l->fd >= 0;
     }
     for (size_t s = 0, r = 0; s < nh; s++) {
@@ -4246,7 +4538,7 @@ bool proxy_listen(const config *c, const sysd_sock *handed, size_t n_handed, cha
 {
     g_cfg = c;
     uint32_t rnd;
-    if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd)
+    if (!random_bytes(&rnd, sizeof rnd))
         rnd = (uint32_t)time(NULL) ^ ((uint32_t)getpid() << 16);
     snprintf(g_self_rand, sizeof g_self_rand, "titer-%08x", rnd);
     g_nw = worker_count(c);
@@ -4255,10 +4547,13 @@ bool proxy_listen(const config *c, const sysd_sock *handed, size_t n_handed, cha
         snprintf(err, errlen, "out of memory");
         return false;
     }
-    if ((g_main_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) {
-        snprintf(err, errlen, "eventfd: %s", strerror(errno));
+    int mw[2];
+    if (evq_wake_open(mw) != 0) {
+        snprintf(err, errlen, "%s: %s", EVQ_WAKE_CALL, strerror(errno));
         return false;
     }
+    g_main_wake_r = mw[0];
+    g_main_wake = mw[1];
     uint32_t k[CFG_MAX_LISTENERS] = { 0 };          /* sockets handed over, per listener */
     for (size_t s = 0; s < n_handed; s++)
         k[handed[s].listener]++;
@@ -4266,22 +4561,27 @@ bool proxy_listen(const config *c, const sysd_sock *handed, size_t n_handed, cha
      * that workers connecting to the same upstream do not contend in the kernel's port search; a worker
      * whose share is used up for a destination falls back to the whole range (see connect_upstream). */
     unsigned plo = 0, phi = 0;
+#ifdef __linux__
     FILE *pr = fopen("/proc/sys/net/ipv4/ip_local_port_range", "re");
     if (pr) {
         if (fscanf(pr, "%u %u", &plo, &phi) != 2)
             plo = phi = 0;
         fclose(pr);
     }
+#endif
     uint32_t share = g_nw > 1 && phi > plo ? (phi - plo + 1) / g_nw : 0;
     for (uint32_t i = 0; i < g_nw; i++) {
         worker *w = &g_w[i];
-        w->ep = -1;
-        w->wake = -1;
+        w->ep = w->wake = w->wake_r = -1;
         if (share >= 1024)                          /* else too few ports per worker: the whole range */
             w->port_range = (plo + (i + 1) * share - 1) << 16 | (plo + i * share);
         uint32_t m = 0;
         for (uint32_t j = 0; j < c->n_listeners; j++)
+#ifdef __linux__
             m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 1;
+#else
+            m += k[j] >= g_nw ? (k[j] - i + g_nw - 1) / g_nw : 2;     /* (2: room for an IPv4 twin) */
+#endif
         w->ls = calloc(m, sizeof *w->ls);
         if (!w->ls) {
             snprintf(err, errlen, "out of memory");
@@ -4291,16 +4591,17 @@ bool proxy_listen(const config *c, const sysd_sock *handed, size_t n_handed, cha
             if (!listener_add(w, i, j, k[j], handed, n_handed, c, err, errlen))
                 return false;
         /* here, not in proxy_run: the admin thread (started in between) may wake the workers at once */
-        w->ep = epoll_create1(EPOLL_CLOEXEC);
-        w->wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        pthread_mutex_init(&w->resq.mu, NULL);
-        w->resq.wake = w->wake;
-        if (w->ep < 0 || w->wake < 0) {
-            snprintf(err, errlen, "epoll/eventfd: %s", strerror(errno));
+        int wk[2] = { -1, -1 };
+        w->ep = evq_open();
+        if (w->ep < 0 || evq_wake_open(wk) != 0 || evq_add(w->ep, wk[0], EVQ_IN, SIDE_WAKE) != 0) {
+            snprintf(err, errlen, EVQ_OPEN_CALL ": %s", strerror(errno));
+            evq_wake_close(wk);
             return false;
         }
-        struct epoll_event e = { .events = EPOLLIN, .data.u64 = SIDE_WAKE };
-        epoll_ctl(w->ep, EPOLL_CTL_ADD, w->wake, &e);
+        w->wake_r = wk[0];
+        w->wake = wk[1];
+        pthread_mutex_init(&w->resq.mu, NULL);
+        w->resq.wake = w->wake;
         for (uint32_t j = 0; j < w->n_ls; j++)
             listener_watch(w, &w->ls[j]);
     }
@@ -4344,10 +4645,8 @@ bool proxy_reconfigure(const config *c, char *err, size_t errlen)
 void proxy_upgrade(void)
 {
     atomic_store(&g_upgrade_req, true);
-    uint64_t one = 1;
     if (g_main_wake >= 0) {
-        ssize_t r = write(g_main_wake, &one, sizeof one);
-        (void)r;
+        evq_wake(g_main_wake);
     }
 }
 
@@ -4394,14 +4693,11 @@ bool proxy_term(void)
     dns_drain(dl);
     quic_drain(dl);
     atomic_store(&g_term_note, dl > now ? dl - now : 1);
-    uint64_t one = 1;
     for (uint32_t i = 0; i < g_nw; i++)         /* each worker sees the deadline at once */
         if (g_w && g_w[i].wake >= 0) {
-            ssize_t r = write(g_w[i].wake, &one, sizeof one);
-            (void)r;
+            evq_wake(g_w[i].wake);
         }
-    ssize_t r = write(g_main_wake, &one, sizeof one);
-    (void)r;
+    evq_wake(g_main_wake);
     return true;
 }
 
@@ -4410,14 +4706,11 @@ void proxy_stop(void)
     atomic_store(&g_stop, true);
     dns_halt();
     quic_halt();
-    uint64_t one = 1;
     for (uint32_t i = 0; i < g_nw; i++)
         if (g_w && g_w[i].wake >= 0) {
-            ssize_t r = write(g_w[i].wake, &one, sizeof one);
-            (void)r;
+            evq_wake(g_w[i].wake);
         }
-    ssize_t r = write(g_main_wake, &one, sizeof one);   /* the main thread logs the signal's sender */
-    (void)r;
+    evq_wake(g_main_wake);   /* the main thread logs the signal's sender */
 }
 
 void proxy_signal_from(int sig, int code, int pid, unsigned uid)
@@ -4440,6 +4733,12 @@ static void signal_note(bool term_note)
         return;
     int code = atomic_load(&g_sig_code);
     const char *name = sig == SIGINT ? "SIGINT" : "SIGTERM", *what = stop ? ": stopping" : "";
+#ifndef __linux__
+    /* OpenBSD fills no sender into the siginfo of kill(2): code SI_USER with pid and uid 0 */
+    if (code <= 0 && !atomic_load(&g_sig_pid))
+        log_info("%s from a process (the system does not name it)%s", name, what);
+    else
+#endif
     if (code <= 0)                      /* SI_USER, SI_QUEUE, SI_TKILL: kill(2) and the like name the sender */
         log_info("%s from pid %d (uid %u)%s", name, atomic_load(&g_sig_pid), atomic_load(&g_sig_uid), what);
     else                                /* SI_KERNEL: a terminal's interrupt key, or the kernel itself */
@@ -4472,11 +4771,9 @@ int proxy_run(const config *c)
         uint64_t t = next ? (next > now ? next - now : 0) : UINT64_MAX;
         if (left && left < t)
             t = left;
-        struct pollfd p[2] = { { .fd = g_main_wake, .events = POLLIN }, { .fd = upgrade_fd(), .events = POLLIN } };
+        struct pollfd p[2] = { { .fd = g_main_wake_r, .events = POLLIN }, { .fd = upgrade_fd(), .events = POLLIN } };
         poll(p, 2, t > INT_MAX ? (t == UINT64_MAX ? -1 : INT_MAX) : (int)t);
-        uint64_t v;
-        ssize_t k = read(g_main_wake, &v, sizeof v);
-        (void)k;
+        evq_wake_drain(g_main_wake_r);
         const config *lc = live_acquire();             /* upgrade_timeout, drain_timeout as reloaded */
         atomic_store(&g_drain_cap, lc ? lc->drain_timeout_ms : 0);
         uint64_t note = atomic_exchange(&g_term_note, 0);
@@ -4530,13 +4827,9 @@ int proxy_run(const config *c)
                 close(w->ls[j].fd);
         free(w->ls);
         theap_free(&w->timers);
-        for (uint32_t j = 0; j < w->n_pipes; j++) {
-            close(w->pipes[j][0]);
-            close(w->pipes[j][1]);
-        }
-        w->n_pipes = 0;
+        hold_pool_free(w);
         close(w->ep);
-        close(w->wake);
+        evq_wake_close((int[2]){ w->wake_r, w->wake });
     }
     pthread_mutex_lock(&g_tot);                 /* the workers' totals stay in the metrics */
     for (uint32_t i = 0; i < g_nw; i++) {
@@ -4547,8 +4840,8 @@ int proxy_run(const config *c)
     g_w = NULL;
     pthread_mutex_unlock(&g_tot);
     free(gone);
-    close(g_main_wake);
-    g_main_wake = -1;
+    evq_wake_close((int[2]){ g_main_wake_r, g_main_wake });
+    g_main_wake = g_main_wake_r = -1;
     pthread_mutex_unlock(&g_ctl_one);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     log_info("stopped");

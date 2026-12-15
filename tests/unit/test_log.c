@@ -5,6 +5,7 @@
  * directory, and failures that keep the file in use; no descriptor is left behind.
  */
 #include <dirent.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -18,11 +19,16 @@ static char err[512];
 static int open_fds(void)
 {
     int n = 0;
+#ifdef __linux__
     DIR *d = opendir("/proc/self/fd");
     for (struct dirent *e; d && (e = readdir(d));)
         n += e->d_name[0] != '.';
     if (d)
         closedir(d);
+#else
+    for (int fd = 0; fd < 1024; fd++)               /* no /proc: every descriptor number asked */
+        n += fcntl(fd, F_GETFD) != -1;
+#endif
     return n;
 }
 

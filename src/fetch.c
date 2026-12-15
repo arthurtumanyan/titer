@@ -14,7 +14,6 @@
 #include <string.h>
 #include <strings.h>
 #include <netinet/in.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -121,7 +120,7 @@ static const char *host_port(const char *s, src_url *u, uint16_t defport, char *
         fail(err, errlen, "port '%.16s': expected 1-65535", port);
         return NULL;
     }
-    strcpy(u->host, host);
+    str_copy(u->host, host);
     u->port = (uint16_t)p;
     return slash;
 }
@@ -272,7 +271,7 @@ bool src_url_parse(const char *s, src_url *u, char *err, size_t errlen)
         }
         if (!*path || strlen(path) >= sizeof u->key || !url_chars(path, ":._-/{}"))
             return fail(err, errlen, "redis URL: key: letters, digits and : . _ - / { } only, 1-511 characters");
-        strcpy(u->key, path);
+        str_copy(u->key, path);
         return true;
     }
     if (!strncmp(s, "riak://", 7)) {
@@ -319,7 +318,7 @@ bool http_url_parse(const char *s, src_url *u, char *err, size_t errlen)
         return false;
     if (strlen(path) >= sizeof u->key || !url_chars(path, "/._-~?=&%+:,"))
         return fail(err, errlen, "http URL: path: letters, digits and / . _ - ~ ? = & %% + : , only, up to 511 characters");
-    strcpy(u->key, path);
+    str_copy(u->key, path);
     return true;
 }
 
@@ -988,7 +987,7 @@ static int dns_ask(const struct sockaddr_storage *server, const char *name, uint
     uint8_t msg[512], q[300];
     size_t ql = dns_question(name, type, q, sizeof q);
     uint16_t id;
-    if (!ql || getrandom(&id, sizeof id, 0) != (ssize_t)sizeof id)
+    if (!ql || !random_bytes(&id, sizeof id))
         return -1;
     memset(msg, 0, 12);
     msg[0] = (uint8_t)(id >> 8), msg[1] = (uint8_t)id, msg[2] = 0x01, msg[5] = 1;      /* RD, one question */

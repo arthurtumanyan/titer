@@ -12,7 +12,6 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 
 static pthread_mutex_t f_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t f_cond = PTHREAD_COND_INITIALIZER;
@@ -82,16 +81,15 @@ static res_job *job(const char *host)
 }
 
 /* Waits (bounded) until `want` jobs have come back; returns how many came, freeing them. */
+static int g_wake[2];                       /* the worker's wake-up: [0] polled, [1] in q.wake */
+
 static int collect(int want, int *cancelled)
 {
     int got = 0;
     for (int tries = 0; got < want && tries < 50; tries++) {
-        struct pollfd p = { .fd = q.wake, .events = POLLIN };
-        if (poll(&p, 1, 100) > 0) {
-            uint64_t v;
-            ssize_t k = read(q.wake, &v, sizeof v);
-            (void)k;
-        }
+        struct pollfd p = { .fd = g_wake[0], .events = POLLIN };
+        if (poll(&p, 1, 100) > 0)
+            evq_wake_drain(g_wake[0]);
         for (res_job *j = resolve_take(&q), *nx; j; j = nx) {
             nx = j->next;
             got++;
@@ -126,8 +124,8 @@ static bool threads_end(int ms)
 
 int main(void)
 {
-    q.wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    CHECK(q.wake >= 0);
+    CHECK(evq_wake_open(g_wake) == 0);
+    q.wake = g_wake[1];
 
     /* every thread busy with a slow name, then the queue filled up */
     res_job *busy[RES_THREADS];
@@ -215,6 +213,6 @@ int main(void)
     pthread_mutex_unlock(&g_mu);
     free(late);                                     /* dropped by the thread, not freed */
 
-    close(q.wake);
+    evq_wake_close(g_wake);
     return T_DONE();
 }

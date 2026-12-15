@@ -36,10 +36,12 @@ override_dh_auto_install:
 override_dh_compress:
 	dh_compress -Xusr/share/doc/titer/examples/ -XTHIRD-PARTY-NOTICES
 
-# the unit is enabled and started on installation; an upgrade replaces the running binary with
-# SIGUSR2 in postinst instead of a restart (docs/ADMIN.md "Binary upgrade")
+# the unit is enabled on installation and started by debian/titer.postinst after a check of its configuration (titer -t
+# as the unit's user: a refused one leaves it stopped, without the restarts of a start that fails), and stopped by
+# debian/titer.prerm on removal; an upgrade replaces the running binary with SIGUSR2 in postinst instead of a restart
+# (docs/ADMIN.md "Binary upgrade")
 override_dh_installsystemd:
-	dh_installsystemd -ptiter --no-stop-on-upgrade --no-restart-after-upgrade titer.service
+	dh_installsystemd -ptiter --no-start --no-stop-on-upgrade --no-restart-after-upgrade titer.service
 	dh_installsystemd -ptiter --no-enable --no-start titer.socket
 	# titer-monitoring: neither enabled nor started by the installation (titer-monitoring enable does both), and an
 	# upgrade restarts the running ones (try-restart in debian/titer-monitoring.postinst); --no-stop-on-upgrade: without it

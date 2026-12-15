@@ -3,9 +3,14 @@
 # Copyright (c) 2026 Arthur Tumanyan
 set -e
 
-# the instances of titer@.service (dh_installsystemd stops titer.service, not template instances)
+# the instances of titer@.service (titer.service is stopped below, the template instances here)
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     systemctl stop 'titer@*.service' || true
+fi
+# titer.service (dh_installsystemd --no-start leaves its stop out with its start up to debhelper 13.24, while 13.31
+# adds it: a second stop does nothing; debian/titer.postinst starts it after a check of its configuration)
+if [ -z "${DPKG_ROOT:-}" ] && [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop titer.service > /dev/null || true
 fi
 
 #DEBHELPER#
@@ -13,7 +18,7 @@ fi
 # the removal takes back every system change titer recorded (titer(8) "SYSTEM CHANGES"): the service's stop has taken
 # back its own runtime ones; changes made without the service go
 # now. A removal in favour of a package that replaces this one (in-favour) leaves them to that package.
-if [ "$1" = remove ] && [ "${2:-}" != in-favour ] && [ -x /usr/sbin/titer ]; then
-    /usr/sbin/titer system undo || true
+if [ "$1" = remove ] && [ "${2:-}" != in-favour ] && command -v titer > /dev/null; then
+    titer system undo || true
 fi
 exit 0

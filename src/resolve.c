@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "evq.h"
 #include "resolve.h"
 #include "util.h"
 
@@ -83,9 +84,7 @@ static void *resolver(void *arg)
             j->next = q->head;                  /* the worker takes them all and reverses the list */
             q->head = j;
             pthread_mutex_unlock(&q->mu);
-            uint64_t one = 1;
-            ssize_t k = write(q->wake, &one, sizeof one);
-            (void)k;
+            evq_wake(q->wake);
         }
         pthread_mutex_unlock(&g_mu);
     }

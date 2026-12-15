@@ -21,6 +21,7 @@ The redirect is network address translation (`redirect`): the server sees the ro
 - Linux with nftables (`nft`; every current distribution); the titer machine is the clients' router (their default gateway) for the router part.
 - titer with its service (chapter 2), built with the feature firewall (`titer -V`; every package and the default build have it). Transparent listeners need no capability beyond the unit's; the firewall is loaded by `titer system apply`, which the packaged unit runs as root before titer starts (`ExecStartPre=+`).
 - The router's NAT towards the internet as before (unchanged).
+- On OpenBSD the redirect is a pf `divert-to` rule that titer does not load itself (no feature firewall there): docs/INSTALL.md, section "OpenBSD", has the listener and the pf.conf line; the rest of this chapter is about Linux.
 
 ## Files
 

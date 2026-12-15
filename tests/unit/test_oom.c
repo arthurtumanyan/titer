@@ -429,7 +429,8 @@ int main(void)
     file_oom();
     hostset_oom();
     too_many_rules();
-    upgrade_oom();
+    if (FEAT_upgrade)
+        upgrade_oom();
     config_oom();
     return T_DONE();
 }

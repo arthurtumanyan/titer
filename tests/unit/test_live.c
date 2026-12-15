@@ -111,7 +111,8 @@ int main(void)
     one("", "hello_timeout 1s\n", "");
     one("", "connect_timeout 1s\n", "");
     one("", "idle_timeout 1s\n", "");
-    one("", "upgrade_timeout 1s\n", "");
+    if (FEAT_upgrade)
+        one("", "upgrade_timeout 1s\n", "");
     one("", "drain_timeout 1s\n", "");
     one("", "hello_max 4096\n", "");
     one("", "rules /etc/titer/r.rules\n", "");

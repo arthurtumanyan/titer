@@ -6,12 +6,12 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "egress.h"
+#include "evq.h"
 #include "feature.h"
 #include "health.h"
 #include "lb.h"
@@ -24,7 +24,7 @@
 
 static pthread_t g_th;
 static bool g_running;
-static int g_wake = -1;
+static int g_wake = -1, g_wake_r = -1;   /* written at the stop; polled */
 static atomic_bool g_stop;
 static const config *g_c;             /* the round's configuration (only this thread reads it) */
 
@@ -223,7 +223,7 @@ static void run_batch(target *t, size_t n)
                 finish(&t[idx[j]], false, "no answer within health_timeout");
             break;
         }
-        pf[k].fd = g_wake;
+        pf[k].fd = g_wake_r;
         pf[k].events = POLLIN;
         pf[k].revents = 0;
         int r = poll(pf, k + 1, (int)(deadline - now));
@@ -294,7 +294,7 @@ static void *health_main(void *arg)
         g_c = start;
         live_release(lc);
         for (uint64_t now; !atomic_load(&g_stop) && (now = mono_ms()) < next;) {
-            struct pollfd pf = { .fd = g_wake, .events = POLLIN };
+            struct pollfd pf = { .fd = g_wake_r, .events = POLLIN };
             poll(&pf, 1, (int)(next - now));
         }
     }
@@ -307,11 +307,14 @@ bool health_start(const config *c)
 {
     g_c = c;
     atomic_store(&g_stop, false);
-    if ((g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0)
+    int wk[2];
+    if (evq_wake_open(wk) != 0)
         return false;
+    g_wake_r = wk[0];
+    g_wake = wk[1];
     if (pthread_create(&g_th, NULL, health_main, NULL) != 0) {
-        close(g_wake);
-        g_wake = -1;
+        evq_wake_close(wk);
+        g_wake = g_wake_r = -1;
         return false;
     }
     g_running = true;
@@ -323,11 +326,9 @@ void health_stop(void)
     if (!g_running)
         return;
     atomic_store(&g_stop, true);
-    uint64_t one = 1;
-    ssize_t r = write(g_wake, &one, sizeof one);
-    (void)r;
+    evq_wake(g_wake);
     pthread_join(g_th, NULL);
-    close(g_wake);
-    g_wake = -1;
+    evq_wake_close((int[2]){ g_wake_r, g_wake });
+    g_wake = g_wake_r = -1;
     g_running = false;
 }

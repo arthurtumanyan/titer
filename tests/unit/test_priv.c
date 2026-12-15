@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "t.h"
+#include "util.h"
 
 static uint64_t status_caps(const char *key)
 {
@@ -67,7 +68,7 @@ static void warnings(void)
     int fd = open("t.pid", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
     CHECK(fd >= 0);
     close(fd);
-    strcpy(c.pid_file, "t.pid");
+    str_copy(c.pid_file, "t.pid");
     warned(&c, other, out, sizeof out);
     CHECK_STR(out, "");
     unlink("t.pid");
@@ -82,7 +83,7 @@ static void warnings(void)
     fd = open(users, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
     CHECK(fd >= 0 && fchmod(fd, 0644) == 0);
     close(fd);
-    strcpy(c.admin_users, users);
+    str_copy(c.admin_users, users);
     warned(&c, me, out, sizeof out);
     snprintf(want, sizeof want, "admin_users %s: the logins are readable by group and others (mode 0644)", users);
     CHECK(strstr(out, want) != NULL);
@@ -94,7 +95,7 @@ static void warnings(void)
     CHECK_STR(out, "");
     /* no admin_users, and a pid_file in a directory others can read (/tmp): nothing about logins */
     c.admin_users[0] = '\0';
-    strcpy(c.pid_file, "/tmp/t.pid");
+    str_copy(c.pid_file, "/tmp/t.pid");
     warned(&c, me, out, sizeof out);
     CHECK(strstr(out, "admin_users") == NULL);
     rmdir(dir);

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include "t.h"
 #include "hostset.h"
+#include "util.h"
 
 static hs_stats ST;
 
@@ -155,7 +156,7 @@ static void reference(void)
         for (j = 0; j < model_n && strcmp(model_name[j], n); j++)
             ;
         if (j == model_n) {
-            strcpy(model_name[model_n], n);
+            str_copy(model_name[model_n], n);
             model_kind[model_n++] = k;
         } else {
             model_kind[j] |= k;
@@ -169,7 +170,7 @@ static void reference(void)
         if (rnd(4) == 0) {                                   /* also deeper names */
             char d[70];
             snprintf(d, sizeof d, "q%u.%s", rnd(9), h);
-            strcpy(h, d);
+            str_copy(h, d);
         }
         bool a = hostset_match(s, h), b = model_match(h);
         diff += a != b;

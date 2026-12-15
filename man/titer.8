@@ -40,6 +40,13 @@ It never terminates TLS and needs no certificates.
 Rules in
 .BR titer.conf (5)
 decide per connection whether to allow or refuse it and how to reach the destination.
+.PP
+titer runs on Linux and OpenBSD.
+On OpenBSD it is built without the features upgrade (binary upgrades, SIGUSR2), quic and firewall
+.RB ( "titer system" ),
+transparent listeners take their connections from pf
+.BR divert\-to ,
+and pledge(2) and unveil(2) stand for seccomp and Landlock.
 .SH OPTIONS
 .TP
 .BR \-c ", " \-\-config " \fIfile\fR"
@@ -391,6 +398,8 @@ without
 before the drain's line), or
 .B from the kernel
 for a terminal's interrupt key. The process may have ended since; its id is that of the namespace titer runs in.
+OpenBSD gives no sender for kill(2), so the line there reads
+.BR "SIGTERM from a process (the system does not name it): stopping" .
 .TP
 .B SIGHUP
 Reloads: the configuration file and every rule source are read again and used for new connections; also
@@ -522,11 +531,15 @@ see
 .B seccomp
 in
 .BR titer.conf (5)),
-so that the new process of a binary upgrade does not add the same filter again. Ignored unless that process
-was started by an upgrade and a filter is in place.
+followed by a colon and the identity of the filter (16 hexadecimal digits), so that the new process of a binary
+upgrade does not add the same filter again and does not take over under a filter in mode
+.B yes
+that is not its own (another version or build: it ends with a message, the running titer goes on). The mode
+alone, as set by a titer before the identity, is taken as before. Ignored unless that process was started by an
+upgrade and a filter is in place.
 .TP
 .B TITER_LANDLOCK
-Set by titer once its Landlock rules are in place (see
+Set by titer once its Landlock rules (on OpenBSD: its unveil calls) are in place (see
 .B landlock
 in
 .BR titer.conf (5)),

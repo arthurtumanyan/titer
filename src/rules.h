@@ -106,7 +106,7 @@ typedef struct rule {
 enum dst_state {
     DST_UNKNOWN,                /* a name not looked up yet: a 'dst' rule needs the lookup first */
     DST_KNOWN,                  /* dst_family and dst hold it */
-    DST_NONE                    /* there is none (a reverse or dns listener, a failed lookup) */
+    DST_ABSENT                    /* there is none (a reverse or dns listener, a failed lookup) */
 };
 
 /* Facts about one connection, as seen before deciding. */
@@ -186,7 +186,7 @@ bool rules_have_dst(const ruleset *rs);
 /* Does the ruleset have a rule with a connect_mismatch condition? */
 bool rules_have_cmismatch(const ruleset *rs);
 
-/* Fills the facts' destination from ss (IPv4-mapped IPv6 as IPv4); NULL or no family: DST_NONE. */
+/* Fills the facts' destination from ss (IPv4-mapped IPv6 as IPv4); NULL or no family: DST_ABSENT. */
 void facts_set_dst(conn_facts *f, const struct sockaddr_storage *ss);
 
 size_t rules_count(const ruleset *rs);

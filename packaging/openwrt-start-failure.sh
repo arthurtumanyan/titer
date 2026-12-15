@@ -25,6 +25,7 @@ for r; do
     echo "=== $image $(docker image inspect --format '{{index .RepoDigests 0}}' "$image" 2> /dev/null)" > "$log"
     name=titer-owrt-startfail-$r-$$
     docker run -d --name "$name" --privileged --memory=1g --memory-swap=1g --pids-limit=1024 \
+        -v "$ROOT/packaging/container-init/openwrt-inittab:/etc/inittab:ro" -v "$ROOT/packaging/container-init/noop:/sbin/udevtrigger:ro" \
         -v "$ROOT":/src:ro -v "$pkgs":/out:ro "$image" /sbin/init > /dev/null
     # procd has run every init script (bounded: 120 s)
     i=0

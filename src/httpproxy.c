@@ -33,7 +33,7 @@ static bool authority(const uint8_t *p, size_t n, uint16_t def, px_req *q)
     if (p[0] != '[') {
         if (!q->r.host_valid)               /* neither a host name nor an IPv4 address */
             return false;
-        strcpy(q->target, q->r.host);
+        str_copy(q->target, q->r.host);
         return true;
     }
     const uint8_t *rb = memchr(p, ']', n);
@@ -47,7 +47,7 @@ static bool authority(const uint8_t *p, size_t n, uint16_t def, px_req *q)
     h[hl] = '\0';
     if (!parse_ip(h, &ss, &sl) || ss.ss_family != AF_INET6)
         return false;
-    strcpy(q->target, h);
+    str_copy(q->target, h);
     return true;
 }
 
@@ -100,7 +100,7 @@ int px_parse(const uint8_t *b, size_t n, size_t max, px_req *q)
                 if (colon && (size_t)(colon - cred) < sizeof q->user && strlen(colon + 1) < sizeof q->pass) {
                     memcpy(q->user, cred, (size_t)(colon - cred));
                     q->user[colon - cred] = '\0';
-                    strcpy(q->pass, colon + 1);
+                    str_copy(q->pass, colon + 1);
                     q->has_auth = true;
                 }
             }

@@ -13,12 +13,12 @@
 #include <time.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/random.h>
 
 #include "feature.h"
 #include "rules.h"
 #include "headers.h"
 #include "log.h"
+#include "util.h"
 
 /* ---------------------------------------------------------------------------
  * Host index: one open-addressing table. Keys are the normalized pattern with a
@@ -260,7 +260,7 @@ static bool parse_upstream(const char *s, upstream_t *u)
     char buf[TITER_HOST_MAX + 16];
     if (strlen(s) >= sizeof buf)
         return false;
-    strcpy(buf, s);
+    str_copy(buf, s);
     u->weight = 1;
     char *at = strchr(buf, '@');
     if (at) {
@@ -282,7 +282,7 @@ static bool parse_upstream(const char *s, upstream_t *u)
         socklen_t l;
         if (!parse_ip(host, &ss, &l) || ss.ss_family != AF_INET6)
             return false;
-        strcpy(u->host, host);
+        str_copy(u->host, host);
     } else {
         colon = strrchr(buf, ':');
         if (!colon || colon == buf)
@@ -293,7 +293,7 @@ static bool parse_upstream(const char *s, upstream_t *u)
         if (parse_ip(host, &ss, &l)) {
             if (ss.ss_family != AF_INET)
                 return false;              /* IPv6 needs brackets */
-            strcpy(u->host, host);
+            str_copy(u->host, host);
         } else if (hostname_normalize((const uint8_t *)host, strlen(host), u->host) < 0) {
             return false;
         }
@@ -407,7 +407,7 @@ static bool parse_match(char **tok, int n, rule_t *r, char *err, size_t errlen)
             for (int j = 0; j < m; j++) {
                 if (strlen(items[j]) >= RULE_NAME_MAX)
                     return fail(err, errlen, "list name '%.64s' longer than %d", items[j], RULE_NAME_MAX - 1);
-                strcpy(r->hostlists[r->n_hostlists++], items[j]);
+                str_copy(r->hostlists[r->n_hostlists++], items[j]);
             }
         } else if (!strcmp(k, "nohost")) {
             ONCE(seen_nohost);
@@ -436,7 +436,7 @@ static bool parse_match(char **tok, int n, rule_t *r, char *err, size_t errlen)
             for (int j = 0; j < m; j++) {
                 if (strlen(items[j]) >= RULE_NAME_MAX)
                     return fail(err, errlen, "listener name '%.64s' longer than %d", items[j], RULE_NAME_MAX - 1);
-                strcpy(r->listeners[r->n_listeners++], items[j]);
+                str_copy(r->listeners[r->n_listeners++], items[j]);
             }
         } else if (!strcmp(k, "proto")) {
             ONCE(seen_proto); NEED_ARG();
@@ -457,7 +457,7 @@ static bool parse_match(char **tok, int n, rule_t *r, char *err, size_t errlen)
             for (int j = 0; j < m; j++) {
                 if (strlen(items[j]) >= sizeof r->alpn[0])
                     return fail(err, errlen, "alpn '%.64s' too long", items[j]);
-                strcpy(r->alpn[r->n_alpn++], items[j]);
+                str_copy(r->alpn[r->n_alpn++], items[j]);
             }
         } else if (!strcmp(k, "ja4")) {
             ONCE(seen_ja4); NEED_ARG();
@@ -544,12 +544,20 @@ static bool parse_action(char **tok, int n, rule_t *r, char *err, size_t errlen)
             ONCE(seen_dev); NEED_ARG();
             if (!valid_ifname(v))
                 return fail(err, errlen, "dev '%.64s' is not a valid interface name", v);
-            strcpy(r->dev, v);
+#ifndef __linux__
+            return fail(err, errlen, "dev: binding a connection to an interface (SO_BINDTODEVICE) is Linux-only; "
+                        "'bind' to an address of that interface instead");
+#endif
+            str_copy(r->dev, v);
         } else if (!strcmp(k, "mark")) {
             ONCE(seen_mark); NEED_ARG();
             uint64_t mk;
             if (!parse_uint(v, UINT32_MAX, &mk))
                 return fail(err, errlen, "mark '%.64s': expected a number up to 0xffffffff", v);
+#ifndef __linux__
+            return fail(err, errlen, "mark: the packet mark (SO_MARK) is Linux-only; pf rules can match by "
+                        "'bind' address instead");
+#endif
             r->mark = (uint32_t)mk;
             r->has_mark = true;
         } else if (!strcmp(k, "upstream")) {
@@ -641,7 +649,7 @@ bool rule_parse_line(const char *line, rule_t *r, char *err, size_t errlen)
     r->cmismatch = -1;
     if (strlen(line) >= sizeof buf)
         return fail(err, errlen, "line longer than %zu bytes", sizeof buf - 1);
-    strcpy(buf, line);
+    str_copy(buf, line);
     for (char *p = buf;;) {
         while (*p == ' ' || *p == '\t')
             p++;
@@ -736,7 +744,7 @@ static bool build_index(ruleset *rs)
                 continue;
             }
             key[0] = hp->kind == HOST_EXACT ? '=' : hp->kind == HOST_SUB ? '*' : '.';
-            strcpy(key + 1, hp->pattern);
+            str_copy(key + 1, hp->pattern);
             if (!tab_add(rs, key, i))
                 return false;
         }
@@ -839,7 +847,7 @@ bool rules_add_list(ruleset *rs, const char *name, hostset *set, char *err, size
         hostset_free(set);
         return fail(err, errlen, "list '%.64s': more than %d lists, or the name is too long", name, RULES_MAX_HOSTLISTS);
     }
-    strcpy(rs->list_name[rs->n_lists], name);
+    str_copy(rs->list_name[rs->n_lists], name);
     rs->list_set[rs->n_lists++] = set;
     return true;
 }
@@ -1057,7 +1065,7 @@ bool rules_have_cmismatch(const ruleset *rs)
 void facts_set_dst(conn_facts *f, const struct sockaddr_storage *ss)
 {
     if (!ss || !ss->ss_family) {
-        f->dst_state = DST_NONE;
+        f->dst_state = DST_ABSENT;
         return;
     }
     uint8_t a[16];
@@ -1270,10 +1278,10 @@ bool facts_parse(const char *text, uint16_t now_mow, facts_buf *fb, char *err, s
     f->proto = P_TLS;
     f->tls_version = 0x0304;
     f->minute_of_week = now_mow;
-    f->dst_state = DST_NONE;
+    f->dst_state = DST_ABSENT;
     if (strlen(text) >= sizeof buf)
         return fail(err, errlen, "facts longer than %zu bytes", sizeof buf - 1);
-    strcpy(buf, text);
+    str_copy(buf, text);
     for (char *p = strtok(buf, " \t"); p; p = strtok(NULL, " \t")) {
         if (n == 64)
             return fail(err, errlen, "too many words");
@@ -1309,7 +1317,7 @@ bool facts_parse(const char *text, uint16_t now_mow, facts_buf *fb, char *err, s
         } else if (!strcmp(k, "listener")) {
             if (strlen(v) >= sizeof fb->listener)
                 return fail(err, errlen, "listener name too long");
-            strcpy(fb->listener, v);
+            str_copy(fb->listener, v);
             f->listener = fb->listener;
         } else if (!strcmp(k, "proto")) {
             if (!strcmp(v, "tls")) f->proto = P_TLS;
@@ -1335,7 +1343,7 @@ bool facts_parse(const char *text, uint16_t now_mow, facts_buf *fb, char *err, s
         } else if (!strcmp(k, "ja4")) {
             if (strlen(v) >= sizeof fb->ja4)
                 return fail(err, errlen, "ja4 too long");
-            strcpy(fb->ja4, v);
+            str_copy(fb->ja4, v);
             f->ja4 = fb->ja4;
         } else if (!strcmp(k, "ech")) {
             if (!strcmp(v, "yes")) f->ech = true;

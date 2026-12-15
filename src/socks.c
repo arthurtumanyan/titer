@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan */
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <string.h>
 
 #include "socks.h"

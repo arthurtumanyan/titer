@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/un.h>
 #include "t.h"
 #include "config.h"
 #include "feature.h"
@@ -15,11 +16,13 @@
  * definition takes the C library's place in the test binary. */
 static int fd_flags = -1;
 
+#ifdef AT_EMPTY_PATH
 int fstat(int fd, struct stat *st)
 {
     fd_flags = fcntl(fd, F_GETFD);
     return fstatat(fd, "", st, AT_EMPTY_PATH);
 }
+#endif
 
 static char dir[200];                    /* $TMPDIR/titer-test-XXXXXX, checked in main */
 static char err[600];
@@ -78,7 +81,9 @@ static void reading(void)
     put("cloexec", "x\n", 2);
     fd_flags = -1;
     t = rd("cloexec", 100); CHECK(t && !strcmp(t, "x\n")); free(t);
+#ifdef AT_EMPTY_PATH
     CHECK(fd_flags >= 0 && (fd_flags & FD_CLOEXEC));
+#endif
 }
 
 static void loading(void)
@@ -143,23 +148,27 @@ static void loading(void)
     snprintf(p, sizeof p, "%s/lim2.conf", dir);
     CHECK(!config_load(p, &c, err, sizeof err));
     CHECK(strstr(err, "too long after joining") != NULL);
-    /* admin_socket: at most 107 bytes after joining too (titer -t accepts no socket titer cannot open) */
+    /* admin_socket: at most sizeof sun_path - 1 bytes after joining too (107 on Linux, 103 on OpenBSD; titer -t
+     * accepts no socket titer cannot open) */
     if (FEAT_admin) {
-        size_t sl = dl < 100 ? 107 - dl : 7;                /* a $TMPDIR that long: the check below fails */
-        CHECK(dl < 100);
+        const size_t um = sizeof ((struct sockaddr_un *)0)->sun_path - 1;
+        size_t sl = dl < um - 7 ? um - dl : 7;              /* a $TMPDIR that long: the check below fails */
+        CHECK(dl < um - 7);
         memset(name, 's', sizeof name);
-        name[sl] = '\0';                                    /* joined: 107 bytes */
+        name[sl] = '\0';                                    /* joined: um bytes */
         n = snprintf(conf, sizeof conf, "listen 127.0.0.1:1 reverse\nadmin_socket %s\n", name);
         put("sock.conf", conf, (size_t)n);
         snprintf(p, sizeof p, "%s/sock.conf", dir);
-        CHECK(config_load(p, &c, err, sizeof err) && strlen(c.admin_unix) == 107);
+        CHECK(config_load(p, &c, err, sizeof err) && strlen(c.admin_unix) == um);
         name[sl] = 's';
-        name[sl + 1] = '\0';                                /* joined: 108 bytes */
+        name[sl + 1] = '\0';                                /* joined: um + 1 bytes */
         n = snprintf(conf, sizeof conf, "listen 127.0.0.1:1 reverse\nadmin_socket %s\n", name);
         put("sock.conf", conf, (size_t)n);
         CHECK(!config_load(p, &c, err, sizeof err));
-        CHECK(strstr(err, "sock.conf: admin_socket: a unix socket path has at most 107 bytes, 108 after joining") != NULL ||
-              (fprintf(stderr, "  '%s'\n", err), 0));
+        char want_msg[120];
+        snprintf(want_msg, sizeof want_msg, "sock.conf: admin_socket: a unix socket path has at most %zu bytes, %zu after joining",
+                 um, um + 1);
+        CHECK(strstr(err, want_msg) != NULL || (fprintf(stderr, "  '%s'\n", err), 0));
     }
     /* errors from reading and from parsing are passed through */
     snprintf(p, sizeof p, "%s/none.conf", dir);

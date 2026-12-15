@@ -7,6 +7,7 @@
  * stops titer with SIGSYS after a line on stderr that names it; with seccomp log the kernel only
  * logs it. A binary upgrade inherits the filter; the new titer adds its own only when its mode
  * differs. Architectures without a filter, and kernels without seccomp, run without one (warning).
+ * On OpenBSD the same setting pledges titer instead (src/pledge.c).
  */
 #ifndef TITER_SECCOMP_H
 #define TITER_SECCOMP_H
@@ -15,9 +16,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <linux/filter.h>
-
 #include "config.h"
+
+#ifdef __linux__
+#include <linux/filter.h>
 
 /* the x32 marker of system call numbers (asm/unistd.h); musl's <sys/syscall.h> does not define it */
 #if defined(__x86_64__) && !defined(__X32_SYSCALL_BIT)
@@ -31,7 +33,9 @@ size_t seccomp_build(int mode, struct sock_filter *out, size_t max);
 /* AUDIT_ARCH_x of this build; 0 when it has no filter */
 uint32_t seccomp_arch(void);
 
-/* Installs the filter for mode; inherited: titer started from a binary upgrade. */
+#endif
+
+/* Installs the filter for mode; inherited: titer started from a binary upgrade. OpenBSD: pledge(2) (pledge.c). */
 bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen);
 
 #endif

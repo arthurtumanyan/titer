@@ -4,7 +4,7 @@
 
 titer reads only what a client announces at the start of a connection: the server name (SNI), the ALPN protocols, the offered TLS version, an Encrypted Client Hello extension, the client's JA4 fingerprint, or the `Host` of a plain HTTP request. From these facts, the client's address, the listener and the time of day, the first matching rule decides what happens to the connection: allow or deny it, which source address, interface, firewall mark, upstream proxy or backend to use, and how much bandwidth to give it. No certificates are needed, and the traffic is relayed as it is. Rules come from files, host lists, Redis or Riak and change while titer runs.
 
-titer links only libc in its default build and runs on Linux.
+titer links only libc in its default build and runs on Linux and OpenBSD.
 
 ## What it is used for
 
@@ -18,7 +18,7 @@ titer links only libc in its default build and runs on Linux.
 ## What it does not do
 
 - With Encrypted Client Hello only the outer, public name is visible. titer detects ECH (`ech yes` in a rule) and can apply a policy to it, such as a deny.
-- Builds, packages and tests exist for Linux so far. The Linux-specific parts are transparent mode (nftables or iptables, `SO_ORIGINAL_DST`, TPROXY) and the zero-copy relay (`splice()`).
+- Packages exist for Linux; OpenBSD has an rc.d script and a port skeleton (docs/INSTALL.md "OpenBSD"). On OpenBSD titer uses the system's own interfaces: kqueue, `SO_SPLICE` for the zero-copy relay, pf `divert-to` for transparent mode, pledge and unveil in place of seccomp and Landlock. Binary upgrades, quic listeners and the firewall feature (nftables, iptables, TPROXY) are Linux only, and so are the rule words `dev` and `mark`.
 
 ## Quick start
 

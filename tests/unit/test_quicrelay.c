@@ -23,6 +23,7 @@ static int t_clock_gettime(clockid_t id, struct timespec *ts);
 #include <arpa/inet.h>
 #include "metrics.h"
 #include "t.h"
+#include "util.h"
 
 static uint64_t t_mono;                 /* ms; 0: the real clock */
 
@@ -146,7 +147,7 @@ static void records(void)
     flow *f = flow_new(0, &p, &o);
     CHECK(f != NULL);
     char line[1024];
-    strcpy(f->host, "a.example");
+    str_copy(f->host, "a.example");
     f->proto = P_QUIC;
     f->up = 1234;
     f->down = 56789;
@@ -348,15 +349,15 @@ static void facts(void)
     conn_facts fs;
     char host[TITER_HOST_MAX + 1], ja4[JA4_LEN + 1];
     f->peer = v4("10.1.0.2", 5000);
-    strcpy(th->sni, "a.example");
+    str_copy(th->sni, "a.example");
     th->sni_valid = true;
     memset(host, 'x', sizeof host);
     hello_facts(f, th, &fs, host, ja4);
     CHECK(!strcmp(host, "a.example") && fs.host == host);
     /* after a Retry: the same name and rule (no rules: none) */
-    strcpy(f->host, "a.example");
+    str_copy(f->host, "a.example");
     CHECK(same_decision(f, th));
-    strcpy(th->sni, "b.example");
+    str_copy(th->sni, "b.example");
     CHECK(!same_decision(f, th));
     /* a name of the largest size, into the flow's own field: the fields after it stay */
     memset(th->sni, 'a', TITER_HOST_MAX);
@@ -515,7 +516,7 @@ static void timeouts(void)
     res_job *j = calloc(1, sizeof *j);
     CHECK(f && j);
     if (f && j) {
-        strcpy(j->host, "slow.example");
+        str_copy(j->host, "slow.example");
         j->owner = f;
         f->res = j;
         f->state = F_RESOLVE;
@@ -622,7 +623,7 @@ int main(void)
     config_defaults(&cfg);
     cfg.n_listeners = 2;
     cfg.listeners[0].mode = cfg.listeners[1].mode = LM_QUIC;
-    strcpy(cfg.listeners[0].name, "q");
+    str_copy(cfg.listeners[0].name, "q");
     g_c = &cfg;
     table();
     addresses();

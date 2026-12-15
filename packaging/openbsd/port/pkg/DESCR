@@ -1,0 +1,8 @@
+titer routes TLS, QUIC and plain HTTP connections by the hostname a client
+asks for, without decrypting anything: it reads the TLS ClientHello (SNI,
+ALPN, JA4), the QUIC Initial or the HTTP Host header, matches its rules and
+relays the connection, or refuses it. It also serves as an explicit HTTP and
+SOCKS proxy with logins, and as a small DNS server for its rules.
+
+On OpenBSD titer uses kqueue, SO_SPLICE for the relay, pf divert-to for
+transparent mode, unveil and pledge.

@@ -124,9 +124,7 @@ try:
     boot = sh("docker", "run", "-d", "--rm", "--name", NAME, "--label", "titer-test", "--privileged",
               "--cgroupns=private", "--network", "none", "--memory", "768m", "--memory-swap", "768m",
               "--pids-limit", "1024", "--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp",
-              "-v", "/dev/null:/etc/systemd/system/systemd-binfmt.service:ro",
-              "-v", "/dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.automount:ro",
-              "-v", "/dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.mount:ro",
+              "-e", "container=docker", "-v", f"{ROOT}/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro",
               "-v", f"{W}:/w:ro", "--entrypoint", "/lib/systemd/systemd", IMG)
     up = boot.returncode == 0 and wait_for(lambda: sh("docker", "exec", NAME, "systemctl", "is-system-running",
                                                      timeout=10).stdout.strip() in ("running", "degraded"), 60)

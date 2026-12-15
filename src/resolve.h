@@ -24,7 +24,7 @@
 typedef struct res_done_q {
     pthread_mutex_t mu;
     struct res_job *head;
-    int wake;                           /* the worker's eventfd */
+    int wake;                           /* the worker's wake-up descriptor (evq_wake) */
 } res_done_q;
 
 typedef struct res_job {

@@ -5,11 +5,11 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <sys/random.h>
 
 #include "config.h"
 #include "log.h"
 #include "users.h"
+#include "util.h"
 
 /* each byte pair px_users_check compares; tests/unit/test_users.c counts them (nothing in titer) */
 #ifndef PX_CT_TOUCH
@@ -55,7 +55,7 @@ static bool make_buckets(px_users *us)
     us->nb = 1;
     while (us->nb < us->n)
         us->nb <<= 1;
-    if (getrandom(&us->seed, sizeof us->seed, 0) != (ssize_t)sizeof us->seed)
+    if (!random_bytes(&us->seed, sizeof us->seed))
         us->seed = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(uintptr_t)us;     /* the bound holds without it */
     us->bstart = calloc(us->nb + 1, sizeof *us->bstart);
     us->bent = malloc((us->n ? us->n : 1) * sizeof *us->bent);
@@ -139,8 +139,8 @@ px_users *px_users_parse(char *text, const char *path, bool may_be_empty, uint32
         }
         *colon = '\0';
         px_entry *en = &us->u[us->n++];
-        strcpy(en->user, line);
-        strcpy(en->pass, colon + 1);
+        str_copy(en->user, line);
+        str_copy(en->pass, colon + 1);
         en->ln = (uint8_t)strlen(en->user);
         en->la = (uint8_t)strlen(en->pass);
         en->feat = PXF_ALL;
@@ -164,8 +164,8 @@ px_users *px_users_parse(char *text, const char *path, bool may_be_empty, uint32
             snprintf(err, errlen, "%s:%u: the user of line %u again (each user once)", path, b, a);
             goto bad;
         }
-    if (getrandom(us->dummy.user, sizeof us->dummy.user, 0) != (ssize_t)sizeof us->dummy.user ||
-        getrandom(us->dummy.pass, sizeof us->dummy.pass, 0) != (ssize_t)sizeof us->dummy.pass)
+    if (!random_bytes(us->dummy.user, sizeof us->dummy.user) ||
+        !random_bytes(us->dummy.pass, sizeof us->dummy.pass))
         memset(&us->dummy, 0x5a, sizeof us->dummy);
     us->dummy.ln = PX_USER_MAX - 1;
     us->dummy.la = PX_PASS_MAX - 1;
@@ -289,7 +289,7 @@ static uint64_t g_fpkey;
 static pthread_once_t g_fpkey_once = PTHREAD_ONCE_INIT;
 static void fpkey_init(void)
 {
-    if (getrandom(&g_fpkey, sizeof g_fpkey, 0) != (ssize_t)sizeof g_fpkey)
+    if (!random_bytes(&g_fpkey, sizeof g_fpkey))
         g_fpkey = 0x6a09e667f3bcc908ULL ^ (uint64_t)(uintptr_t)&g_fpkey;
 }
 

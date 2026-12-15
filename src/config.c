@@ -98,7 +98,7 @@ void config_defaults(config *c)
     c->health_fall = 3;
     c->source_interval_ms = 60000;
     c->source_timeout_ms = 3000;
-    strcpy(c->redis_channel, "titer:reload");
+    str_copy(c->redis_channel, "titer:reload");
     c->classifier_timeout_ms = 500;
     c->classifier_ttl_ms = 60000;
     c->account_max = FEAT_account ? 1024 : 0;
@@ -196,7 +196,7 @@ static bool parse_answer(const char *v, listener_cfg *l, char *err, size_t errle
     char buf[512];
     if (!*v || strlen(v) >= sizeof buf)
         return fail(err, errlen, "answer: expected IP,IP,...");
-    strcpy(buf, v);
+    str_copy(buf, v);
     l->n_answer4 = l->n_answer6 = 0;
     for (char *save = NULL, *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
         struct sockaddr_storage ss;
@@ -263,7 +263,7 @@ static bool parse_listen(char **a, int n, config *c, char *err, size_t errlen)
             for (uint32_t j = 0; j < c->n_listeners; j++)
                 if (!strcmp(c->listeners[j].name, nm))
                     return fail(err, errlen, "listener name '%.64s' used twice", nm);
-            strcpy(l->name, nm);
+            str_copy(l->name, nm);
         } else if (!strcmp(a[i], "proxy_protocol")) {
             if (!FEAT_proxyproto)
                 return fail(err, errlen, "listen option 'proxy_protocol': %s", FEAT_MISSING("proxyproto"));
@@ -322,7 +322,7 @@ static bool path_arg(const char *v, char *dst, const char *k, char *err, size_t 
 {
     if (strlen(v) >= CFG_PATH_MAX)          /* words are never empty */
         return fail(err, errlen, "%s: path longer than %d bytes", k, CFG_PATH_MAX - 1);
-    strcpy(dst, v);
+    str_copy(dst, v);
     return true;
 }
 
@@ -410,7 +410,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
             for (uint32_t j = 0; j < c->n_fw_ifaces; j++)
                 if (!strcmp(c->fw_ifaces[j], a[i]))
                     return fail(err, errlen, "firewall_interfaces '%.64s' given twice", a[i]);
-            strcpy(c->fw_ifaces[c->n_fw_ifaces++], a[i]);
+            str_copy(c->fw_ifaces[c->n_fw_ifaces++], a[i]);
         }
     } else if (!strcmp(k, "firewall_ports") || !strcmp(k, "firewall_quic_ports")) {
         bool q = k[9] == 'q';
@@ -525,7 +525,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
     } else if (!strcmp(k, "user")) {
         if (strlen(val) > 32 || strspn(val, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != strlen(val) || val[0] == '-')
             return fail(err, errlen, "user '%.64s' is not a valid user name", val);
-        strcpy(c->user, val);
+        str_copy(c->user, val);
     } else if (!strcmp(k, "seccomp")) {
         if (!strcmp(val, "yes")) c->seccomp = SC_YES;
         else if (!strcmp(val, "no")) c->seccomp = SC_NO;
@@ -660,7 +660,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         char e[160];
         if (!src_url_parse(a[2], &u, e, sizeof e))
             return fail(err, errlen, "list %.31s '%.64s': %s", a[1], shown(a[2]), e);
-        strcpy(l->name, a[1]);
+        str_copy(l->name, a[1]);
         l->format = (uint8_t)f;
         if (!path_arg(a[2], l->path, k, err, errlen))
             return false;
@@ -675,7 +675,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         if (val[0] != '/' || strlen(val) >= sizeof c->classifier)
             return fail(err, errlen, "classifier: expected the absolute path of a unix socket (at most %zu bytes)",
                         sizeof c->classifier - 1);
-        strcpy(c->classifier, val);
+        str_copy(c->classifier, val);
     } else if (!strcmp(k, "classifier_timeout") || !strcmp(k, "classifier_ttl")) {
         bool to = k[11] == 't' && k[12] == 'i';
         if (!parse_duration_ms(val, &v) || (to ? (v < 10 || v > 10000) : v > 86400000))
@@ -705,7 +705,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         if (word > 6)
             return fail(err, errlen, "proxy_role: expected at most six features");
         px_role *role = &c->proxy_roles[c->n_proxy_roles++];
-        strcpy(role->name, val);
+        str_copy(role->name, val);
         role->features = mask;
     } else if (!strcmp(k, "open_proxy")) {
         if (strcmp(val, "yes") && strcmp(val, "no"))
@@ -714,7 +714,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
     } else if (!strcmp(k, "proxy_name")) {
         if (!http_via_name_ok(val))
             return fail(err, errlen, "proxy_name '%.64s': expected 1-63 letters, digits, '.', '_' or '-'", val);
-        strcpy(c->proxy_name, val);
+        str_copy(c->proxy_name, val);
     } else if (!strcmp(k, "proxy_users_max")) {
         if (!parse_uint(val, PX_USERS_LIMIT, &v) || v < 1)
             return fail(err, errlen, "proxy_users_max: expected 1-%d", PX_USERS_LIMIT);
@@ -790,7 +790,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         else if (strlen(val) >= sizeof c->redis_channel)
             return fail(err, errlen, "redis_channel: at most %zu characters", sizeof c->redis_channel - 1);
         else
-            strcpy(c->redis_channel, val);
+            str_copy(c->redis_channel, val);
     } else if (!strcmp(k, "health_check")) {
         if (!strcmp(val, "off")) c->health_check = HC_OFF;
         else if (!strcmp(val, "tcp")) c->health_check = HC_TCP;
@@ -921,7 +921,7 @@ bool config_parse(const char *text, const char *origin, config *c, char *err, si
             if (k == c->n_pwfiles && c->n_pwfiles == CFG_MAX_PWFILES)
                 return fail(err, errlen, "%s:%u: more than %d password files", origin, lineno, CFG_MAX_PWFILES);
             if (k == c->n_pwfiles)
-                strcpy(c->pwfiles[c->n_pwfiles++], pf);
+                str_copy(c->pwfiles[c->n_pwfiles++], pf);
             char key[CFG_PWKEY_MAX];
             unsigned kf;
             int kr = src_url_pwkey(a[i], key, &kf);
@@ -938,7 +938,7 @@ bool config_parse(const char *text, const char *origin, config *c, char *err, si
                 return fail(err, errlen, "%s:%u: more than %d Redis URLs with password_file that differ in server, "
                             "user or file", origin, lineno, CFG_MAX_PWKEYS);
             if (k == c->n_pwkeys)
-                strcpy(c->pwkeys[c->n_pwkeys++], key);
+                str_copy(c->pwkeys[c->n_pwkeys++], key);
         }
         if (no_system_changes && (c->firewall || c->forwarding))
             return fail(err, errlen, "%s:%u: firewall and forwarding cannot be enabled with --no-system-changes",
@@ -1017,9 +1017,14 @@ void config_keepalive(int fd, int fam, const config *c)
      *. A peer that is gone while data waits for it is noticed by the relay (ka_check in
      * src/proxy.c) from the socket's TCP_INFO. */
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+#ifdef TCP_KEEPIDLE
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#else
+    /* OpenBSD: no per-socket times; the system's sysctl net.inet.tcp.keepidle and keepintvl hold */
+    (void)idle, (void)intvl, (void)cnt;
+#endif
 }
 
 const char *config_own_socket(const config *c, const struct sockaddr_storage *dst, bool udp)
@@ -1185,4 +1190,24 @@ bool config_load_text(const char *text, const char *path, config *c, char *err, 
     if (FEAT_firewall && !sys_config_check(c, path, err, errlen))
         return false;
     return true;
+}
+
+bool listener_v4_twin(const listener_cfg *l, listener_cfg *v4)
+{
+#ifdef __OpenBSD__
+    if (!l->dual_stack || l->addr.ss_family != AF_INET6)
+        return false;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = ((const struct sockaddr_in6 *)&l->addr)->sin6_port,
+                             .sin_addr.s_addr = htonl(INADDR_ANY) };
+    *v4 = *l;
+    memset(&v4->addr, 0, sizeof v4->addr);
+    memcpy(&v4->addr, &a, sizeof a);
+    v4->addr_len = sizeof a;
+    v4->dual_stack = false;
+    return true;
+#else
+    (void)l;
+    (void)v4;
+    return false;
+#endif
 }

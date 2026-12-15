@@ -23,6 +23,17 @@
 #include "config.h"
 #include "classify.h"
 #include "fetch.h"
+#include "util.h"
+
+/* the address of the test's "Redis" server named by a name: 127.0.0.2 where the whole of 127/8 is this
+ * machine's (Linux); OpenBSD's lo0 has 127.0.0.1 alone */
+#ifdef __linux__
+#define LAB_LO "127.0.0.2"
+#define LAB_LO_LAST 2
+#else
+#define LAB_LO "127.0.0.1"
+#define LAB_LO_LAST 1
+#endif
 
 static char err[256];
 
@@ -206,7 +217,7 @@ static void pwfile_urls(void)
     }
     char longpw[200];
     memset(longpw, 'x', 128);
-    strcpy(longpw + 128, "\n");                                          /* 128 bytes and the line break */
+    str_copy(longpw + 128, "\n");                                          /* 128 bytes and the line break */
     put_file(p[0], longpw, 0600);
     CHECK(!fetch_pwfiles_load((const char (*)[CFG_PATH_MAX])p, 1, getuid(), err, sizeof err) && strstr(err, "limit"));
     longpw[127] = '\n';
@@ -1070,7 +1081,11 @@ static void network(void)
     src_url_parse("redis://255.255.255.255:6379/k", &u, err, sizeof err);
     t = fetch_text(&u, false, etag, &unch, 500, err, sizeof err);
     char unreach[96];
+#ifdef __linux__
     snprintf(unreach, sizeof unreach, "255.255.255.255:6379: %s", strerror(ENETUNREACH));   /* the C library's text */
+#else
+    snprintf(unreach, sizeof unreach, "255.255.255.255:6379: %s", strerror(EINVAL));        /* OpenBSD's errno */
+#endif
     CHECK((!t && strstr(err, unreach)) || (fprintf(stderr, "  %s\n", err), 0));
     /* a name that cannot be resolved (a 64-character label is not a DNS name: no query is sent) */
     char bad[120];
@@ -1113,6 +1128,7 @@ static void error_texts(void)
 }
 
 /* a connection the server never completes (its accept queue full): the time-out, not success */
+#ifdef __linux__
 static void dial_pending(void)
 {
     /* proves: F-SRC-REDIS */
@@ -1122,7 +1138,7 @@ static void dial_pending(void)
     CHECK(l >= 0 && c >= 0 && bind(l, (struct sockaddr *)&a, al) == 0 && listen(l, 0) == 0 &&
           getsockname(l, (struct sockaddr *)&a, &al) == 0 && connect(c, (struct sockaddr *)&a, al) == 0);
     src_url u = { .kind = SRC_REDIS, .port = ntohs(a.sin_port) };
-    strcpy(u.host, "127.0.0.1");
+    str_copy(u.host, "127.0.0.1");
     err[0] = '\0';
     int fd = fetch_dial(&u, 200, 0, err, sizeof err);
     CHECK(fd < 0 && strstr(err, "timed out"));
@@ -1131,6 +1147,7 @@ static void dial_pending(void)
     close(c);
     close(l);
 }
+#endif
 
 /* ---- a URL with a password_file whose host is a name: not looked up through titer's own dns listener ---- */
 static int g_dns_fd = -1;
@@ -1196,11 +1213,11 @@ static void resolve_pwfile(void)
     CHECK(bind(g_dns_fd, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(g_dns_fd, (struct sockaddr *)&a, &al) == 0);
     uint16_t dport = ntohs(a.sin_port);
     int ls = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in b = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7F000002) };
+    struct sockaddr_in b = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7F000000 | LAB_LO_LAST) };
     socklen_t bl = sizeof b;
     CHECK(bind(ls, (struct sockaddr *)&b, sizeof b) == 0 && listen(ls, 4) == 0 &&
           getsockname(ls, (struct sockaddr *)&b, &bl) == 0);
-    memcpy(g_dns_addr, (uint8_t[]){ 127, 0, 0, 2 }, 4);
+    memcpy(g_dns_addr, (uint8_t[]){ 127, 0, 0, LAB_LO_LAST }, 4);
     pthread_t th;
     pthread_create(&th, NULL, dns_serve, NULL);
     char url[256];
@@ -1234,7 +1251,7 @@ static void resolve_pwfile(void)
     }
     /* the hosts file first: its address, no question asked */
     int q0 = g_dns_queries;
-    put_file(hosts, "127.0.0.1 localhost\n127.0.0.2 other Redis.Lab.Test\n", 0644);
+    put_file(hosts, "127.0.0.1 localhost\n" LAB_LO " other Redis.Lab.Test\n", 0644);
     fd = fetch_dial(&u, 2000, 0, e2, sizeof e2);
     CHECK(fd >= 0 && g_dns_queries == q0);
     if (fd >= 0) {
@@ -1266,6 +1283,8 @@ int main(void)
     classifier_answers();
     network();
     error_texts();
-    dial_pending();
+#ifdef __linux__
+    dial_pending();     /* OpenBSD's SYN cache completes a loopback connect whatever the listen queue holds */
+#endif
     return T_DONE();
 }

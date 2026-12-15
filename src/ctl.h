@@ -6,7 +6,12 @@
 #ifndef TITER_CTL_H
 #define TITER_CTL_H
 
+/* OpenBSD has no /run: the rc.d script and install-openbsd put admin_socket in /var/run/titer */
+#if defined(__OpenBSD__)
+#define CTL_DEFAULT_SOCKET "/var/run/titer/titer.sock"
+#else
 #define CTL_DEFAULT_SOCKET "/run/titer/titer.sock"
+#endif
 
 #include "sbuf.h"
 

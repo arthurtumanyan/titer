@@ -73,11 +73,11 @@ for dist in $DISTROS; do
     fi
     [ -n "$LL" ] || continue
     name=titer-unitcheck-$$
-    # systemd-binfmt masked: in a privileged container /proc/sys/fs/binfmt_misc is the host's
+    # the units that would act on the host's terminals, sysctls, devices and binfmt entries are masked
+    # (packaging/container-init/README)
     docker run -d --rm --name $name --label titer-test --privileged --cgroupns=private --network none --memory 768m \
-        --tmpfs /run --tmpfs /run/lock --tmpfs /tmp -v /dev/null:/etc/systemd/system/systemd-binfmt.service:ro \
-        -v /dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.automount:ro \
-        -v /dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.mount:ro -v "$T":/t:ro \
+        --tmpfs /run --tmpfs /run/lock --tmpfs /tmp -e container=docker \
+        -v "$ROOT/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro" -v "$T":/t:ro \
         --entrypoint sh "$img" -c 'exec $(ls /lib/systemd/systemd /usr/lib/systemd/systemd 2> /dev/null | head -1)' \
         > /dev/null || { echo "FAIL $dist: the container with systemd did not start"; fail=1; continue; }
     st=
