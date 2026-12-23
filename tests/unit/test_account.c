@@ -426,8 +426,57 @@ static void name_places(void)
     account_free();
 }
 
+/* the place of a row's name as an unkeyed FNV-1a hash chose it (the hash of the commit before the keyed one) */
+static size_t fnv_row(const char *k, size_t cap)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (; *k; k++)
+        h = (h ^ (uint8_t)*k) * 1099511628211ULL;
+    return (size_t)((h ^ (h >> 29)) & (cap - 1));
+}
+
+typedef struct {
+    char   (*names)[24];
+    int      n, at;                     /* rows walked */
+    bool     in_order;                  /* each walked as the at-th name added */
+} walk_ctx;
+
+static void walk_cb(const acc_row *r, void *arg)
+{
+    walk_ctx *w = arg;
+    if (w->at < w->n && strcmp(r->key, w->names[w->at]) != 0)
+        w->in_order = false;
+    w->at++;
+}
+
+/* The places of the rows' names are keyed: 64 names that an unkeyed hash puts in one slot (as a client can choose
+ * the SNI and Host it sends) would fill slots 0 to 63 one after the other in the order added, a run that every
+ * lookup landing in it walks to its end. With the keyed hash they are spread over the table, so account_each (which
+ * walks the slots in order) does not meet them in the order added. */
+static void row_places(void)
+{
+    /* proves: F-ACCOUNT */
+    enum { N = 64, CAP = 2048 };                    /* account_max 1024: 2048 slots */
+    static char names[N][24];
+    CHECK(account_init(1024, false));
+    uint64_t seed = 1;
+    for (int made = 0; made < N;) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        snprintf(names[made], sizeof names[made], "%012llx.example", (unsigned long long)(seed >> 16));
+        if (fnv_row(names[made], CAP) == 0)
+            account_add(names[made++], "", 1, 1, false);
+    }
+    CHECK_EQ(account_rows(ACC_HOSTS), N);
+    walk_ctx w = { names, N, 0, true };
+    account_each(ACC_HOSTS, walk_cb, &w);
+    CHECK_EQ(w.at, N);
+    CHECK(!w.in_order);
+    account_free();
+}
+
 int main(void)
 {
+    row_places();
     name_places();
     keys();
     open_bytes();

@@ -16,6 +16,7 @@ usage: tests/integ/test_systemd.py [path/to/titer]     (exit 77 = skipped: no us
 proves: F-SD-UNIT F-SD-WATCHDOG F-SD-SOCKET F-UPGRADE-SD F-SD-TEMPLATE
 """
 import atexit, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+from ports import free_port                     # tests/integ/ports.py
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 args = sys.argv[1:]
@@ -71,12 +72,6 @@ def wait_for(fn, timeout):
     while not (v := fn()) and time.monotonic() < end:
         time.sleep(0.05)
     return v
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def cleanup():

@@ -11,13 +11,14 @@ full (lines are dropped, connections are not held up) and a missing /dev/log; th
 usage: tests/integ/test_logging.py [path/to/titer]     (exit 77 = skipped)
 proves: F-LOG-FILE F-LOG-SYSLOG F-LOG-ERRORLOG F-DNS-LOG
 """
-import atexit, http.server, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import atexit, http.server, json, os, re, resource, shutil, signal, socket, struct, subprocess, sys, tempfile, threading
+import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
 
-netlab.reexec_in_namespace()
+netlab.reexec_in_namespace(devlog=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 args = [a for a in sys.argv[1:] if a != "--quick"]
@@ -43,8 +44,12 @@ def check(name, ok, detail=""):
             sys.exit(1)
 
 
-netlab.sh("ip", "link", "set", "lo", "up")
+netlab.lo_up()
 
+if netlab.OPENBSD:
+    # titer logs by sendsyslog(2) there: no socket a test can stand in for
+    print("SKIP: OpenBSD's titer logs by sendsyslog(2), no /dev/log socket to stand in for")
+    sys.exit(77)
 # /dev/log: titer connects to whatever the path resolves to; the directory holding the socket is
 # replaced by one of this test, so the "syslog daemon" can be stopped and started again.
 if not os.path.exists("/dev/log") and not os.path.islink("/dev/log"):
@@ -53,7 +58,11 @@ if not os.path.exists("/dev/log") and not os.path.islink("/dev/log"):
 real = os.path.realpath("/dev/log")
 logdir = os.path.join(work, "logdir")
 os.mkdir(logdir)
-if real == "/dev/log":                       # a socket directly in /dev: cover the socket itself
+if netlab.FREEBSD:
+    # no mount namespace: /dev/log leads to this socket path until the lab ends (netlab, devlog)
+    sockpath = os.environ[netlab.DEVLOG]
+    restartable = True
+elif real == "/dev/log":                     # a socket directly in /dev: cover the socket itself
     sockpath = os.path.join(logdir, "log")
     socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sockpath)
     netlab.sh("mount", "--bind", sockpath, "/dev/log")
@@ -117,11 +126,12 @@ PORT = 18443
 SYSLOG = re.compile(r"^<(\d+)>[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d titer\[(\d+)\]: (.*)$", re.S)
 
 
-def start(conf, prefix=()):
+def start(conf, nofile=None):
     path = os.path.join(work, "titer.conf")
     open(path, "w").write(f"listen 127.0.0.1:{PORT} reverse name=rv\n" + conf)
     err = open(os.path.join(work, "titer.err"), "w+")
-    p = subprocess.Popen(list(prefix) + [TITER, "-c", path], stderr=err)
+    lim = (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))) if nofile else None
+    p = subprocess.Popen([TITER, "-c", path], stderr=err, preexec_fn=lim)
     netlab.wait_port(None, "127.0.0.1", PORT)
     p.err = err
     return p
@@ -209,7 +219,9 @@ check("access_log syslog: a syslog daemon gone for several lines: lines are lost
 d.close()
 d = Syslogd(rcvbuf=4096)
 t0 = time.time()
-N = 600
+# FreeBSD queues a connected sender's datagrams in its own send buffer (titer's: 256 KiB), not the receiver's: lines
+# enough to fill it there (about 130 bytes each)
+N = 2500 if netlab.FREEBSD else 600
 for i in range(N):
     conn()
     if time.time() - t0 > 20:            # a titer that waits for the syslog socket: fail, do not hang
@@ -287,7 +299,7 @@ rules = os.path.join(work, "rules.conf")
 open(rules, "w").write("* -> allow\n")
 d.drain()
 t = start(f"error_log syslog\naccess_log syslog\nrules {rules}\nmax_connections 100000\n",
-          prefix=("prlimit", "--nofile=256:256"))
+          nofile=256)
 got = d.until(": started ")
 conn()
 got += d.until(" no-upstream ")
@@ -297,8 +309,13 @@ got += d.until("rules not reloaded")
 rc, err = stop(t)
 got += d.drain()                      # titer has exited: everything it sent is queued
 msgs = [(SYSLOG.match(g).group(1), SYSLOG.match(g).group(3)) for g in got if SYSLOG.match(g)]
+# the limit titer ends with: 256 where it may not raise the hard limit (Linux: no CAP_SYS_RESOURCE in the lab's
+# namespace); on FreeBSD root raises it, up to the cap of the system (kern.maxfilesperproc), still short of 600576
+fdlim = "256"
+if sys.platform.startswith("freebsd") and os.geteuid() == 0:
+    fdlim = subprocess.run(["sysctl", "-n", "kern.maxfilesperproc"], capture_output=True, text=True).stdout.strip()
 check("error_log syslog: warn as <28>, info as <30>, error as <27>, then 'stopped'; stderr stays empty",
-      any(p == "28" and m.startswith("open-file limit 256 is low") for p, m in msgs) and
+      any(p == "28" and m.startswith(f"open-file limit {fdlim} is low") for p, m in msgs) and
       any(p == "30" and m.startswith("started ") for p, m in msgs) and
       any(p == "27" and m.startswith("rules not reloaded") for p, m in msgs) and
       any(p == "30" and m == "stopped" for p, m in msgs) and err == "" and rc == 0, (msgs, err))

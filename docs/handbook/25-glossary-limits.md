@@ -73,7 +73,7 @@ From [ARCHITECTURE.md "Limits and their reasons"](../ARCHITECTURE.md#limits-and-
 | admin HTTP | 64 connections, 8 per client address (IPv6 /64), 10 requests a second (20 at once) per address, 8 KiB head, 2 s to read and 2 s to write, 64 MiB answer, a body rendered at most once in 1 s per variant and 8 times a second in all, failed logins backed off from 250 ms to 8 s | scraping, a slow client or a password guesser cannot load titer |
 | `/stats?top=N`, `/metrics` host rows | 1000, 10000 (`ADMIN_HTTP_TOP_MAX`, `METRICS_HOSTS_MAX`) | answers stay small whatever `account_max` is |
 | titerctl request | 8 KiB in, 2 s to arrive, 2 s to answer, 64 MiB out, top up to 100000 rows | one request at a time, each bounded |
-| events | 1024 queued, 100 per HTTP request | a slow destination drops events (counted), never slows the workers |
+| events | 1024 queued, 100 per HTTP request; a delivery to Redis or HTTP (and an `account_redis` push): `source_timeout` per step, 10 times that in all | a slow destination drops events (counted), never slows the workers nor holds titer's stop |
 | upstream state | 4096 addresses (`LB_MAX_BACKENDS`) | a fixed lock-free table; addresses beyond it are balanced but never marked down |
 | health checks | 256 at a time (src/health.c `BATCH`) | a large fleet is checked in rounds |
 | classifier answers cached | 1024 names (`CCACHE`) | |

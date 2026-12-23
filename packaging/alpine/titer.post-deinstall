@@ -11,8 +11,10 @@ setsid sh -c '
 	while kill -0 "$1" 2> /dev/null && [ $i -lt 6000 ]; do i=$((i + 1)); sleep 0.1; done
 	i=0
 	while [ -e /run/titer.undo ] && [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.1; done
-	[ ! -e /usr/sbin/titer ] || exit 0
+	if [ -e /usr/sbin/titer ]; then
+		exit 0
+	fi
 	rm -rf /var/lib/titer /var/lib/titer-system /var/log/titer
 	rm -f /etc/titer/licence
-' titer-post-deinstall "$PPID" < /dev/null > /dev/null 2>&1 &
+' titer-post-deinstall "$PPID" "${extra:-}" < /dev/null > /dev/null 2>&1 &
 exit 0

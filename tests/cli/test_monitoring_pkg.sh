@@ -37,7 +37,7 @@ printf '%s\n' $want | sort > "$tmp/want"
 if cmp -s "$tmp/got" "$tmp/want"; then ok "install-monitoring: the $(grep -c . "$tmp/want") files of the package, no other"
 else no "install-monitoring: the files differ"; diff "$tmp/want" "$tmp/got"; fi
 if [ -x "$d/opt/t/sbin/titer-monitoring" ] && [ -x "$d/opt/t/etc/init.d/titer-prometheus" ] \
-        && [ "$(stat -c %a "$E/prometheus.yml")" = 644 ]; then ok "the command and the OpenRC scripts executable, the configuration 0644"
+        && [ "$(ls -l "$E/prometheus.yml" | cut -c1-10)" = -rw-r--r-- ]; then ok "the command and the OpenRC scripts executable, the configuration 0644"
 else no "modes of the installed files"; fi
 # no path of the packages' layout is left where the directories are others
 if grep -rlE '(^|[^t])(/usr/sbin/titer-monitoring|/etc/titer-monitoring|/usr/share/titer-monitoring|/etc/titer/)' "$d" \

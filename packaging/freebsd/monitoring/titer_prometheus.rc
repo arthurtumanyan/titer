@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Prometheus of titer-monitoring under rc(8) on FreeBSD (titer-monitoring(8)); off until titer-monitoring enable,
+# which sets titer_prometheus_enable. daemon(8) runs titer-monitoring exec prometheus (which ends in the prometheus program, with the
+# address and the flags of /usr/local/etc/titer-monitoring/titer-monitoring.conf) as the user titer-monitoring,
+# sends its output to syslog (daemon.info, tag titer_prometheus) and starts it again 5 s after it ends. daemon(8) itself
+# runs as root (-u starts the program as the user) and writes its pid file in /var/run, which only root writes: stop
+# trusts no file the service's user may change.
+
+# PROVIDE: titer_prometheus
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=titer_prometheus
+rcvar=titer_prometheus_enable
+desc="prometheus of titer-monitoring"
+
+load_rc_config $name
+
+: ${titer_prometheus_enable:=NO}
+: ${titer_prometheus_user:=titer-monitoring}
+
+pidfile=/var/run/titer_prometheus.pid
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+# daemon(8) as root: rc.subr(8) would run it as ${name}_user, so the setting is moved out of that name
+titer_prometheus_as=${titer_prometheus_user}
+unset titer_prometheus_user
+command_args="-f -r -R 5 -S -l daemon -s info -T titer_prometheus -u ${titer_prometheus_as} -P ${pidfile} /usr/local/sbin/titer-monitoring exec prometheus"
+start_precmd=titer_prometheus_precmd
+
+titer_prometheus_precmd()
+{
+	# the data directory of the package's user
+	install -d -o root -g wheel -m 755 /var/db/titer-monitoring &&
+	install -d -o ${titer_prometheus_as} -g titer-monitoring -m 750 /var/db/titer-monitoring/prometheus
+}
+
+PATH=$PATH:/usr/local/sbin:/usr/local/bin
+run_rc_command "$1"

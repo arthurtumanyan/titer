@@ -48,6 +48,11 @@ void access_log_close(void);
  * descriptor open for writing (appending), made with mode when missing, and missing directories
  * too when mkdirs; -1 with err naming who. */
 void log_file_owner(uid_t uid);
+/* true on OpenBSD under unveil(2) and on FreeBSD in capability mode (after the start); false elsewhere */
+bool log_sandboxed(void);
+/* A file opened for writing is one titer writes to: a regular file (with regular; else also a device or a pipe)
+ * of root, of titer or of its user, with one name (no hard link to another file); false with the reason in err */
+bool log_file_ok(int fd, bool regular, const char *who, const char *path, char *err, size_t errlen);
 int log_open_file(const char *path, bool append, bool mkdirs, mode_t mode, const char *who, char *err,
                   size_t errlen);
 

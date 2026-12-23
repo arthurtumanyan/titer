@@ -28,7 +28,8 @@
 #define FEAT_dns 1
 #define FEAT_quic 1
 #define FEAT_firewall 1
-#define TITER_FEATURES "ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers upgrade dns quic firewall"
+#define FEAT_pages 1
+#define TITER_FEATURES "ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers upgrade dns quic firewall pages"
 #endif
 
 /* an explicit proxy of either kind: targets named by the client, resolver, logins */

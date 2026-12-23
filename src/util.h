@@ -7,6 +7,7 @@
 #define TITER_UTIL_H
 
 #include <netinet/in.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -101,5 +102,16 @@ bool valid_ifname(const char *s);
  * waking again at once. */
 #define ACCEPT_PAUSE_MS 100
 bool accept_exhausted(int err);
+
+/* errno of open(2) with O_NOFOLLOW on a symbolic link, or of a lookup with O_NOFOLLOW on one: ELOOP on Linux and
+ * OpenBSD, EMLINK on FreeBSD (open(2) there) */
+static inline bool errno_is_link(int e)
+{
+#ifdef __FreeBSD__
+    if (e == EMLINK)
+        return true;
+#endif
+    return e == ELOOP;
+}
 
 #endif

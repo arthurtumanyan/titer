@@ -191,7 +191,7 @@ Every field, the JSON form (`access_log FILE json`), syslog and every result: do
 | `titer_connections_active` | connections open now |
 | `titer_connection_duration_seconds` | a histogram of the connections' durations (`_bucket`, `_sum`, `_count`) |
 | `titer_uptime_seconds` | seconds since titer started (a restart shows as a drop) |
-| `titer_build_info{version}` | always 1; the version as a label |
+| `titer_build_info{version,commit,package,revision}` | always 1; the version, the commit of the build, the version of its package and its release revision as labels (`commit` and `package` empty when unknown) |
 
 The Grafana dashboard (chapter 17) plots them in its first row; the share of refused connections of the last five minutes, for a panel or an alert:
 

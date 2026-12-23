@@ -161,7 +161,7 @@ base)
 redirect-on)
 	uci set titer.main.redirect=1 && uci commit titer
 	check "redirect on: reload" /etc/init.d/titer reload
-	check "redirect on: nftables table inet titer" sh -c 'nft list table inet titer | grep -q "iifname \"br-lan\" tcp dport { 80, 443 } redirect to :8443"'
+	check "redirect on: nftables table inet titer" sh -c 'nft list table inet titer | grep -q "iifname \"br-lan\" tcp dport { 80, 443 } redirect to :299"'
 	logread -e titer > /tmp/log.before
 	;;
 redirect-check)

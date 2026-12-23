@@ -86,6 +86,7 @@ typedef struct rule {
     /* the small fields together: no padding between them (test_rules keeps a rule small) */
     uint8_t  n_hosts, n_dsts, n_hostlists, n_cidrs, n_listeners, n_alpn, n_upstreams;
     bool     nohost;            /* matches only when no usable hostname was sent */
+    uint16_t udp_port;          /* original destination on a quic listener, zero for any */
     uint8_t  protos;            /* enum proto_mask bits, 0 = any */
     int8_t   ech;               /* -1 any, 0 absent, 1 present */
     int8_t   cmismatch;         /* connect_mismatch: -1 any, 0 no, 1 yes */
@@ -126,6 +127,7 @@ typedef struct {
     uint16_t    minute_of_week; /* (weekday Mon=0) * 1440 + minute, local time */
     bool        named_only;     /* a dns query: only rules with a 'listener' condition can match */
     uint8_t     dst_state;      /* enum dst_state; 0 = unknown */
+    uint16_t    udp_port;       /* zero outside redirected datagrams */
     int         dst_family;     /* AF_INET / AF_INET6, with DST_KNOWN */
     uint8_t     dst[16];        /* AF_INET: the first 4 bytes */
     bool        cm_unknown;     /* the destination is an address and connect_mismatch needs a lookup of host

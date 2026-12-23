@@ -270,7 +270,10 @@ def tls_handle(c):
 
 def serve(s, fn):
     while True:
-        c, _ = s.accept()
+        try:
+            c, _ = s.accept()
+        except ConnectionAbortedError:      # reset while queued (FreeBSD, OpenBSD): the port goes on
+            continue
         threading.Thread(target=fn, args=(c,), daemon=True).start()
 
 

@@ -59,7 +59,7 @@ def P(name):
 # names for titer's resolver: this test's own /etc/hosts
 open(P("hosts"), "w").write("127.0.0.1 localhost\n10.2.0.2 a.origin.test b.origin.test alpn.origin.test "
                             "x.late.test fronted.test\n")
-netlab.sh("mount", "--bind", P("hosts"), "/etc/hosts")
+netlab.etc_file(P("hosts"), "/etc/hosts")
 
 
 def ossl(*a):
@@ -70,10 +70,10 @@ ossl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-n
      "-out", "srv.crt", "-days", "2", "-subj", "/CN=origin.test",
      "-addext", "subjectAltName=DNS:origin.test,DNS:*.origin.test,DNS:fronted.test")
 
-# a.origin.test:9 never answers: its SYNs are dropped on the way out (a connect timeout every time; an address
+# a.origin.test:9 never answers: the server drops what comes to its port 9 (a connect timeout every time; an address
 # without a neighbour would fail at once once the kernel remembers that)
-lab = netlab.Lab("table inet answers {\n chain out {\n  type filter hook output priority 0;\n"
-                 "  ip daddr 10.2.0.2 tcp dport 9 drop\n }\n}\n")
+lab = netlab.Lab("")
+netlab.drop_port(lab.server, 9)
 srvlog = P("server.log")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), P("srv.crt"), P("srv.key"), srvlog,
                 stdout=subprocess.PIPE, text=True)
@@ -280,7 +280,7 @@ check("CONNECT, denied by the name asked for: 403 before any 200, Proxy-Status, 
       re.search(rb"\r\nProxy-Status: \S+; error=http_request_denied\r\n", d["pre"]) and d["pre"].endswith(b"Forbidden\n")
       and access(r" b\.origin\.test unknown rule=1 denied "), d)
 rc, out, er = curl("-x", PX, "-k", "https://b.origin.test/")
-check("curl: CONNECT tunnel failed, response 403 (exit 56)", rc == 56 and "CONNECT tunnel failed, response 403" in er,
+check("curl: CONNECT tunnel failed, response 403 (curl exit 56, 7 from curl 8.23)", rc in netlab.CURL_TUNNEL_REFUSED and "CONNECT tunnel failed, response 403" in er,
       (rc, er))
 for target, status, perr, result in (("nx.origin.test:443", "502 Bad Gateway", "dns_error", "resolve-failed"),
                                      ("a.origin.test:1", "502 Bad Gateway", "connection_refused", "connect-failed"),
@@ -291,7 +291,7 @@ for target, status, perr, result in (("nx.origin.test:443", "502 Bad Gateway", "
           d["pre"].startswith(f"HTTP/1.1 {status}\r\n".encode()) and b" 200 " not in d["pre"] and
           f"; error={perr}\r\n".encode() in d["pre"] and access(rf" {target.split(':')[0]} .* {result} "), d)
 rc, out, er = curl("-x", PX, "-k", "https://nx.origin.test/")
-check("curl: CONNECT tunnel failed, response 502 (exit 56)", rc == 56 and "response 502" in er, (rc, er))
+check("curl: CONNECT tunnel failed, response 502 (curl exit 56, 7 from curl 8.23)", rc in netlab.CURL_TUNNEL_REFUSED and "response 502" in er, (rc, er))
 n_srv = len(server_log())
 d = raw(3910, [connect("a.origin.test:443")], sni="a.origin.test", get="/hello")
 check("CONNECT allowed: 200 once the server is connected, then TLS through the same connection",

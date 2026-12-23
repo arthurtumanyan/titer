@@ -1,0 +1,158 @@
+.\" SPDX-License-Identifier: AGPL-3.0-only
+.\" Copyright (c) 2026 Arthur Tumanyan
+.TH TITER-OPENER 8 "2026" "titer 1.0.0" "System Administration"
+.SH NAME
+titer-opener \- the reply sockets of titer's QUIC flows on OpenBSD
+.SH SYNOPSIS
+.B titer-opener
+.RB [ \-u
+.IR user ]
+.RB [ \-p
+.IR port , ... ]
+.RB [ \-x
+.IR prefix , ... ]
+.RB [ \-n
+.IR slots ]
+.SH DESCRIPTION
+On OpenBSD pf's
+.B divert\-to
+sends the QUIC flows of the LAN to titer's
+.B quic
+listener unchanged, and titer answers each client from the address and port the client asked for. A socket bound
+to an address that is not this machine's needs SO_BINDANY, which only root may set.
+.B titer-opener
+is the root daemon that makes such sockets for titer: a UDP socket bound to the original destination and connected
+to the client, handed over on its unix socket
+.I /var/run/titer\-opener/sock
+(SCM_RIGHTS). It keeps no copy, reads no file of titer's (titer.conf may be written by titer's own user), and after
+its start reaches no path (unveil(2)) and holds pledge(2)
+.IR "stdio inet unix sendfd id" .
+Before it makes its socket it loads its guard into the pf anchor
+.I titeropener
+(GUARD below), and it does not start when pf is not enabled or when the main ruleset does not call that anchor: the
+line
+.B anchor \(dqtiteropener\(dq
+belongs in pf.conf(5), once, as it is (with no
+.BR on ,
+.BR in ,
+.B out
+or address family, which would leave some packets outside the guard).
+Each socket is made under the effective user ID of
+.IR user ,
+so that it carries no right of root's, and bound by root.
+.PP
+It is started by rc.d(8) as the service
+.BR titeropener ,
+before titer
+.RB ( "rcctl enable titeropener" ;
+.I pkg_scripts
+in that order), and does not depend on titer: it lives across titer's restarts and binary upgrades, and titer
+connects to it again when it restarts. Its flags are its whole configuration
+.RB ( "rcctl set titeropener flags ..." ).
+.SH OPTIONS
+.TP
+.BI \-u " user"
+The only user whose connections are served besides root (getpeereid(2)), and the user its sockets are made as
+(default
+.IR _titer ;
+root is refused).
+.TP
+.BI \-p " port" , ...
+The local ports a reply socket may have, an explicit list of at most 8 (default 443; there is no
+.IR all ).
+They are those of
+.B firewall_quic_ports
+in titer.conf(5); titer warns at its start about a port the opener does not give.
+.TP
+.BI \-x " prefix" , ...
+Addresses never given as a reply source (IPv4 or IPv6 prefixes, at most 32): the LAN's and the management
+networks.
+.TP
+.BI \-n " slots"
+Connections at once (default 8, at most 64); one more closes the connection idle longest.
+.SH REFUSALS
+A request is answered with an error and no socket when the local address is unspecified, loopback, multicast, a
+broadcast, in 0/8, 169.254/16 or 240/4, IPv4-mapped or -compatible, link-local or site-local (IPv6), in a prefix of
+.BR \-x ,
+or an address of an interface of this machine in any rdomain (and, after that list, when the address can be bound
+without SO_BINDANY); when the port is not in
+.BR \-p ;
+when the peer is unspecified, loopback, multicast, the limited broadcast, IPv4-mapped or -compatible, link-local or
+an address of titer's own rdomain (reached over loopback), or its port is 0; and over the rate of 1024
+sockets a second after a burst of 2048. A connection of another user is closed without an answer; a malformed
+record, or a connection that sends no greeting within a second, closes the connection. A second
+.B titer-opener
+refuses to start (a lock in
+.IR /var/run/titer\-opener ),
+and a start replaces only a socket of root's left by the one before.
+.PP
+Refusals are logged through syslog(3) (daemon), at most one line per reason in 10 seconds with their number.
+.SH GUARD
+A titer under an attacker's control could connect a socket it was given again: OpenBSD then binds it to an address of
+this machine with the same port, connected to any host. The anchor
+.I titeropener
+holds, in the opener's rdomain, for the ports of
+.B \-p
+and the user of
+.BR \-u :
+.PP
+.nf
+block return out quick on rdomain R proto udp from any port { P } user U
+block return in quick on rdomain R proto udp from any to any port { P } user U
+block return in quick on rdomain R proto udp from any to (self) port { P }
+block return out quick on rdomain R proto udp from ! (self) ! received-on any
+.fi
+.PP
+where (self) is pf's list of this machine's addresses, updated as addresses and interfaces come and go. pf's
+.B user
+matches no socket bound to a foreign address, so the replies of diverted flows pass (they match the flow's pf
+state, as the last rule needs: a socket bound to a foreign address reaches no other host); a socket connected again is
+bound to this machine's address and is refused both ways, and no UDP from outside reaches a
+.B \-p
+port of this machine, so that no pf state is made for such a socket to use. This machine therefore serves no UDP of
+its own on a port of
+.BR \-p .
+The rules are loaded from the flags alone and stay when the opener ends; R is the rdomain the opener runs in (0, or
+that of
+.BR "rcctl set titeropener rtable N" ,
+which must be an rdomain's own table: the opener does not start in another table). The opener does not start when a
+.B pass quick
+rule of the main ruleset comes before the anchor (it would decide those packets without the guard); an anchor before
+it that passes with
+.B quick
+is not read by the opener and is the administrator's to order. A socket connected again to a loopback address (127.0.0.1)
+leaves through lo0, which pf.conf usually skips: it then reaches the machine's own services from a
+.B \-p
+port of 127.0.0.1, which no rule above sees; so does a socket on any other interface pf.conf skips. The replies of a
+socket bound to a foreign address pass by any pf state of the same addresses and ports, as pf matches states before
+rules: a UDP flow of the same client to the same server that pf forwards (not diverted, a port outside
+.BR firewall_quic_ports )
+is reachable from it too.
+.PP
+.B firewall yes
+in titer.conf(5) adds to titer's anchor a rule that refuses UDP made on this machine from an address of none of
+the interfaces of titer's rdomain, outside a flow pf diverted (both families, every port); pf rules written by hand
+need the same rules (docs/INSTALL.md "OpenBSD"). The peer of a socket is never loopback, link-local or an address of
+titer's own rdomain, reached over loopback, which pf.conf usually skips.
+.PP
+A socket of another program bound to a port of
+.B \-p
+(at or above 1024 any user may bind one) makes every request fail with EADDRINUSE, which titer reports as such.
+.SH FILES
+.TP
+.I /var/run/titer\-opener/sock
+the socket (mode 0660, the group of
+.IR user );
+its directory is root's, mode 0750
+.TP
+.I /var/run/titer\-opener/lock
+held for the life of the process
+.TP
+.I /etc/pf.conf
+needs
+.B anchor \(dqtiteropener\(dq
+.SH SEE ALSO
+.BR titer (8),
+.BR titer.conf (5),
+.BR pf.conf (5),
+.BR rcctl (8)

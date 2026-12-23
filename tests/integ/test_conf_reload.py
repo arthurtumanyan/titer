@@ -95,6 +95,8 @@ A, B = "10.2.0.2:8006", "10.2.0.3:8006"
 CONF, ERR = os.path.join(work, "titer.conf"), os.path.join(work, "titer.err")
 CTL, USERS = os.path.join(work, "ctl.sock"), os.path.join(work, "users")
 ACC, ACC2 = os.path.join(work, "access.log"), os.path.join(work, "logs", "other.log")
+FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split("features:", 1)[-1].split()
+KEPT = "titerctl upgrade or a restart" if "upgrade" in FEATURES else "a restart"     # what applies them
 R1, R2 = os.path.join(work, "r1.rules"), os.path.join(work, "r2.d", "r2.rules")
 os.makedirs(os.path.dirname(R2))
 HC = "listener hc -> upstream 10.2.0.2:8099,10.2.0.2:8006 lb rr\n"
@@ -251,7 +253,7 @@ check("access_log names another file (directory created, json): the lines go the
 conf(access_log="syslog")
 hup()
 check("from a file to syslog is kept until a new process: named in the log",
-      "access_log changed; kept as they are until titerctl upgrade or a restart" in err_text(), err_text()[-300:])
+      "access_log changed; kept as they are until " + KEPT in err_text(), err_text()[-300:])
 n_acc2 = open(ACC2).read().count("\n")
 who()
 check("... and the file goes on", wait_for(lambda: open(ACC2).read().count("\n") > n_acc2, 2))
@@ -303,7 +305,7 @@ conf(health_check="tcp", workers="3", extra="listen 10.1.0.1:9609 reverse\n")
 rc, out = ctl("reload")
 check("titerctl reload: done, and the reply names what is kept until a new process",
       rc == 0 and out == "reloaded; changed but kept until titerctl upgrade: workers, listen\n", (rc, out))
-check("the log names them too", f"{CONF}: workers, listen changed; kept as they are until titerctl upgrade or a restart"
+check("the log names them too", f"{CONF}: workers, listen changed; kept as they are until {KEPT}"
       in err_text(), err_text()[-300:])
 r = call(dict(op="who", addr="10.1.0.1", port=9609, send="x", timeout=2))
 check("the new listener is not opened; the others serve", r["who"] is None and who()["who"] == A, r)
@@ -312,8 +314,9 @@ rc, out = ctl("reload")
 check("titerctl reload with nothing kept: 'reloaded'", (rc, out) == (0, "reloaded\n"), (rc, out))
 
 # ---- a rule this version cannot run is refused on SIGHUP too
+k = n_reloads()
 write(R1, "listener r -> bind classifier\n" + HC)         # no classifier is configured
-time.sleep(0.4)                                          # the file change is refused by itself first
+wait_for(lambda: n_reloads() > k)                        # the file change is refused by itself first
 r = hup()
 check("SIGHUP with a rule this version cannot run: not reloaded, the rules in use stay",
       r and re.search(r"not reloaded \(SIGHUP\), the configuration and rules in use stay: .*'bind classifier' "
@@ -337,9 +340,10 @@ conf(rules=R2)
 hup()
 check("fixed: reloaded", who()["who"] == B and t.poll() is None)
 
-warns = [l for l in err_text().splitlines() if l.startswith("titer[warn]:")]
+# (lines with a timestamp first where the environment names no systemd unit, as in the BSD lab)
+warns = [l for l in err_text().splitlines() if re.match(r"(\S+ )?titer\[warn\]:", l) and not netlab.host_warning(l)]
 check("every warning is one the test caused (kept settings, the dead upstream): a reload that worked warns of nothing",
-      warns and all("changed; kept as they are until titerctl upgrade" in l or "upstream 10.2.0.2:8099 is down" in l
+      warns and all("changed; kept as they are until " in l or "upstream 10.2.0.2:8099 is down" in l
                     for l in warns), warns)
 t.terminate()
 try:

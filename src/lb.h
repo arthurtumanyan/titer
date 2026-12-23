@@ -42,7 +42,8 @@ void lb_reset(void);                  /* forget all state (tests) */
 /* The state for addr, created if needed. NULL if the table is full. */
 backend *lb_backend(const struct sockaddr_storage *addr);
 
-/* Every backend with state, in table order (for metrics). */
+/* The upstreams named by the rules in force (those with state), in table order: an address a reload took out keeps its
+ * slot, never its place in GET /stats and /metrics. */
 void lb_each(void (*cb)(const backend *b, void *arg), void *arg);
 
 /* Its position in the table, 0 .. LB_MAX_BACKENDS-1. */

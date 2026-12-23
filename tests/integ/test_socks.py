@@ -56,7 +56,7 @@ open(hosts, "w").write("127.0.0.1 localhost\n10.2.0.2 a.origin.test\n10.2.0.3 b.
                        "".join(f"10.2.0.2 {n}.origin.test\n" for n in ("v", "bound", "marked", "up", "rl", "pp", "cls", "logged", "hk",
                                                                  "hkno", "hkup")) +
                        "fd02::3 d6.origin.test\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -434,11 +434,20 @@ for zero in (b"0", b"0.0.0.0", b"0.0.0.0.", b"0x0"):
     new = wait_more(r" bad-request ", n0)
     check(f"a 4a name that spells 0.0.0.0 ({zero.decode()}): 00 5b at once, logged as bad-request",
           got == b"\x00\x5b" + bytes(6) and not err and len(new) == 1 and "socks=" not in new[0], (got, err, new))
-# numeric spellings of the loopback are names to titer: resolved to 127.0.0.1, then denied by the dst rule
+# numeric spellings of the loopback are names to titer, resolved by the system's resolver: glibc's and FreeBSD's read
+# them as inet_aton(3) does (127.0.0.1), then the dst rule denies them; OpenBSD's reads none (no address): the lookup
+# fails, nothing is connected to. Reply 91 before any success either way
 for spelled in (b"127.1", b"2130706433", b"0x7f.1"):
     got, err = raw(("send", b"\x04\x01\x00\x50\x00\x00\x00\x01\x00" + spelled + b"\x00GET / HTTP/1.1\r\nHost: " + spelled +
                     b"\r\n\r\n"),
                    ("read", 2))
+    if netlab.OPENBSD:
+        check(f"a 4a name {spelled.decode()} (the loopback spelled as a number): OpenBSD's resolver gives no address, "
+              "resolve-failed, reply 91 before any success",
+              got == b"\x00\x5b" + bytes(6) and
+              access(r" - " + re.escape(spelled.decode()) + r" unknown rule=\d+ resolve-failed up=0 down=0 .* socks=4a$"),
+              (got[:60], err, logged(re.escape(spelled.decode()))))
+        continue
     check(f"a 4a name {spelled.decode()} (the loopback spelled as a number): denied by dst 127.0.0.0/8 (rule 3), "
           "reply 91 before any success",
           got == b"\x00\x5b" + bytes(6) and
@@ -576,6 +585,8 @@ class Assoc:
         return json.loads(line) if line else "client ended"
 
     def ask(self, atyp_addr, port, data=b"hi", sock=0, wait=1.0, count=None):
+        if self.info["rep"] != 0:            # no association: nothing to send to (the check names the reply)
+            return []
         self.do("send", sock, (b"\x00\x00\x00" + atyp_addr + port.to_bytes(2, "big") + data).hex())
         return [bytes.fromhex(x) for x in self.do("recv", sock, wait, *([count] if count else []))]
 
@@ -697,7 +708,7 @@ check("bind per destination: the server sees the rule's source address", got[-1:
 got = u.ask(b"\x03\x12marked.origin.test", 5300)
 check("mark per destination: the marked route is taken (the server sees the second link's address)", got[-1:] and
       got[-1].endswith(b"echo 10.3.0.1 hi"), got)
-lab.client.run("ip", "addr", "add", "10.1.0.3/24", "dev", "c1")
+netlab.addr_add(lab.client, "c1", "10.1.0.3/24")
 got = u.do("sendas", "10.1.0.3", (b"\x00\x00\x00" + v4("10.2.0.2") + (5300).to_bytes(2, "big") + b"spoof").hex())
 own = u.do("recv", 0, 0.3)                      # an accepted datagram would be answered to the client's port
 check("a datagram from another address (with the client's port): dropped, not relayed",

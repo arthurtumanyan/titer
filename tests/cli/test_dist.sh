@@ -26,14 +26,16 @@ if echo "$list" | grep -q '^titer-0-dist-test/src/proxy.c$' && echo "$list" | gr
 else
     echo "FAIL make dist: a tracked file is missing"; fail=1
 fi
+# GNU tar lists the members (its format is matched below): gtar on FreeBSD, as make dist uses there
+gnutar=tar; [ "$(uname -s)" = FreeBSD ] && gnutar=gtar
 # with SOURCE_DATE_EPOCH the tarball does not depend on the checkout: other file times and group write bits (another
 # umask) give the same bytes, and the members carry that time and owner 0
 make -s -C "$tmp/src" dist VERSION=0-dist-test SOURCE_DATE_EPOCH=1700000000 >/dev/null || exit 1
 cp "$tmp/src/build/titer-0-dist-test.tar.gz" "$tmp/first.tar.gz"
-(cd "$tmp/src" && git ls-files -z | xargs -0 touch -d '2001-02-03 04:05:06' && chmod g+w Makefile src/proxy.c)
+(cd "$tmp/src" && git ls-files -z | xargs -0 touch -h -d 2001-02-03T04:05:06 && chmod g+w Makefile src/proxy.c)
 make -s -C "$tmp/src" dist VERSION=0-dist-test SOURCE_DATE_EPOCH=1700000000 >/dev/null || exit 1
 if cmp -s "$tmp/first.tar.gz" "$tmp/src/build/titer-0-dist-test.tar.gz" \
-        && TZ=UTC tar --numeric-owner -tvzf "$tmp/first.tar.gz" | grep -q '^-rw-r--r-- 0/0 .* 2023-11-14 22:13 titer-0-dist-test/src/proxy.c$'; then
+        && TZ=UTC $gnutar --numeric-owner -tvzf "$tmp/first.tar.gz" | grep -q '^-rw-r--r-- 0/0 .* 2023-11-14 22:13 titer-0-dist-test/src/proxy.c$'; then
     echo "ok   make dist: with SOURCE_DATE_EPOCH the same tarball from other file times and modes"
 else
     echo "FAIL make dist: with SOURCE_DATE_EPOCH the tarball depends on the checkout"; fail=1

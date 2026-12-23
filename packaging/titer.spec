@@ -105,7 +105,7 @@ fi
 %systemd_postun titer.service titer.socket
 # the journal of the system changes (what could not be taken back stays recorded until the erasure)
 if [ $1 -eq 0 ]; then
-    rm -f %{_sharedstatedir}/titer/changes.json %{_sharedstatedir}/titer/changes.json.lock %{_sharedstatedir}/titer/changes.json.new
+    rm -f %{_sharedstatedir}/titer/changes.json %{_sharedstatedir}/titer/changes.json.lock %{_sharedstatedir}/titer/changes.json.new   # revision 56
     # the records of the unit files the services were started from (their ExecStartPost=)
     rm -rf /run/titer-unit
     # the state and the logs the service made (StateDirectory=, LogsDirectory=: the lists, the licence's state, the

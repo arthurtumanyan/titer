@@ -16,8 +16,8 @@
  *           and for rate-limited directions through a buffer per direction.
  *
  * Each worker owns its epoll or kqueue instance (evq.h), its listening sockets
- * (its own SO_REUSEPORT socket on Linux, one socket shared by every worker
- * elsewhere) and its connections; nothing on the data path is shared between
+ * (its own SO_REUSEPORT socket on Linux, SO_REUSEPORT_LB on FreeBSD, one
+ * socket shared by every worker elsewhere) and its connections; nothing on the data path is shared between
  * threads.
  */
 #include <arpa/inet.h>
@@ -40,6 +40,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#ifdef __OpenBSD__
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -47,6 +50,7 @@
 
 #include <stddef.h>
 
+#include "pfnat.h"
 #include "account.h"
 #include "chain.h"
 #include "clientaddr.h"
@@ -54,6 +58,8 @@
 #include "climit.h"
 #include "connstats.h"
 #include "denypage.h"
+#include "inthost.h"
+#include "pages.h"
 #include "dns.h"
 #include "egress.h"
 #include "feature.h"
@@ -76,6 +82,7 @@
 #include "logfmt.h"
 #include "priv.h"
 #include "proxy.h"
+#include "seccomp.h"
 #include "proxyproto.h"
 #include "quicrelay.h"
 #include "ratelimit.h"
@@ -128,7 +135,7 @@ enum cstate { CS_HELLO, CS_CLASSIFY, CS_CONNECT, CS_VIA, CS_RELAY, CS_PXREQ, CS_
 enum via_step { VS_NONE, VS_SOCKS_METHOD, VS_SOCKS_REPLY, VS_HTTP_REPLY };
 /* epoll tags: a pointer with the kind in its low 3 bits (every tagged object is 8-aligned: _Alignas(8) on
    its first member, since uint64_t and pointers are only 4-aligned on 32-bit targets such as i386) */
-enum side { SIDE_CLIENT = 0, SIDE_UPSTREAM = 1, SIDE_LISTENER = 2, SIDE_WAKE = 3, SIDE_UDP = 4 };
+enum side { SIDE_CLIENT = 0, SIDE_UPSTREAM = 1, SIDE_LISTENER = 2, SIDE_WAKE = 3, SIDE_UDP = 4, SIDE_LIMIT = 5 };
 #define TAG_BITS ((uint64_t)7)
 
 typedef struct {
@@ -137,6 +144,7 @@ typedef struct {
     bool     own;                 /* its socket's first holder: the one a binary upgrade hands over */
     bool     shared;              /* other workers wait on the same socket (EVQ_EXCLUSIVE) */
     bool     paused;              /* out of the epoll set until the worker's resume_at (accept_pause) */
+    bool     v4;                  /* the IPv4 socket of a "*:PORT" whose IPv6 sockets take no IPv4 (BSD) */
 } lsock;
 
 typedef struct conn {
@@ -244,7 +252,13 @@ typedef struct conn {
     /* a CONNECT of a proxy or socks listener, decided (on the name or address asked for) and connected before it
      * is answered, so that a refusal or a failure gets its own answer (403/502/504, a SOCKS reply code) */
     uint8_t   early;              /* enum early_kind: the answer still to send; EK_NONE once it was sent */
-    bool      preconn;            /* answered with the upstream connected: the tunnel's first bytes decide again */
+    bool      preconn : 1;        /* answered with the upstream connected: the tunnel's first bytes decide again */
+    bool      pre_moved : 1;      /* the tunnel was decided with the address the early connection reached (c->dst) */
+    bool      pre_probed : 1;     /* decide() asked upstream_gone of the early connection: pre_gone is its answer, */
+    bool      pre_gone : 1;       /* which decided() uses (never a second probe) */
+    bool      in_pages : 1;       /* a CONNECT or SOCKS tunnel to an internal host (src/inthost.h): terminal, its */
+                                  /* bytes answered by titer or refused, never decided or relayed */
+    bool      ipage : 1;          /* the TLS session of dpage_begin serves the pages host (internal_tls) */
     bool      px_html;            /* the CONNECT's head accepts text/html (the page of its answer) */
     bool      hello_tls;          /* a ClientHello was read: a failure gets a TLS alert */
     const rule_t *pre_rule;       /* the rule the CONNECT was decided by (NULL: none, or another rule set) */
@@ -272,6 +286,20 @@ typedef struct {
     struct sockaddr_storage addr;
 } ccache_ent;
 
+/* A client of a proxy listener over a connection limit whose request had not arrived when it was accepted: kept
+ * LIMIT_WAIT_MS at most, LIMIT_PARK of them a worker, so that a browser's request tells whether it takes the page
+ * (limit_refuse). until 0: a free place. */
+#define LIMIT_PARK    8
+#define LIMIT_WAIT_MS 1000
+typedef struct limit_wait {
+    _Alignas(8) int fd;
+    bool     all;                 /* over max_connections (503), else max_connections_per_client (429) */
+    uint32_t len;
+    uint64_t until;
+    struct sockaddr_storage peer;
+    uint8_t  buf[4096];
+} limit_wait;
+
 typedef struct worker {
     pthread_t th;
     int       ep, wake, wake_r;   /* its evq, and its wake-up descriptor (written, waited on) */
@@ -293,10 +321,13 @@ typedef struct worker {
     conn    **acc;                /* NULL: a place left by a connection that ended */
     uint32_t  acc_n, acc_cap;
     uint64_t  acc_at;
+    uint64_t  splice_at;          /* the next count of what the kernel moved on spliced connections (splice_pass) */
     struct ctl_req *_Atomic req;  /* a titerctl request waiting for this worker */
     bool      draining;           /* listeners closed: exits when its connections are done */
     uint64_t  resume_at;          /* paused listeners go back into the epoll set then (0: none paused) */
     uint64_t  accept_warn_at;     /* the last accept warning, so that one is written a second at most */
+    limit_wait park[LIMIT_PARK];  /* clients over a limit waited for (limit_refuse) */
+    uint32_t  n_park;
     atomic_bool exited;
     res_done_q resq;              /* names resolved for this worker's connections */
 #ifdef RELAY_PIPE
@@ -680,6 +711,15 @@ static bool splice_count(int src, rhold *h, uint64_t *count)
     return true;
 }
 
+/* The client's bytes a splice towards the upstream has not moved yet: they wait in the receive buffer of the
+ * client's socket (the kernel's, not titer's: on Linux they wait in the pipe, pend_cu). A reset of the upstream
+ * while they wait is the upstream's reset, as on Linux. */
+static bool splice_waits(const conn *c)
+{
+    int n = 0;
+    return c->h_cu.b && c->h_cu.b->spliced && ioctl(c->cfd, FIONREAD, &n) == 0 && n > 0;
+}
+
 /* The bytes the spliced directions of c moved since the last look, counted; true when there were any
  * (the kernel moves them without an event: the idle timer and the end of a connection ask). */
 static bool splice_settle(conn *c)
@@ -929,6 +969,12 @@ static bool original_dst(conn *c)
             return false;
     }
     return true;
+#elif defined(__FreeBSD__)
+    /* pf rdr-to (FreeBSD): the original destination is in pf's state (DIOCNATLOOK, pfnat.c), for transparent and
+     * tproxy listeners alike; reverse: titer's own address */
+    if (g_cfg->listeners[c->listener].mode == LM_TRANSPARENT || g_cfg->listeners[c->listener].mode == LM_TPROXY)
+        return pfnat_lookup(c->cfd, &c->dst);
+    return getsockname(c->cfd, (struct sockaddr *)&c->dst, &l) == 0;
 #else
     /* pf divert-to (OpenBSD): the socket's local address is the original destination, for transparent
      * and tproxy listeners alike; reverse: titer's own address */
@@ -1017,14 +1063,26 @@ static void fail_before_relay(worker *w, conn *c, const char *result);
 static const rule_t *match_with_dst(const conn *c, conn_facts *f, const struct sockaddr_storage *dst,
                                     bool *need_hello);
 static const rule_t *decide_dst(const conn *c, conn_facts *f, const struct sockaddr_storage *dst, bool *need_hello);
+static void keep_alternates(conn *c, conn_facts *f, const rule_t *r);
+static bool goes_direct(const conn *c, const rule_t *r);
+
+/* The connection made directly for a CONNECT before its answer reached another of the name's addresses than
+ * the first (c->orig): the one it reached is c->dst, and the tunnel goes there if that connection is kept. */
+static bool preconn_moved(const conn *c)
+{
+    return c->preconn && c->ufd >= 0 && c->upi < 0 && c->dst.ss_family && !sockaddr_same(&c->dst, &c->orig);
+}
 
 /* The destination address for 'dst', as far as it is known without a lookup: the address the
- * client asked for or was redirected from; a name not looked up yet; or none (reverse). */
+ * client asked for or was redirected from (or the one the connection made for a CONNECT reached);
+ * a name not looked up yet; or none (reverse). */
 static void dst_fact(conn *c, conn_facts *f)
 {
     const listener_cfg *lc = &g_cfg->listeners[c->listener];
+    c->pre_moved = false;
     if (c->orig.ss_family) {
-        facts_set_dst(f, &c->orig);
+        c->pre_moved = preconn_moved(c);
+        facts_set_dst(f, c->pre_moved ? &c->dst : &c->orig);
         return;
     }
     switch (lc->mode) {
@@ -1096,6 +1154,8 @@ static void decide_held(worker *w, conn *c, bool ok, const char *failed)
     c->hf = NULL;
     conn_facts *f = &h->f;
     bool later;
+    c->pre_moved = false;                       /* decided with the first address */
+    c->pre_probed = false;
     c->rule = decide_dst(c, f, ok ? &c->orig : NULL, &later);
     if (later) {                                /* a CONNECT whose tunnel's first bytes decide */
         free(h);
@@ -1104,15 +1164,9 @@ static void decide_held(worker *w, conn *c, bool ok, const char *failed)
     }
     const rule_t *r = c->rule;
     bool allow = r ? r->verdict == V_ALLOW : c->cfg->default_verdict == V_ALLOW;
-    if (ok && allow && !(r && (r->n_upstreams || r->via_kind))) {
-        /* the connection goes to these addresses: each of the others only when the same rule
-         * decides it, so that a later attempt never reaches what this decision did not allow */
-        uint8_t k = 0;
-        for (uint8_t i = 0; i < c->px_nalt; i++)
-            if (decide_dst(c, f, &c->px_alt[i], &later) == r && !later)
-                c->px_alt[k++] = c->px_alt[i];
-        c->px_nalt = k;
-    } else if (!ok && allow && !(r && (r->n_upstreams || r->via_kind))) {
+    if (ok && goes_direct(c, r)) {
+        keep_alternates(c, f, r);
+    } else if (!ok && goes_direct(c, r)) {
         free(h);
         fail_before_relay(w, c, failed);
         return;
@@ -1155,6 +1209,8 @@ static void decide_checked(worker *w, conn *c, bool found, const char *failed)
     held_facts *h = c->hf;
     c->hf = NULL;
     conn_facts *f = &h->f;
+    c->pre_moved = false;                       /* decided with the address asked for */
+    c->pre_probed = false;
     f->cm_unknown = false;
     f->connect_mismatch = !found;
     if (!found) {
@@ -1193,6 +1249,24 @@ static const rule_t *decide_dst(const conn *c, conn_facts *f, const struct socka
     return match_with_dst(c, f, dst, need_hello);
 }
 
+/* Rule r (or the default verdict, r NULL) allows a connection to the destination itself: no upstream, no 'via'. */
+static bool goes_direct(const conn *c, const rule_t *r)
+{
+    return (r ? r->verdict == V_ALLOW : c->cfg->default_verdict == V_ALLOW) && !(r && (r->n_upstreams || r->via_kind));
+}
+
+/* A direct connection allowed by r goes to the name's addresses: each of the others only when the same rule
+ * decides it with the same facts, so that a later attempt never reaches what this decision did not allow. */
+static void keep_alternates(conn *c, conn_facts *f, const rule_t *r)
+{
+    uint8_t k = 0;
+    bool later;
+    for (uint8_t i = 0; i < c->px_nalt; i++)
+        if (decide_dst(c, f, &c->px_alt[i], &later) == r && !later)
+            c->px_alt[k++] = c->px_alt[i];
+    c->px_nalt = k;
+}
+
 static void preconn_drop(worker *w, conn *c);
 static bool upstream_gone(int fd);
 static bool hdr_setup(worker *w, conn *c);
@@ -1200,8 +1274,19 @@ static bool add_proxy_header(conn *c);
 static void begin_relay(worker *w, conn *c);
 static void to_hello(worker *w, conn *c);
 
+/* the IH_* of the internal host c's tunnel goes to (0: none; src/inthost.h) */
+static unsigned intunnel(const conn *c)
+{
+    unsigned k = c->in_pages ? IH_PAGES : 0u;
+    return k;
+}
+
 static void decide(worker *w, conn *c, const tls_hello *th, const http_req *hr)
 {
+    if (intunnel(c)) {                          /* a tunnel to an internal host is never decided (internal_http) */
+        conn_free(w, c, "internal-page", false, false);
+        return;
+    }
     conn_facts fs, *f = &fs;
     char ja4[JA4_LEN + 1];
     base_facts(w, c, f);
@@ -1254,6 +1339,8 @@ static void decide(worker *w, conn *c, const tls_hello *th, const http_req *hr)
         c->pre_rule = NULL;                     /* rules of another version: none of them decides again */
     rules_release(prev);
     bool need_dst = false, need_hello = false;
+    c->pre_moved = false;
+    c->pre_probed = false;
     if (rules_have_dst(c->rs))
         dst_fact(c, f);
     else
@@ -1277,6 +1364,33 @@ static void decide(worker *w, conn *c, const tls_hello *th, const http_req *hr)
     if (need_dst) {                             /* continues in decide_held */
         hold_decision(w, c, f);
         return;
+    }
+    const rule_t *r = c->rule;
+    if (goes_direct(c, r) && preconn_moved(c))
+    {
+        c->pre_gone = upstream_gone(c->ufd);    /* the one probe: decided() keeps to its answer */
+        c->pre_probed = true;
+    }
+    if (goes_direct(c, r) && preconn_moved(c) && !(r == c->pre_rule && !c->pre_gone)) {
+        /* the connection made for the CONNECT reached another of the name's addresses and is not kept: the
+         * tunnel would go to the first address, so it is decided again with that one */
+        log_debug("%s: connecting again: the tunnel is not decided as the connection made for the CONNECT",
+                  c->host[0] ? c->host : "-");
+        c->preconn = false;
+        c->pre_probed = false;
+        preconn_drop(w, c);
+        dst_fact(c, f);
+        c->rule = rules_match_dst(c->rs, f, &need_dst);
+        r = c->rule;
+    }
+    if (goes_direct(c, r) && !f->early && c->px_nalt && rules_have_dst(c->rs)) {
+        keep_alternates(c, f, r);               /* after a decision with the tunnel's first bytes */
+    } else if (!goes_direct(c, r)) {
+        /* an upstream, a 'via' proxy or a refusal: the name's other addresses are no destination of this
+         * decision, so a failed upstream never falls back to them */
+        free(c->px_alt);
+        c->px_alt = NULL;
+        c->px_nalt = 0;
     }
     decided(w, c);
 }
@@ -1306,10 +1420,16 @@ static void decided(worker *w, conn *c)
     if (c->early)
         c->pre_rule = c->rule;                  /* compared with the decision on the tunnel's first bytes */
     if (c->preconn) {
-        /* the upstream was connected for the CONNECT: by the same rule, it carries the tunnel */
+        /* the upstream was connected for the CONNECT: by the same rule, it carries the tunnel. Whether it is
+         * still open is the answer decide() had when it chose the address to decide with (one probe: a close
+         * between two would keep a decision made for one address and connect to another). A connection that
+         * reached another address than the one decided with is kept only when no 'dst' rule decides. */
+        bool moved = preconn_moved(c);
         c->preconn = false;
         const rule_t *r = c->rule;
-        if (r == c->pre_rule && c->ufd >= 0 && !upstream_gone(c->ufd)) {
+        bool open = c->ufd >= 0 && (c->pre_probed ? !c->pre_gone : !upstream_gone(c->ufd));
+        c->pre_probed = false;
+        if (r == c->pre_rule && open && (!moved || c->pre_moved || !rules_have_dst(c->rs))) {
             if (FEAT_headers && r && r->hdr && c->proto == P_HTTP && !hdr_setup(w, c))
                 return;
             if (FEAT_proxyproto && r && r->proxy_protocol && !add_proxy_header(c)) {
@@ -1322,6 +1442,14 @@ static void decided(worker *w, conn *c)
         /* another rule decides the tunnel, or the server closed the connection while the client was silent
          * (an idle timeout shorter than the client's pause): its own connection, as without the early one.
          * Nothing was sent on the early connection yet (a PROXY header goes with the first bytes). */
+        if (c->pre_moved) {
+            /* decided with the address that connection reached: a new connection would go to the first
+             * address, which the decision never saw (fail closed) */
+            log_info("%s: the connection made for the CONNECT, whose address decided the tunnel, is not usable",
+                     c->host[0] ? c->host : "-");
+            conn_free(w, c, "error", true, true);
+            return;
+        }
         log_debug("%s: %s: connecting again", c->host[0] ? c->host : "-",
                   r == c->pre_rule && c->ufd >= 0 ? "the server closed the connection made for the CONNECT"
                                                   : "the tunnel is decided by another rule than the CONNECT");
@@ -1405,6 +1533,25 @@ static const char *loops_back(const struct sockaddr_storage *dst)
     return config_own_socket(g_cfg, dst, false);
 }
 
+#ifdef __OpenBSD__
+/* whether dst is an address of this machine in titer's rdomain: a datagram socket binds to it */
+static bool this_machine(const struct sockaddr_storage *dst)
+{
+    struct sockaddr_storage a = *dst;
+    socklen_t l = a.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+    if (a.ss_family == AF_INET)
+        ((struct sockaddr_in *)&a)->sin_port = 0;
+    else
+        ((struct sockaddr_in6 *)&a)->sin6_port = 0;
+    int fd = socket(a.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return true;                            /* not known: not relayed */
+    bool here = bind(fd, (struct sockaddr *)&a, l) == 0 || errno != EADDRNOTAVAIL;
+    close(fd);
+    return here;
+}
+#endif
+
 /* IPv4-mapped IPv6 as plain IPv4, so that it can be used with IPv4 sockets. */
 static struct sockaddr_storage unmapped(const struct sockaddr_storage *ss)
 {
@@ -1422,11 +1569,11 @@ static struct sockaddr_storage unmapped(const struct sockaddr_storage *ss)
 
 /* Socket options and source address for the connection to the destination, as the rule
  * and the listener ask. Returns NULL, or a short reason (errno is set). */
-static const char *prepare_upstream(conn *c, int fam)
+static const char *prepare_upstream(conn *c, int fam, const struct sockaddr_storage *hop)
 {
     const rule_t *r = c->rule;
     int one = 1;
-    const char *why = egress_apply(c->ufd, r, fam);
+    const char *why = egress_apply(c->ufd, r, fam, hop);
     if (!why && c->has_cbind) {
         if (c->cbind.ss_family == fam)
             return egress_bind(c->ufd, &c->cbind, fam);
@@ -1443,6 +1590,14 @@ static const char *prepare_upstream(conn *c, int fam)
     /* the answers come back to this machine through a pf divert-reply rule */
     if (setsockopt(c->ufd, SOL_SOCKET, SO_BINDANY, &one, sizeof one) != 0)
         return "cannot use the client's address (SO_BINDANY needs root)";
+#elif defined(IP_BINDANY)
+    /* FreeBSD: IP_BINDANY and IPV6_BINDANY (ip(4), ip6(4)), as root; the answers must be routed back to this machine */
+    if (setsockopt(c->ufd, fam == AF_INET ? IPPROTO_IP : IPPROTO_IPV6, fam == AF_INET ? IP_BINDANY : IPV6_BINDANY, &one,
+                   sizeof one) != 0)
+        return "cannot use the client's address (IP_BINDANY needs root)";
+    uint32_t cookie = EGRESS_KEEP_COOKIE;       /* the state of titer's ipfw rules (sockarg) */
+    if (setsockopt(c->ufd, SOL_SOCKET, SO_USER_COOKIE, &cookie, sizeof cookie) != 0)
+        return "cannot mark the socket for ipfw (SO_USER_COOKIE)";
 #else
     if (setsockopt(c->ufd, fam == AF_INET ? SOL_IP : SOL_IPV6, fam == AF_INET ? IP_TRANSPARENT : IPV6_TRANSPARENT,
                    &one, sizeof one) != 0)
@@ -1501,6 +1656,9 @@ static bool add_proxy_header(conn *c)
 
 static void connect_next(worker *w, conn *c, const char *result);
 static void px_reply(worker *w, conn *c, const char *status, const char *extra, const char *result);
+enum { LIMIT_RESET, LIMIT_SENT, LIMIT_WAITING };   /* limit_refuse */
+static int limit_refuse(worker *w, int fd, const struct sockaddr_storage *peer, int lmode, bool all,
+                        const uint8_t *buf, size_t len);
 
 /* titer's name in Via: proxy_name, or a random one that stays the same across reloads */
 static const char *self_name(void)
@@ -1665,6 +1823,10 @@ static void classify_start(worker *w, conn *c)
         }
     }
     struct sockaddr_un su = { .sun_family = AF_UNIX };
+    if (strlen(g_cfg->classifier) >= sizeof su.sun_path) {   /* refused by the parser: kept for safety */
+        connect_next(w, c, NULL);
+        return;
+    }
     str_copy(su.sun_path, g_cfg->classifier);
     char req[TITER_HOST_MAX + 64];
     int rl = snprintf(req, sizeof req, "GET /cc HTTP/1.0\r\nHost: %s\r\nConnection: Close\r\n\r\n", c->host);
@@ -2036,6 +2198,19 @@ static const char *attempt(worker *w, conn *c)
         atomic_fetch_add(&st_refused_loop, 1);
         return "loop";
     }
+#ifdef __OpenBSD__
+    /* the pf anchor leaves the addresses of this machine to the rules after it (the interfaces of titer's rdomain
+     * when the anchor was loaded); an address of an interface made later reaches titer: never relayed to the
+     * machine's own service from the machine's address */
+    enum listen_mode md = g_cfg->listeners[c->listener].mode;
+    if ((md == LM_TRANSPARENT || md == LM_TPROXY) && hop == &c->dst && this_machine(&c->dst)) {
+        sockaddr_format(&c->dst, a, sizeof a);
+        log_warn("refusing a connection to %s: an address of this machine (one the pf anchor did not know when it "
+                 "was loaded: titer system apply again, or rcctl reload titer, leaves it to pf.conf)", a);
+        atomic_fetch_add(&st_refused_loop, 1);
+        return "loop";
+    }
+#endif
     int fam = hop->ss_family;
     c->ufd = socket(fam, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (c->ufd < 0) {
@@ -2051,7 +2226,7 @@ static const char *attempt(worker *w, conn *c)
     if (w->port_range)
         setsockopt(c->ufd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, &w->port_range, sizeof w->port_range);
 #endif
-    const char *why = prepare_upstream(c, fam);
+    const char *why = prepare_upstream(c, fam, hop);
     if (why) {
         c->cerr = errno;
         sockaddr_format(hop, a, sizeof a);
@@ -2115,7 +2290,14 @@ static void connect_next(worker *w, conn *c, const char *result)
         resolve_name(w, c, r->via_proxy->host, r->via_proxy->port, RF_VIA);   /* continues here */
         return;
     }
-    if (c->attempts && c->px_nalt) {            /* the name's next address (the target's, or the upstream's) */
+    /* the name's next address: the target's for a direct rule, the upstream's when the upstream tried is a name;
+     * never the target's for a rule with an upstream or a 'via' proxy, which decided no such address */
+    if (c->px_nalt && !(r && r->n_upstreams ? c->upi >= 0 && !r->upstreams[c->upi].is_ip : !(r && r->via_kind))) {
+        free(c->px_alt);
+        c->px_alt = NULL;
+        c->px_nalt = 0;
+    }
+    if (c->attempts && c->px_nalt) {
         c->dst = unmapped(&c->px_alt[--c->px_nalt]);
     } else if (r && r->n_upstreams) {
         backend *be[RULE_MAX_LIST] = { 0 };
@@ -2302,6 +2484,143 @@ static void via_read(worker *w, conn *c)
     }
 }
 
+/* ---- the router's own hosts (src/inthost.h): answered before any rule, never relayed -------------------------- */
+static char *kind_answer(const conn *c, int kind, const char *status, const char *rule_in, const char *result,
+                         const char *detail, const char *extra_in, const uint8_t *b, size_t len, size_t *n);
+static void consume(conn *c, size_t n);
+static atomic_uint_fast64_t st_ipages[PG_N][2], st_ipage_fail[DPF_N];
+
+static void name_alert(worker *w, conn *c)
+{
+    static const uint8_t alert[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 112 };     /* fatal unrecognized_name */
+    answer_close(w, c, alert, sizeof alert, "internal-page");
+}
+
+/* The pages host k is served over TLS to c: a host of pages_host alone, where titer can make a certificate for it
+ * (else plain HTTP only). */
+static bool internal_https(const conn *c, unsigned k)
+{
+    (void)c, (void)k;
+    return false;
+}
+
+/* The answer of the internal host k to the request head req[0..len) (the host was checked), malloc'd, its length in
+ * *n, the access-log result in *res; NULL: out of memory. */
+static char *internal_bytes(const conn *c, unsigned k, const uint8_t *req, size_t len, bool tls, size_t *n,
+                            const char **res)
+{
+    sbuf out;
+    sbuf_init(&out, 1u << 20);
+    *res = "internal-page";
+    int pg = PG_NOTFOUND;
+    bool pages = FEAT_pages && (k & IH_PAGES);
+    if (pages) {
+        char client[CLIENTADDR_LEN], when[32];
+        clientaddr_text(&c->peer, false, client, sizeof client);
+        struct tm tm;
+        time_t now = time(NULL);
+        if (!gmtime_r(&now, &tm) || !strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &tm))
+            when[0] = '\0';
+        pages_ctx x = { .deny = live_deny_page(c->cfg), .auth = live_auth_page(c->cfg), .client = client, .time = when,
+                        .tls = tls };
+        pg = pages_answer(&x, req, len, &out);
+    }
+    if (!out.len && !out.failed)
+        pages_head(&out, "404 Not Found", "text/plain; charset=utf-8", 0, NULL, NULL);
+    if (out.failed) {
+        sbuf_free(&out);
+        return NULL;
+    }
+    atomic_fetch_add(&st_ipages[pg][tls], 1);
+    log_debug("%s: %s %s", c->host, tls ? "https" : "http", PAGES_NAME[pg]);
+    *n = out.len;
+    return out.p;
+}
+
+/* A ClientHello for an internal host (k), or any ClientHello inside a tunnel to one: a TLS session of titer's own for
+ * the pages host where internal_https allows it (dpage_begin), else the fatal alert unrecognized_name (112): the
+ * browser that tried HTTPS first takes plain HTTP. */
+static void internal_tls(worker *w, conn *c, unsigned k, const tls_hello *th)
+{
+    (void)k;                                    /* the free titer has no session of its own for it */
+    if (th && th->sni_valid)
+        snprintf(c->host, sizeof c->host, "%s", th->sni);
+    atomic_fetch_add(&st_ipage_fail[DPF_UNABLE], 1);
+    name_alert(w, c);
+}
+
+static const char MISDIRECTED[] = "HTTP/1.1 421 Misdirected Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                                  "Content-Length: 20\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                                  "Connection: close\r\n\r\nMisdirected Request\n";
+
+/* A plain HTTP request for an internal host (k), or any request inside a tunnel to one: the host's answer; a request
+ * in a tunnel that names another host, or none, gets 421 (nothing in such a tunnel is ever relayed). */
+static void internal_http(worker *w, conn *c, unsigned k)
+{
+    if (intunnel(c) && k != intunnel(c)) {
+        atomic_fetch_add(&st_ipages[PG_MISDIRECTED][0], 1);
+        answer_close(w, c, MISDIRECTED, sizeof MISDIRECTED - 1, "internal-page");
+        return;
+    }
+    if (k & IH_PAGES)
+        snprintf(c->host, sizeof c->host, "%s", c->cfg->pages_host);
+    size_t n;
+    const char *res;
+    char *a = internal_bytes(c, k, c->buf, c->blen, false, &n, &res);
+    if (!a) {
+        conn_free(w, c, "error", false, false);
+        return;
+    }
+    answer_owned(w, c, (uint8_t *)a, n, res);
+}
+
+/* A CONNECT or SOCKS request (early: EK_*) whose target is an internal host, head: the bytes of its request in
+ * c->buf. Port 80 (and 443 where internal_https allows it) is answered with success and the tunnel is terminal
+ * (internal_http, internal_tls); port 443 otherwise and every other port are refused before any success (502 with
+ * Proxy-Status and 403, SOCKS reply 2), so that a browser trying HTTPS first falls back to plain HTTP at once. True
+ * when it was such a request (answered). */
+static bool internal_connect(worker *w, conn *c, size_t head, int early)
+{
+    unsigned k = c->px_named ? inthost_kind(c->cfg, c->px_target) : 0;
+    if (!k)
+        return false;
+    snprintf(c->host, sizeof c->host, "%s", c->px_target);
+    c->early = (uint8_t)early;
+    if (c->px_port == 80 || (c->px_port == 443 && internal_https(c, k))) {
+        consume(c, head);
+        c->in_pages = (k & IH_PAGES) != 0;
+        early_open(w, c);
+        return true;
+    }
+    atomic_fetch_add(&st_ipage_fail[DPF_UNABLE], 1);
+    if (early == EK_HTTP || !FEAT_socks) {
+        bool tls = c->px_port == 443;
+        size_t n;
+        char *a = kind_answer(c, tls ? DP_ERROR : DP_DENY, tls ? "502 Bad Gateway" : "403 Forbidden", NULL,
+                              "internal-page", tls ? "This name is the router's own and is served over plain HTTP."
+                              : "This name is the router's own and is served on port 80 only.",
+                              tls ? "Proxy-Status: titer; error=destination_unavailable\r\n" : "", c->buf, head, &n);
+        c->early = EK_NONE;
+        if (!a) {
+            conn_free(w, c, "internal-page", true, false);
+            return true;
+        }
+        answer_owned(w, c, (uint8_t *)a, n, "internal-page");
+        return true;
+    }
+    uint8_t m[10];
+    size_t n = 10;
+    if (early == EK_SOCKS4) {
+        sk4_reply(m, SK4_REJECTED);
+        n = 8;
+    } else {
+        sk_reply(m, 2);                         /* connection not allowed by ruleset */
+    }
+    c->early = EK_NONE;
+    answer_close(w, c, m, n, "internal-page");
+    return true;
+}
+
 static void begin_relay(worker *w, conn *c)
 {
     free(c->via_buf);
@@ -2428,22 +2747,40 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
 #ifdef RELAY_SPLICE
 /* The splice of a direction has ended (its source became readable): its last bytes counted. A
  * socket error of either side ends the relay; else the direction goes on through the buffer, whose
- * first read sees the end of stream that ended the splice. */
+ * first read sees the end of stream that ended the splice. OpenBSD puts the error that ended a splice on its
+ * other socket as well (somove(9)), so an error on both says nothing of which side failed: the side whose
+ * connection is gone (getpeername(2): ENOTCONN, a reset received) is the one; a server's reset while the
+ * client's bytes were spliced towards it showed as the client's before. */
+static bool gone(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t l = sizeof ss;
+    return getpeername(fd, (struct sockaddr *)&ss, &l) != 0 && errno == ENOTCONN;
+}
+
 static int splice_ended(int src, rhold *h, int dst, uint64_t *count, bool *moved)
 {
     if (splice_count(src, h, count))
         *moved = true;
     free(h->b);
     h->b = NULL;
-    int err = 0;
-    socklen_t l = sizeof err;
-    if (getsockopt(src, SOL_SOCKET, SO_ERROR, &err, &l) == 0 && err) {
-        errno = err;
+    int es = 0, ed = 0;
+    socklen_t l = sizeof es;
+    if (getsockopt(src, SOL_SOCKET, SO_ERROR, &es, &l) != 0)
+        es = 0;
+    l = sizeof ed;
+    if (getsockopt(dst, SOL_SOCKET, SO_ERROR, &ed, &l) != 0)
+        ed = 0;
+    if (es && ed && gone(dst) && !gone(src)) {
+        errno = ed;
+        return PUMP_DST;
+    }
+    if (es) {
+        errno = es;
         return PUMP_SRC;
     }
-    l = sizeof err;
-    if (getsockopt(dst, SOL_SOCKET, SO_ERROR, &err, &l) == 0 && err) {
-        errno = err;
+    if (ed) {
+        errno = ed;
         return PUMP_DST;
     }
     return 0;
@@ -2826,11 +3163,53 @@ static void relay(worker *w, conn *c)
  * answers the window probes is alive: its probe count goes back to 0 at each answer, and only idle_timeout ends
  * it. TCP_USER_TIMEOUT is not used for this: since Linux 5.11 it also ends that receiver.
  * Returns: 0 nothing waiting, 1 waiting, 2 unanswered for the total, 3 gone. */
+#ifdef __OpenBSD__
+/* whether bytes wait in the socket's send queue: the space kqueue(2) reports for EVFILT_WRITE (sbspace) below
+ * the queue's size (SO_SNDBUF, its high-water mark); not writable at all is a full queue */
+static bool ka_waiting(int fd)
+{
+    int size, kq;
+    socklen_t sl = sizeof size;
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, &sl) != 0 || (kq = kqueue()) < 0)
+        return false;
+    struct kevent ch, ev;
+    struct timespec zero = { 0, 0 };
+    EV_SET(&ch, fd, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+    int n = kevent(kq, &ch, 1, &ev, 1, &zero);
+    close(kq);
+    return n == 0 || (n == 1 && !(ev.flags & EV_ERROR) && ev.data < size);
+}
+#endif
+
 static int ka_side(const conn *c, int side, uint64_t now)
 {
-#ifndef __linux__
-    /* OpenBSD's struct tcp_info gives an unprivileged process no count of unacknowledged bytes or probes:
-     * nothing is known to wait, and the system's own keepalive (SO_KEEPALIVE) and idle_timeout end the side */
+#if defined(__OpenBSD__)
+    /* OpenBSD: TCP_KEEPIDLE and the rest are not per socket, and its struct tcp_info gives an unprivileged
+     * process no count of unacknowledged bytes or probes. What it gives: the time since the last segment was
+     * received (tcpi_last_data_recv, t_rcvtime: any segment, an acknowledgement or the answer to a window probe)
+     * and since data was last sent (tcpi_last_data_sent, t_sndtime: a retransmission and a window probe too).
+     * With bytes waiting (ka_waiting), data sent after the last segment received is unanswered. The kernel's
+     * own persist timer gives up only after its whole backoff (many minutes). Both times are in microseconds in
+     * 32 bits: they wrap after 71 minutes, so a total that long is left to the kernel. */
+    int fd = side == SIDE_CLIENT ? c->cfd : c->ufd;
+    struct tcp_info ti;
+    socklen_t l = sizeof ti;
+    memset(&ti, 0, sizeof ti);
+    if (fd < 0 || getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &l) != 0 || !ka_waiting(fd))
+        return 0;
+    const config *k = c->cfg;
+    uint64_t total = ((uint64_t)k->keepalive_idle_s + (uint64_t)k->keepalive_intvl_s * k->keepalive_cnt) * 1000u;
+    uint64_t heard = ti.tcpi_last_data_recv / 1000u, sent = ti.tcpi_last_data_sent / 1000u;
+    if (total >= UINT32_MAX / 1000u || sent >= heard || heard < total)
+        return 1;
+    /* unanswered at the last check too, and nothing received since that check's second */
+    uint64_t heard_at = now > heard ? now - heard : 0;
+    if ((c->ka_bits & (1u << side)) && ka_sec(heard_at) < c->ka_s)
+        return 3;
+    return 2;
+#elif !defined(__linux__)
+    /* FreeBSD: the per-socket keepalive goes on while data waits (tcp_timer_keep looks only at the time since
+     * the last segment received), so the kernel ends the side within the same total */
     (void)c, (void)side, (void)now;
     return 0;
 #else
@@ -3117,16 +3496,21 @@ static void answer_owned(worker *w, conn *c, uint8_t *m, size_t n, const char *r
         linger_read(w, c);
 }
 
-/* The answer to the request head b[0..len) (NULL: a CONNECT, by its own head) of a denied connection (403) or
- * of one that failed with result (error; src/denypage.h): malloc'd, its length in *n; NULL: out of memory. A
- * proxy's or socks listener's answer carries Proxy-Status. */
-static char *page_answer(const conn *c, bool error, const char *result, const uint8_t *b, size_t len, size_t *n)
+/* The page of a kind (src/denypage.h: DP_DENY, DP_ERROR, DP_AUTH, DP_LIMIT) to the request head b[0..len) (NULL: a
+ * CONNECT, by its own head), with the status line status (NULL: the kind's), the rule rule_in (NULL: the
+ * connection's), result as {{reason}}, the sentence
+ * detail and the head fields extra (with their CRLF; "" none): malloc'd, its length in *n; NULL: out of memory.
+ * {{rule}} is empty before a decision. */
+static char *kind_answer(const conn *c, int kind, const char *status, const char *rule_in, const char *result,
+                         const char *detail, const char *extra_in, const uint8_t *b, size_t len, size_t *n)
 {
-    char rule[16], client[CLIENTADDR_LEN], when[32], id[24];
+    char rule[16] = "", client[CLIENTADDR_LEN], when[32], id[24];
     uint32_t pos = c->rule ? rules_position(c->rs, c->rule) : 0;
-    if (pos)
+    if (rule_in)
+        snprintf(rule, sizeof rule, "%s", rule_in);
+    else if (pos)
         snprintf(rule, sizeof rule, "%u", pos);
-    else
+    else if (c->rs)
         snprintf(rule, sizeof rule, "default");
     clientaddr_text(&c->peer, false, client, sizeof client);
     struct tm tm;
@@ -3135,16 +3519,26 @@ static char *page_answer(const conn *c, bool error, const char *result, const ui
         when[0] = '\0';
     snprintf(id, sizeof id, "%llu", (unsigned long long)c->id);
     const char *host = c->host[0] ? c->host : c->px_target[0] ? c->px_target : "-";
+    dp_facts f = { host, rule, client, when, id, status, result, detail };
+    const denypage *p = kind == DP_ERROR ? live_error_page(c->cfg) : kind == DP_AUTH ? live_auth_page(c->cfg) :
+                        kind == DP_LIMIT ? live_limit_page(c->cfg) : live_deny_page(c->cfg);
+    bool html = b ? dp_wants_html(b, len) : c->px_html, head = b && dp_head_only(b, len);
+    return dp_answer_kind(p, kind, &f, extra_in, html, head, n);
+}
+
+/* The answer to the request head b[0..len) (NULL: a CONNECT, by its own head) of a denied connection (403) or
+ * of one that failed with result (error; src/denypage.h): malloc'd, its length in *n; NULL: out of memory. A
+ * proxy's or socks listener's answer carries Proxy-Status. */
+static char *page_answer(const conn *c, bool error, const char *result, const uint8_t *b, size_t len, size_t *n)
+{
     dp_failure fl;
     dp_failure_of(result, c->cerr, c->via_loop, &fl);
-    dp_facts f = { host, rule, client, when, id, error ? fl.status : "403 Forbidden", result,
-                   error ? fl.detail : "The connection is not allowed by the network policy." };
     char extra[DP_EXTRA_MAX + 1] = "";
     int mode = g_cfg->listeners[c->listener].mode;
     if (mode == LM_PROXY || mode == LM_SOCKS)    /* RFC 9209: what the proxy itself answers, and why */
         dp_proxy_status(extra, sizeof extra, self_name(), error ? fl.error : "http_request_denied", NULL);
-    bool html = b ? dp_wants_html(b, len) : c->px_html, head = b && dp_head_only(b, len);
-    return dp_answer_ex(error ? live_error_page(c->cfg) : live_deny_page(c->cfg), error, &f, extra, html, head, n);
+    return kind_answer(c, error ? DP_ERROR : DP_DENY, error ? fl.status : "403 Forbidden", NULL, result,
+                       error ? fl.detail : "The connection is not allowed by the network policy.", extra, b, len, n);
 }
 
 static char *deny_answer(const conn *c, const uint8_t *b, size_t len, size_t *n)
@@ -3221,11 +3615,38 @@ static bool px_recv(worker *w, conn *c)
     c->blen += (uint32_t)n;
     return true;
 }
+/* A proxy listener's own refusal of a request (407, 400, 408, 431, 403 for a login's feature, 503, 508): the page of
+ * its kind for a request that accepts text/html, else a line of text, after the head fields extra */
 static void px_reply(worker *w, conn *c, const char *status, const char *extra, const char *result)
 {
-    char r[256];
-    int n = snprintf(r, sizeof r, "HTTP/1.1 %s\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n", status, extra);
-    answer_close(w, c, r, (size_t)n, result);
+    static const struct {
+        const char *code, *detail;
+        int kind;
+    } T[] = {
+        { "407", "This proxy needs a user name and password (Proxy-Authorization: Basic).", DP_AUTH },
+        { "403", "This login may not use this kind of request.", DP_DENY },
+        { "400", "The request could not be read.", DP_ERROR },
+        { "408", "The request did not arrive within the time allowed.", DP_ERROR },
+        { "431", "The request head is longer than this proxy reads.", DP_ERROR },
+        { "503", "The proxy could not take the request now.", DP_ERROR },
+        { "508", "The request has passed this proxy before: it would loop.", DP_ERROR },
+    };
+    const char *detail = "The proxy refused the request.";
+    int kind = DP_ERROR;
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+        if (!strncmp(status, T[i].code, 3)) {
+            detail = T[i].detail;
+            kind = T[i].kind;
+        }
+    size_t n;
+    char *a = kind_answer(c, kind, status, NULL, result, detail, extra, c->buf, c->blen, &n);
+    if (a) {
+        answer_owned(w, c, (uint8_t *)a, n, result);
+        return;
+    }
+    char r[256];                                /* out of memory: the head alone */
+    int k = snprintf(r, sizeof r, "HTTP/1.1 %s\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n", status, extra);
+    answer_close(w, c, r, (size_t)k, result);
 }
 
 static void px_read(worker *w, conn *c, bool timed_out)
@@ -3254,6 +3675,7 @@ static void px_read(worker *w, conn *c, bool timed_out)
     live_users_drop(us);
     explicit_bzero(q.pass, sizeof q.pass);
     if (!login_ok) {
+        memcpy(c->px_target, q.target, sizeof c->px_target);    /* the host of the page; the connection ends */
         px_reply(w, c, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"titer\"\r\n",
                  "auth-required");
         return;
@@ -3266,6 +3688,8 @@ static void px_read(worker *w, conn *c, bool timed_out)
         return;
     px_target_set(c, q.target, q.port, q.connect);
     size_t rest = c->blen - q.r.head_len;
+    if (q.connect && internal_connect(w, c, q.r.head_len, EK_HTTP))
+        return;
     if (q.connect) {
         /* decided on the host asked for, and connected, before the answer: a refusal gets 403, a failure
          * 502/504, the rest 200 (early_open) and its first bytes decide again */
@@ -3315,7 +3739,7 @@ typedef struct udp_dest {
     uint8_t *pend;                      /* the first datagram, kept while the name is resolved */
     uint32_t pend_len;
 } udp_dest;
-_Static_assert(_Alignof(udp_dest) >= 8 && _Alignof(conn) >= 8 && _Alignof(lsock) >= 8,
+_Static_assert(_Alignof(udp_dest) >= 8 && _Alignof(conn) >= 8 && _Alignof(lsock) >= 8 && _Alignof(limit_wait) >= 8,
                "epoll tags need 3 free low bits");
 
 typedef struct udp_assoc {
@@ -3401,7 +3825,7 @@ static bool udp_open(worker *w, conn *c, udp_dest *d)
         int fam = d->dst.ss_family;
         socklen_t l = fam == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
         d->fd = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        why = d->fd < 0 ? "socket" : egress_apply(d->fd, r, fam);
+        why = d->fd < 0 ? "socket" : egress_apply(d->fd, r, fam, &d->dst);
         if (!why && (connect(d->fd, (struct sockaddr *)&d->dst, l) != 0 || evq_add(w->ep, d->fd, EVQ_IN, (uint64_t)(uintptr_t)d | SIDE_UDP) != 0))
             why = strerror(errno);
         ok = !why;
@@ -3481,6 +3905,13 @@ static udp_dest *udp_find(worker *w, conn *c, const sk_req *q)
     }
     memcpy(d->name, q->target, strlen(q->target) + 1);
     memset(&d->dst, 0, sizeof d->dst);  /* not known until the name is resolved */
+    if (inthost_kind(c->cfg, d->name)) {
+        /* the router's own names (src/inthost.h): never resolved, never relayed; the datagrams are dropped */
+        log_debug("socks udp '%s': %s -> refused: internal-page", g_cfg->listeners[c->listener].name, d->name);
+        atomic_fetch_add(&st_ipage_fail[DPF_UNABLE], 1);
+        d->refused = true;
+        return d;
+    }
     bool ok;
     const char *why;
     udp_decide(w, c, d, &ok, &why);     /* a denied name is not looked up */
@@ -3620,6 +4051,10 @@ static void udp_start(worker *w, conn *c, const sk_req *q)
         goto fail;
     for (int i = 0; i < UDP_DESTS; i++)
         c->udp->d[i].fd = -1;
+    /* an IPv4 client of a dual-stack listener: an IPv4 socket on the address it came to, unmapped. FreeBSD binds
+     * no IPv4-mapped address on an IPv6 socket (net.inet6.ip6.v6only) and sends to no AF_INET address from one */
+    local = unmapped(&local);
+    ll = local.ss_family == AF_INET ? (socklen_t)sizeof(struct sockaddr_in) : (socklen_t)sizeof(struct sockaddr_in6);
     if (local.ss_family == AF_INET)
         ((struct sockaddr_in *)&local)->sin_port = 0;
     else
@@ -3633,8 +4068,6 @@ static void udp_start(worker *w, conn *c, const sk_req *q)
         ((struct sockaddr_in *)&c->udp->client)->sin_port = htons(q->port);
     else
         ((struct sockaddr_in6 *)&c->udp->client)->sin6_port = htons(q->port);
-    /* on a dual-stack listener the socket is IPv6 and an IPv4 client's address stays IPv4: Linux
-     * sends to an AF_INET address from a dual-stack socket */
     bnd = unmapped(&bnd);
     size_t rl = sk_reply_addr(m, SK_OK, &bnd);
     if (send(c->cfd, m, rl, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)rl) {
@@ -3679,6 +4112,8 @@ static void sk_read(worker *w, conn *c, bool timed_out)
                 c->sk_ver = q.is_ip ? SKV_4 : SKV_4A;
                 atomic_fetch_add(&st_socks[c->sk_ver - 1], 1);
                 px_target_set(c, q.target, q.port, true);
+                if (internal_connect(w, c, (size_t)n, EK_SOCKS4))
+                    return;
                 consume(c, (size_t)n);
                 c->early = EK_SOCKS4;
                 decide(w, c, NULL, NULL);
@@ -3753,6 +4188,8 @@ static void sk_read(worker *w, conn *c, bool timed_out)
             }
             if (n > 0) {                        /* answered as a proxy's CONNECT is (px_read) */
                 px_target_set(c, q.target, q.port, true);
+                if (internal_connect(w, c, (size_t)n, EK_SOCKS5))
+                    return;
                 consume(c, (size_t)n);
                 c->early = EK_SOCKS5;
                 decide(w, c, NULL, NULL);
@@ -3804,7 +4241,9 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
         sockaddr_to16(&c->peer, c->limit_addr);
         if (!climit_acquire(g_climit, c->limit_addr, &c->limit_held)) {
             atomic_fetch_add(&st_refused_limit, 1);
-            conn_free(w, c, "limit", true, false);
+            bool sent = limit_refuse(w, c->cfd, &c->peer, g_cfg->listeners[c->listener].mode, false, c->buf,
+                                     c->blen) == LIMIT_SENT;
+            conn_free(w, c, "limit", !sent, false);
             return;
         }
         if (!c->blen && !done)
@@ -3822,6 +4261,11 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
         if (rc != TLS_HELLO_NOT_TLS || c->buf[0] == 0x16)
             c->proto = P_TLS;
         if (rc == TLS_HELLO_OK) {
+            unsigned ik = th.sni_valid ? inthost_kind(c->cfg, th.sni) : 0;
+            if (ik || intunnel(c)) {
+                internal_tls(w, c, ik, &th);
+                return;
+            }
             decide(w, c, &th, NULL);
             return;
         }
@@ -3847,6 +4291,11 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
                 /* do not guess the host of an ambiguous request */
                 log_info("refusing malformed HTTP request (possible request smuggling)");
                 conn_free(w, c, "malformed-http", false, false);
+                return;
+            }
+            unsigned ik = hr.host_valid ? inthost_kind(c->cfg, hr.host) : 0;
+            if (ik || intunnel(c)) {
+                internal_http(w, c, ik);
                 return;
             }
             decide(w, c, NULL, &hr);
@@ -3913,6 +4362,110 @@ static void accept_resume(worker *w)
         }
 }
 
+/* The answer to a client of a proxy listener over max_connections (all) or max_connections_per_client: the page of
+ * limit_page (503 or 429, with Retry-After) when the request read (buf, len bytes) is a whole head that takes HTML,
+ * else its line of text; written at once, then what came meanwhile is read away so that the close is no reset. True
+ * when the answer was sent. */
+static bool limit_answer(worker *w, int fd, const struct sockaddr_storage *peer, bool all, const uint8_t *buf,
+                         size_t len)
+{
+    char client[CLIENTADDR_LEN], when[32];
+    clientaddr_text(peer, false, client, sizeof client);
+    struct tm tm;
+    time_t now = time(NULL);
+    if (!gmtime_r(&now, &tm) || !strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &tm))
+        when[0] = '\0';
+    dp_facts f = { "", "", client, when, "", all ? "503 Service Unavailable" : "429 Too Many Requests", "limit",
+                   all ? "The proxy has as many connections open as it takes." :
+                         "This client has as many connections open at the same time as one client may have." };
+    /* a whole head read decides HTML; a part of one says nothing */
+    bool whole = len >= 4 && memmem(buf, len, "\r\n\r\n", 4);
+    size_t n;
+    char *a = dp_answer_kind(live_limit_page(w->cfg), DP_LIMIT, &f, "Retry-After: 1\r\n", whole && dp_wants_html(buf, len),
+                             whole && dp_head_only(buf, len), &n);
+    if (!a)
+        return false;
+    ssize_t k = send(fd, a, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    free(a);
+    if (k <= 0)
+        return false;
+    shutdown(fd, SHUT_WR);
+    uint8_t got[4096];
+    while (recv(fd, got, sizeof got, MSG_DONTWAIT) > 0)    /* what came meanwhile: a close, not a reset */
+        ;
+    return true;
+}
+
+/* A client over a connection limit, on fd: LIMIT_RESET for the reset (other listeners than proxy ones: nothing is
+ * read from them, no answer could be in their protocol), LIMIT_SENT when the answer was sent (fd to be closed),
+ * LIMIT_WAITING when fd was kept for its request (limit_wait_read, limit_wait_expire close it). What the client sent
+ * already is buf of len bytes, or read here when buf is NULL. */
+static int limit_refuse(worker *w, int fd, const struct sockaddr_storage *peer, int lmode, bool all,
+                        const uint8_t *buf, size_t len)
+{
+    if (lmode != LM_PROXY)
+        return LIMIT_RESET;
+    if (buf)
+        return limit_answer(w, fd, peer, all, buf, len) ? LIMIT_SENT : LIMIT_RESET;
+    uint8_t got[4096];
+    ssize_t k = recv(fd, got, sizeof got, MSG_DONTWAIT);
+    len = k > 0 ? (size_t)k : 0;
+    bool whole = len >= 4 && memmem(got, len, "\r\n\r\n", 4);
+    if (!whole && len < sizeof got && (k > 0 || (k < 0 && errno == EAGAIN)) && w->n_park < LIMIT_PARK)
+        for (uint32_t i = 0; i < LIMIT_PARK; i++) {
+            limit_wait *p = &w->park[i];
+            if (p->until)
+                continue;
+            if (evq_add(w->ep, fd, EVQ_IN, (uint64_t)(uintptr_t)p | SIDE_LIMIT) != 0)
+                break;
+            p->fd = fd;
+            p->all = all;
+            p->peer = *peer;
+            memcpy(p->buf, got, len);
+            p->len = (uint32_t)len;
+            p->until = w->now_ms + LIMIT_WAIT_MS;
+            w->n_park++;
+            return LIMIT_WAITING;
+        }
+    return limit_answer(w, fd, peer, all, got, len) ? LIMIT_SENT : LIMIT_RESET;
+}
+
+/* The end of a client waited for: the answer with what it sent (the reset when it could not be sent), the place
+ * freed. */
+static void limit_wait_end(worker *w, limit_wait *p)
+{
+    if (!limit_answer(w, p->fd, &p->peer, p->all, p->buf, p->len)) {
+        struct linger lg = { 1, 0 };
+        setsockopt(p->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    }
+    close(p->fd);
+    p->fd = -1;
+    p->until = 0;
+    w->n_park--;
+}
+
+/* More of a waited client's request: answered once its head is whole, its buffer full, or it ended. */
+static void limit_wait_read(worker *w, limit_wait *p)
+{
+    if (!p->until)                              /* ended earlier in this batch */
+        return;
+    ssize_t k = recv(p->fd, p->buf + p->len, sizeof p->buf - p->len, MSG_DONTWAIT);
+    if (k < 0 && (errno == EAGAIN || errno == EINTR))
+        return;
+    if (k > 0)
+        p->len += (uint32_t)k;
+    if (k <= 0 || p->len == sizeof p->buf || memmem(p->buf, p->len, "\r\n\r\n", 4))
+        limit_wait_end(w, p);
+}
+
+/* Waited clients whose time is up get the answer with what they sent (the line of text); all of them when end. */
+static void limit_wait_expire(worker *w, bool end)
+{
+    for (uint32_t i = 0; i < LIMIT_PARK && w->n_park; i++)
+        if (w->park[i].until && (end || w->park[i].until <= w->now_ms))
+            limit_wait_end(w, &w->park[i]);
+}
+
 static void accept_all(worker *w, lsock *l)
 {
     live_refresh(w);
@@ -3941,8 +4494,13 @@ static void accept_all(worker *w, lsock *l)
         if (over || (!defer && !climit_acquire(g_climit, a, &counted))) {
             atomic_fetch_sub(&st_active, 1);
             atomic_fetch_add(&st_refused_limit, 1);
-            struct linger lg = { 1, 0 };
-            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+            int r = limit_refuse(w, fd, &peer, g_cfg->listeners[l->index].mode, over, NULL, 0);
+            if (r == LIMIT_WAITING)
+                continue;
+            if (r == LIMIT_RESET) {
+                struct linger lg = { 1, 0 };
+                setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+            }
             close(fd);
             continue;
         }
@@ -4004,6 +4562,36 @@ static bool spliced_moved(worker *w, conn *c)
     (void)c;
 #endif
     return false;
+}
+
+/* Every ACCOUNT_FLUSH_MS while the worker has connections: what the kernel moved on its spliced connections since
+ * the last look (getsockopt SO_SPLICE, OpenBSD and FreeBSD) into their counts and the worker's totals, so that the
+ * metrics, the connection listing and the panel's rates follow a spliced transfer while it lasts, not when the
+ * connection is idle or ends. A connection not spliced costs no system call. */
+static void splice_pass(worker *w)
+{
+#ifdef RELAY_SPLICE
+    if (!w->n_conns || w->now_ms < w->splice_at)
+        return;
+    w->splice_at = w->now_ms + ACCOUNT_FLUSH_MS;
+    for (uint32_t i = 0; i < w->timers.n; i++) {
+        conn *c = conn_of(w->timers.a[i]);
+        if (!spliced_moved(w, c))
+            continue;
+        bytes_flush(w, c);
+        /* bytes the kernel moved may wait in a kernel queue for a peer that is gone, as relay's do: keepalive
+         * checks it (ka_check). The deadline only comes nearer, so the connection's timer moves up the heap, among
+         * the ones this loop has passed, and none is skipped */
+        if (c->cfg->keepalive_cnt && !c->ka_s) {
+            c->ka_s = ka_sec(w->now_ms);
+            c->ka_bits = 0;
+            if (ka_due(c) < c->tn.key)
+                theap_set(&w->timers, &c->tn, ka_due(c));
+        }
+    }
+#else
+    (void)w;
+#endif
 }
 
 static void expire(worker *w)
@@ -4101,6 +4689,8 @@ static void serve_req(worker *w)
     for (uint32_t i = 0; (r->op == CTL_CONNS || r->op == CTL_KILL) && i < w->timers.n; i++) {     /* every open connection has a timer */
         conn *c = conn_of(w->timers.a[i]);
         if (r->op == CTL_CONNS) {
+            if (spliced_moved(w, c))            /* what the kernel moved until now: in the line */
+                bytes_flush(w, c);
             conn_line(w, c, &mine, r->web);
         } else if (c->id == r->id) {
             conn_free(w, c, "killed", true, true);
@@ -4274,6 +4864,13 @@ static void *worker_main(void *arg)
             timeout = w->resume_at <= w->now_ms ? 0 : (int)(w->resume_at - w->now_ms);
         if (w->acc_n && (int64_t)(w->acc_at - w->now_ms) < timeout)
             timeout = w->acc_at <= w->now_ms ? 0 : (int)(w->acc_at - w->now_ms);
+#ifdef RELAY_SPLICE
+        if (w->n_conns && (int64_t)(w->splice_at - w->now_ms) < timeout)
+            timeout = w->splice_at <= w->now_ms ? 0 : (int)(w->splice_at - w->now_ms);
+#endif
+        for (uint32_t j = 0; j < LIMIT_PARK && w->n_park; j++)
+            if (w->park[j].until && (int64_t)(w->park[j].until - w->now_ms) < timeout)
+                timeout = w->park[j].until <= w->now_ms ? 0 : (int)(w->park[j].until - w->now_ms);
         int n = evq_wait(w->ep, ev, EV_BATCH, timeout);
         tick(w);
         for (int i = 0; i < n; i++) {
@@ -4300,6 +4897,10 @@ static void *worker_main(void *arg)
             if (side == SIDE_UDP) {
                 if (FEAT_socks)
                     udp_dest_read(w, (struct udp_dest *)(uintptr_t)(t & ~TAG_BITS));
+                continue;
+            }
+            if (side == SIDE_LIMIT) {
+                limit_wait_read(w, (limit_wait *)(uintptr_t)(t & ~TAG_BITS));
                 continue;
             }
             conn *c = (conn *)(uintptr_t)(t & ~TAG_BITS);
@@ -4336,6 +4937,9 @@ static void *worker_main(void *arg)
                          * has only ended (it resets a client that still talks); a client's reset
                          * ends the exchange early */
                         bool done = !cl && c->shut_c && !c->buf && !c->hold && !c->pend_cu;
+#ifdef RELAY_SPLICE
+                        done = done && !splice_waits(c);
+#endif
                         errno = err;
                         conn_free(w, c, done ? "ok" : side_failed(cl), !done, !done);
                         break;
@@ -4369,6 +4973,9 @@ static void *worker_main(void *arg)
             }
         }
         expire(w);
+        if (w->n_park)
+            limit_wait_expire(w, false);
+        splice_pass(w);
         acct_pass(w);
         accept_resume(w);
         serve_req(w);                           /* also when the wake-up came in an earlier batch */
@@ -4377,6 +4984,7 @@ static void *worker_main(void *arg)
         if (done)
             break;
     }
+    limit_wait_expire(w, true);                 /* clients waited for get their answer now */
     for (uint32_t i = 0; i < w->acc_n; i++)     /* the list goes: a connection freed later names no place in it */
         if (w->acc[i])
             w->acc[i]->aidx = 0;
@@ -4400,6 +5008,27 @@ bool proxy_check_supported(const config *c, char *err, size_t errlen)
     return ok;
 }
 
+#ifdef __OpenBSD__
+/* OpenBSD: a mark is the routing table of the connection (SO_RTABLE): the pledge must have kept "wroute" (else the
+ * kernel ends titer at the call) and the table must exist (else every connect fails); a table is probed on a socket
+ * of its own, as the kernel answers EINVAL for one that does not exist (route -T, rdomain(4)) */
+bool proxy_rtable_ok(uint32_t t, char *err, size_t errlen)
+{
+    if (!seccomp_route_ok())
+        return snprintf(err, errlen, "'mark' needs the pledge promise \"wroute\", which titer keeps only when the rules "
+                        "it starts with use a mark"), false;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return true;                            /* not known here: the connect reports it */
+    int v = (int)t, r = setsockopt(fd, SOL_SOCKET, SO_RTABLE, &v, sizeof v), e = errno;
+    close(fd);
+    if (r != 0 && e == EINVAL)
+        return snprintf(err, errlen, "mark %u: on OpenBSD mark is the routing table of the connection, and this system "
+                        "has no table %u (route -T %u)", t, t, t), false;
+    return true;
+}
+#endif
+
 bool proxy_check_rules(const ruleset *rs, char *err, size_t errlen)
 {
     bool ok = true;
@@ -4410,6 +5039,19 @@ bool proxy_check_rules(const ruleset *rs, char *err, size_t errlen)
             if (r->has_mark && !priv_has_cap(CAP_NET_ADMIN)) {
                 snprintf(err, errlen, "%s: 'mark' needs CAP_NET_ADMIN, which titer does not have (with 'user', "
                          "titer keeps it only when the rules it starts with use a mark)", rules_origin(rs, r));
+                ok = false;
+            }
+#elif defined(__OpenBSD__)
+            if (r->has_mark) {
+                char why[200];
+                if (!proxy_rtable_ok(r->mark, why, sizeof why)) {
+                    snprintf(err, errlen, "%s: %s", rules_origin(rs, r), why);
+                    ok = false;
+                }
+            }
+            if (ok && r->dev[0] && !seccomp_route_dev_ok()) {
+                snprintf(err, errlen, "%s: 'dev' needs the pledge promises \"route\" and \"wroute\", which titer keeps "
+                         "only when the rules it starts with use a dev", rules_origin(rs, r));
                 ok = false;
             }
 #endif   /* elsewhere the rules refuse a mark (rules.c) */
@@ -4434,9 +5076,17 @@ static int open_listener(const listener_cfg *l, char *err, size_t errlen)
     }
     int one = 1, zero = 0;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-#ifdef __linux__
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
-        snprintf(err, errlen, "listen %s: SO_REUSEPORT: %s", a, strerror(errno));
+#if defined(__linux__) || defined(__FreeBSD__)
+#ifdef __FreeBSD__
+    /* FreeBSD's SO_REUSEPORT lets sockets share a port without spreading the connections; SO_REUSEPORT_LB
+     * spreads them over the group as Linux's does */
+#define TITER_REUSEPORT SO_REUSEPORT_LB
+#else
+#define TITER_REUSEPORT SO_REUSEPORT
+#endif
+    if (setsockopt(fd, SOL_SOCKET, TITER_REUSEPORT, &one, sizeof one) != 0) {
+        snprintf(err, errlen, "listen %s: %s: %s", a, TITER_REUSEPORT == SO_REUSEPORT ? "SO_REUSEPORT" :
+                 "SO_REUSEPORT_LB", strerror(errno));
         close(fd);
         return -1;
     }
@@ -4459,7 +5109,7 @@ static int open_listener(const listener_cfg *l, char *err, size_t errlen)
 #endif
     /* elsewhere (OpenBSD) a tproxy listener is an ordinary socket that a pf divert-to rule sends the
      * connections to, as a transparent one */
-    if (bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0) {
+    if (priv_bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0) {
         snprintf(err, errlen, "listen %s: bind: %s", a, strerror(errno));
         close(fd);
         return -1;
@@ -4491,6 +5141,15 @@ static bool listener_add(worker *w, uint32_t i, uint32_t j, uint32_t k, const sy
         lsock *l = &w->ls[w->n_ls++];
 #ifdef __linux__
         *l = (lsock){ .fd = open_listener(&c->listeners[j], err, errlen), .index = j, .own = true };
+#elif defined(__FreeBSD__)
+        /* a socket of its own in the port's SO_REUSEPORT_LB group, as on Linux; "*:PORT": its IPv4 one too */
+        (void)i;
+        *l = (lsock){ .fd = open_listener(&c->listeners[j], err, errlen), .index = j, .own = true };
+        listener_cfg v4;
+        if (l->fd >= 0 && listener_v4_twin(&c->listeners[j], &v4)) {
+            l = &w->ls[w->n_ls++];
+            *l = (lsock){ .fd = open_listener(&v4, err, errlen), .index = j, .own = true, .v4 = true };
+        }
 #else
         /* SO_REUSEPORT does not spread connections over the sockets of a port here: one socket, which
          * every worker waits on (the first worker opens it, the others take copies) */
@@ -4505,7 +5164,7 @@ static bool listener_add(worker *w, uint32_t i, uint32_t j, uint32_t k, const sy
             fd = i == 0 ? (first4[j] = open_listener(&v4, err, errlen)) : fcntl(first4[j], F_DUPFD_CLOEXEC, 3);
             if (fd < 0 && i > 0)
                 snprintf(err, errlen, "listen: a copy of a listening socket: %s", strerror(errno));
-            *l = (lsock){ .fd = fd, .index = j, .own = i == 0, .shared = g_nw > 1 };
+            *l = (lsock){ .fd = fd, .index = j, .own = i == 0, .shared = g_nw > 1, .v4 = true };
         }
 #endif
         return l->fd >= 0;
@@ -4733,13 +5392,24 @@ static void signal_note(bool term_note)
         return;
     int code = atomic_load(&g_sig_code);
     const char *name = sig == SIGINT ? "SIGINT" : "SIGTERM", *what = stop ? ": stopping" : "";
+    /* sent by a process: kill(2), sigqueue(3), tkill(2) and the like. Linux's codes for them are 0 and below
+     * (SI_USER 0, SI_QUEUE -1, SI_TKILL -6), FreeBSD's are positive (SI_USER 0x10001, SI_QUEUE 0x10002, SI_LWP for
+     * thr_kill(2)): each system's names are compared */
+#ifdef __linux__
+    bool user = code <= 0;
+#else
+    bool user = code == SI_USER || code == SI_QUEUE;
+#ifdef SI_LWP
+    user = user || code == SI_LWP;
+#endif
+#endif
 #ifndef __linux__
     /* OpenBSD fills no sender into the siginfo of kill(2): code SI_USER with pid and uid 0 */
-    if (code <= 0 && !atomic_load(&g_sig_pid))
+    if (user && !atomic_load(&g_sig_pid))
         log_info("%s from a process (the system does not name it)%s", name, what);
     else
 #endif
-    if (code <= 0)                      /* SI_USER, SI_QUEUE, SI_TKILL: kill(2) and the like name the sender */
+    if (user)
         log_info("%s from pid %d (uid %u)%s", name, atomic_load(&g_sig_pid), atomic_load(&g_sig_uid), what);
     else                                /* SI_KERNEL: a terminal's interrupt key, or the kernel itself */
         log_info("%s from the kernel (a terminal's interrupt key, or no process)%s", name, what);
@@ -4878,6 +5548,11 @@ void proxy_get_stats(proxy_stats *s)
         s->deny_answer[i] = atomic_load(&st_deny_ans[i]);
     for (int i = 0; i < EA_N; i++)
         s->error_answer[i] = atomic_load(&st_err_ans[i]);
+    for (int i = 0; i < PG_N; i++)
+        for (int t = 0; t < 2; t++)
+            s->ipages[i][t] = atomic_load(&st_ipages[i][t]);
+    for (int i = 0; i < DPF_N; i++)
+        s->ipage_fail[i] = atomic_load(&st_ipage_fail[i]);
     s->closed = atomic_load(&st_closed);
     for (int i = 0; i < SKV_5; i++)
         s->socks[i] = atomic_load(&st_socks[i]);

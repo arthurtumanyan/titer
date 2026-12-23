@@ -9,6 +9,7 @@
 #define REC_ALERT       21
 #define REC_HANDSHAKE   22
 #define HS_CLIENT_HELLO 1
+#define HS_HELLO_MIN    41     /* the shortest ClientHello body: version, random, session_id, one suite, one method */
 #define REC_MAX         16384  /* TLSPlaintext.length limit, RFC 8446 5.1 */
 
 #define EXT_SNI     0x0000
@@ -172,6 +173,8 @@ int tls_hello_parse(const uint8_t *data, size_t len, tls_hello *h)
 {
     uint8_t msg[TLS_HELLO_MAX_MSG + 4];
     size_t have = 0, need = 0;
+    bool odd_version = false;                               /* a first record of a version other than 3.x */
+    bool wild = false;                                      /* ... of version 0x1000 or above */
     rd_t r = rd_init(data, len);
 
     if (len >= 3 && (data[0] & 0x80) && data[2] == 1)
@@ -187,19 +190,60 @@ int tls_hello_parse(const uint8_t *data, size_t len, tls_hello *h)
             return have ? TLS_HELLO_MALFORMED : TLS_HELLO_NOT_TLS;
         if (!rd_u8(&r, &major))
             return TLS_HELLO_MORE;
-        if (major != 3)
-            return TLS_HELLO_NOT_TLS;
+        /* Go's crypto/tls (Caddy, Traefik) takes any record version below 0x1000 until a version
+         * is agreed and reads the ClientHello in it; s2n-tls takes any record version at all. So
+         * a first handshake record of a version other than 3.x that holds a ClientHello is never
+         * decided by its name; one from 0x1000 up that does not (a record other than an alert or
+         * change_cipher_spec of TLS's size, an empty record, another handshake type, a hello shorter
+         * than the shortest ClientHello) is another protocol. A record after the first is TLS whatever its version. */
+        if (major != 3) {
+            if (have)
+                return TLS_HELLO_MALFORMED;
+            wild = major >= 0x10;
+            odd_version = true;
+        }
+        /* an alert record of that version (any length a record may have: s2n-tls reads alerts two bytes at
+         * a time, several in a record or one split over records, and may skip warnings) or a
+         * change_cipher_spec of 1 byte is refused as a 3.x one is: a server that skips it reads the hello
+         * after it; another record of it is another protocol */
+        if (wild && type != REC_HANDSHAKE) {
+            uint16_t n;
+            if (!rd_u8(&r, &minor) || !rd_u16(&r, &n))
+                return TLS_HELLO_MORE;
+            return (type == REC_ALERT && n >= 1 && n <= REC_MAX) || (type == REC_CCS && n == 1)
+                       ? TLS_HELLO_MALFORMED : TLS_HELLO_NOT_TLS;
+        }
         /* an alert or change_cipher_spec record before the ClientHello: some servers skip it
          * (Go's crypto/tls a warning alert) and read the hello after it, unseen by the rules */
         if (type != REC_HANDSHAKE)
             return TLS_HELLO_MALFORMED;
         if (!rd_u8(&r, &minor) || !rd_u16(&r, &rlen))
             return TLS_HELLO_MORE;
+        /* Go ends the handshake at an empty handshake record; a server that skips it reads a handshake
+         * record after it: of an odd version, refused when a TLS record follows (handshake, alert or
+         * change_cipher_spec, decided at its first byte), another protocol when other bytes do */
+        if (rlen == 0 && odd_version && !have) {
+            uint8_t next;
+            if (!rd_u8(&r, &next))
+                return TLS_HELLO_MORE;
+            return next == REC_HANDSHAKE || next == REC_ALERT || next == REC_CCS ? TLS_HELLO_MALFORMED
+                                                                                 : TLS_HELLO_NOT_TLS;
+        }
+        /* longer than any record: a ClientHello in it is refused whatever the length (a server may take
+         * a longer record), anything else is another protocol, decided at the fragment's first byte */
+        if (rlen > REC_MAX && wild) {
+            uint8_t t0;
+            if (!rd_u8(&r, &t0))
+                return TLS_HELLO_MORE;
+            return t0 == HS_CLIENT_HELLO ? TLS_HELLO_MALFORMED : TLS_HELLO_NOT_TLS;
+        }
         if (rlen == 0 || rlen > REC_MAX)
             return TLS_HELLO_MALFORMED;
         bool partial = rd_left(&r) < rlen;
         if (!rd_sub(&r, partial ? rd_left(&r) : rlen, &frag))
             return TLS_HELLO_MORE;
+        if (wild && !have && frag.len && frag.p[0] != HS_CLIENT_HELLO)
+            return TLS_HELLO_NOT_TLS;                       /* decided at its first byte, not 3 later */
         /* An incomplete record is still examined, so that a bad handshake header
          * is rejected at once instead of after up to 16 KiB more input. */
         if (have + frag.len > sizeof msg)
@@ -210,6 +254,8 @@ int tls_hello_parse(const uint8_t *data, size_t len, tls_hello *h)
             if (msg[0] != HS_CLIENT_HELLO)
                 return TLS_HELLO_NOT_TLS;
             need = 4 + ((size_t)msg[1] << 16 | (size_t)msg[2] << 8 | msg[3]);
+            if (wild && need < 4 + HS_HELLO_MIN)
+                return TLS_HELLO_NOT_TLS;
             if (need > sizeof msg)
                 return TLS_HELLO_TOO_BIG;
             if (have >= need && !partial)
@@ -220,6 +266,10 @@ int tls_hello_parse(const uint8_t *data, size_t len, tls_hello *h)
     }
     if (have < 4 || have < need)
         return TLS_HELLO_MORE;
+    /* a whole ClientHello in records of a version that is not 3.x: read by Go's crypto/tls,
+     * refused by other servers, never decided by its name */
+    if (odd_version)
+        return TLS_HELLO_MALFORMED;
     h->proto = 't';
     return tls_hello_parse_msg(msg, need, h);
 }

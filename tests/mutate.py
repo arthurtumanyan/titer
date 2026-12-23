@@ -21,6 +21,8 @@ usage: tests/mutate.py [--files src/a.c,...] [--only file:line:op,...] [--out bu
 import argparse, atexit, concurrent.futures as cf, hashlib, os, re, shutil, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# the Makefile is GNU make's: on the BSDs make(1) is BSD make and GNU make is gmake
+MAKE = "make" if sys.platform.startswith("linux") else "gmake"
 
 
 def copy_ignore(*names):
@@ -132,7 +134,8 @@ def build_base():
     global BASE
     BASE = os.path.join(tempfile.mkdtemp(prefix="titer-mutbase-", dir=TMP), "t")
     shutil.copytree(ROOT, BASE, ignore=copy_ignore("build", ".git"))
-    subprocess.run(["make", "-s", f"-j{os.cpu_count() or 4}", "CC=clang", "CFLAGS=" + SAN, "test-bins"],
+    as_checkout(BASE)
+    subprocess.run([MAKE, "-s", f"-j{os.cpu_count() or 4}", "CC=clang", "CFLAGS=" + SAN, "test-bins"],
                    cwd=BASE, check=True, stdout=subprocess.DEVNULL)
 
 
@@ -142,7 +145,7 @@ def judge(work, make_target, timeout, extra=()):
     tmp = os.path.join(os.path.dirname(work), "tmp")      # removed together with the mutant's tree
     os.makedirs(tmp, exist_ok=True)
     env = dict(os.environ, TITER_TEST_TMP=tmp, TMPDIR=tmp, TITER_FAIL_FAST="1")
-    rc, out, err = netlab.run_bounded(["make", "-s", "CC=clang", "CFLAGS=" + SAN, *extra, make_target], work, timeout,
+    rc, out, err = netlab.run_bounded([MAKE, "-s", "CC=clang", "CFLAGS=" + SAN, *extra, make_target], work, timeout,
                                       tree=os.path.dirname(work), env=env)
     if rc != 0:                            # (a test writes to /dev/full on purpose: the free space decides)
         low = [d for d in (TMP, "/tmp") if shutil.disk_usage(d).free < (1 << 30)]
@@ -161,6 +164,7 @@ def run(args):
     work = os.path.join(tempfile.mkdtemp(prefix="titer-mutant-", dir=TMP), "t")
     try:
         shutil.copytree(ROOT, work, ignore=copy_ignore("build", ".git"))
+        as_checkout(work)
         base = BASE
         if base:
             shutil.copytree(os.path.join(base, "build"), os.path.join(work, "build"))

@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
 
 netlab.reexec_in_namespace()
+# the call titer names when its event queue refuses a change: epoll_ctl on Linux, kevent on FreeBSD and OpenBSD
+EVQ_CALL = "epoll_ctl" if netlab.LINUX else "kevent"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -68,10 +70,10 @@ def check(name, ok, detail=""):
 
 hosts = os.path.join(work, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n10.2.0.2 who.test cls.test rl.test\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 nss = os.path.join(work, "nsswitch.conf")
 open(nss, "w").write("hosts: files\n")
-netlab.sh("mount", "--bind", nss, "/etc/nsswitch.conf")
+netlab.etc_file(nss, "/etc/nsswitch.conf")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -79,6 +81,8 @@ netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_c
 # TPROXY for UDP to port 8443 (a quic listener's flows), with the rules and routing of handbook chapter 7
 _admin = open(os.path.join(ROOT, "docs", "handbook", "07-tproxy-quic.md")).read()
 blocks = dict(re.findall(r"```\w+ (titer-integ-quic\S*)\n(.*?)```", _admin, re.S))
+# the documented listener port (tcp/udp 299) is the test's own here: its titers listen on unprivileged ports
+blocks = {k: v.replace(" to :299 ", " to :4433 ") for k, v in blocks.items()}
 lab = netlab.Lab(blocks["titer-integ-quic"] + """
 table inet titer_faults {
   chain prerouting {
@@ -86,10 +90,13 @@ table inet titer_faults {
     meta nfproto ipv4 udp dport 8443 tproxy ip to :4433 meta mark set 1 accept
   }
 }
-""")
-for line in blocks["titer-integ-quic-routing"].splitlines():
-    if line.strip():
-        netlab.sh(*line.split())
+""" if netlab.LINUX else "")
+if netlab.LINUX:
+    for line in blocks["titer-integ-quic-routing"].splitlines():
+        if line.strip():
+            netlab.sh(*line.split())
+else:   # FreeBSD: pf rdr of the UDP to the quic listener, as titer system apply loads it; OpenBSD: divert-to
+    netlab.redirect("c0", None, 8443, "10.1.0.1" if netlab.OPENBSD else "127.0.0.1", 4433, proto="udp")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), cert, key,
                 os.path.join(work, "server.log"), stdout=subprocess.PIPE, text=True)
 assert srv.stdout.readline().strip() == "ready"
@@ -183,7 +190,9 @@ try:
         eof = round(time.monotonic() - t0, 2)
 except OSError as e:
     eof = round(time.monotonic() - t0, 2)
-    rst = rst or isinstance(e, ConnectionResetError)
+    # a write after the peer's reset: ECONNRESET on Linux, EPIPE on FreeBSD and OpenBSD (an orderly close leaves the
+    # writing side open)
+    rst = rst or isinstance(e, ConnectionResetError) or (isinstance(e, BrokenPipeError) and not sys.platform.startswith("linux"))
     got += repr(e).encode()
 print(json.dumps({"got": got.decode("latin-1"), "eof": eof, "rst": rst}), flush=True)
 sys.stdin.read()
@@ -394,7 +403,7 @@ def ep_run(kind, n):
             time.sleep(0.02)
         if t.poll() is not None:                # at the start: titer stops with the reason
             err = open(ERR).read()
-            if t.returncode != 1 or f"titer: {kind}: epoll_ctl: Cannot allocate memory\n" not in err:
+            if t.returncode != 1 or f"titer: {kind}: {EVQ_CALL}: Cannot allocate memory\n" not in err:
                 bad.append(f"stopped at the start: exit {t.returncode}: {err[-300:]}")
             return hit_line in err, bad
         if kind == "dns":
@@ -417,7 +426,7 @@ def ep_run(kind, n):
                     bad.append(f"not at once (a try takes 2 s): {res}")
                 if all(answered) and res[-1][0] != "eof":
                     bad.append(f"every query answered and the connection kept: {res}")
-                if not re.search(r"dns: epoll_ctl: Cannot allocate memory: (the TCP client is closed|"
+                if not re.search(r"dns: " + EVQ_CALL + r": Cannot allocate memory: (the TCP client is closed|"
                                  r"the query gets SERVFAIL)", err):
                     bad.append("the reason was not logged")
                 c = json.loads(lab.client.run(sys.executable, "-I", "-c", DNS_CLIENT, "c%d" % n, "udp",
@@ -426,6 +435,13 @@ def ep_run(kind, n):
                     bad.append(f"the next query got {c}")
         else:
             served = [bool(o[0] and o[0].startswith("echo:")) for o in res]
+            if netlab.OPENBSD:
+                # a diverted flow's replies need a socket bound to the server's address, made by titer-opener, which
+                # never binds an address of this machine (the lab's server is an rdomain of it): refused there, as in
+                # test_cmismatch.py (tests/openbsd/test_quic.sh relays QUIC through titer-opener)
+                if not hit and "refused: titer-opener is not reachable" not in err:
+                    bad.append(f"the diverted flow not refused for titer-opener: {res}")
+                served = served[:1]
             if not hit and not all(served):
                 bad.append(f"no failure, and {res}")
             if hit:
@@ -469,7 +485,9 @@ if "quic" in FEATURES:
     lab.start(lab.server, sys.executable, "-I", "-c",
               "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('10.2.0.2',8443))\n"
               "while True:\n d,a=s.recvfrom(65535)\n s.sendto(b'echo:'+d,a)\n")
-    EKINDS.append(("quic", EBASE + "listen 10.1.0.1:4436 quic name=qs\nlisten 0.0.0.0:4433 quic name=qt\n"
+    # OpenBSD: the listener on the address of the divert-to (netlab.redirect: only a socket bound to it is reached)
+    QT = "10.1.0.1" if netlab.OPENBSD else "0.0.0.0"
+    EKINDS.append(("quic", EBASE + f"listen 10.1.0.1:4436 quic name=qs\nlisten {QT}:4433 quic name=qt\n"
                    "idle_timeout 1s\n", "quic: its sockets at the start, a flow to titer's own address, one by TPROXY"))
 for kind, conf, what in EKINDS:
     open(ECONF, "w").write(conf)

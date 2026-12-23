@@ -123,5 +123,8 @@ while True:
             except (IndexError, struct.error):
                 pass
         else:
-            c, src = t.accept()
+            try:
+                c, src = t.accept()
+            except ConnectionAbortedError:  # reset while queued (FreeBSD, OpenBSD)
+                continue
             threading.Thread(target=tcp_client, args=(c, src), daemon=True).start()

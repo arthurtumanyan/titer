@@ -8,26 +8,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <sys/random.h>
+#ifdef __FreeBSD__
+#include <sys/sysctl.h>
+#endif
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "priv.h"
 #include "account.h"
 #include "clientaddr.h"
 #include "climit.h"
 #include "egress.h"
 #include "events.h"
+#include "evq.h"
 #include "feature.h"
 #include "lb.h"
 #include "live.h"
+#ifdef __FreeBSD__
+#include "pfnat.h"
+#endif
+#ifdef __OpenBSD__
+#include "opener.h"
+#endif
 #include "log.h"
 #include "logfmt.h"
 #include "proxy.h"
 #include "quic.h"
 #include "quicrelay.h"
+#include "inthost.h"
 #include "resolve.h"
 #include "rules.h"
 #include "upgrade.h"
@@ -63,11 +72,14 @@ typedef struct flow {
     int      sfd;                       /* connected to dst */
     uint32_t li;
     struct sockaddr_storage peer, orig, dst;   /* unmapped */
+    struct sockaddr_storage key;        /* the flow's address on this host: orig (TPROXY), or where pf's rdr-to sent
+                                         * it (FreeBSD: pf rewrites the destination, orig comes from pf's state) */
     uint8_t  state, proto;
     uint8_t  lk;                        /* the kind it is counted under in g_m_kact: 0 quic, 1 udp */
     quic_hello_state *qs;               /* F_HELLO */
     uint8_t  dcid_len;                  /* the DCID of the client Initial decided on (0: none) */
     uint8_t  dcid[QUIC_CID_MAX];
+    uint32_t version;                   /* and its QUIC version */
     bool     retried;                   /* the server sent a Retry (only the first one counts) */
     uint8_t  rdcid_len;                 /* its connection ID: the client's next DCID, until its hello is read */
     uint8_t  rdcid[QUIC_CID_MAX];
@@ -102,7 +114,7 @@ static const config *g_c;               /* the configuration started with: the l
 static lsock g_ls[CFG_MAX_LISTENERS];
 static size_t g_nls;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     /* g_ls against quic_fds */
-static int g_ep = -1, g_wake = -1;
+static int g_ep = -1, g_wake[2] = { -1, -1 };     /* the wake-up: [0] waited on, [1] written (evq.h) */
 static pthread_t g_th;
 static bool g_running;
 static atomic_bool g_stop, g_drain;
@@ -182,6 +194,9 @@ static void unmap(struct sockaddr_storage *ss)
     if (ss->ss_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr))
         return;
     struct sockaddr_in a4 = { .sin_family = AF_INET, .sin_port = a6->sin6_port };
+#ifdef __FreeBSD__
+    a4.sin_len = sizeof a4;
+#endif
     memcpy(&a4.sin_addr, a6->sin6_addr.s6_addr + 12, 4);
     memset(ss, 0, sizeof *ss);
     memcpy(ss, &a4, sizeof a4);
@@ -199,12 +214,29 @@ static bool udp_at(int fd, const void *addr)
            getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 && sockaddr_same(&ss, addr);
 }
 
+/* a socket that may use an address not of this host: IP_TRANSPARENT (CAP_NET_ADMIN), IP_BINDANY of FreeBSD and
+ * SO_BINDANY of OpenBSD (root) */
 static bool set_transparent(int fd, int fam)
 {
     int one = 1;
+#ifdef __linux__
     return setsockopt(fd, fam == AF_INET ? SOL_IP : SOL_IPV6, fam == AF_INET ? IP_TRANSPARENT : IPV6_TRANSPARENT,
                       &one, sizeof one) == 0;
+#elif defined(__OpenBSD__)
+    (void)fam;
+    return setsockopt(fd, SOL_SOCKET, SO_BINDANY, &one, sizeof one) == 0;
+#else
+    return setsockopt(fd, fam == AF_INET ? IPPROTO_IP : IPPROTO_IPV6, fam == AF_INET ? IP_BINDANY : IPV6_BINDANY,
+                      &one, sizeof one) == 0;
+#endif
 }
+#ifdef __linux__
+#define TRANSPARENT_NEEDS "needs CAP_NET_ADMIN"
+#elif defined(__OpenBSD__)
+#define TRANSPARENT_NEEDS "SO_BINDANY needs root"
+#else
+#define TRANSPARENT_NEEDS "IP_BINDANY needs root"
+#endif
 
 static int open_sock(const listener_cfg *l, char *err, size_t errlen)
 {
@@ -221,6 +253,7 @@ static int open_sock(const listener_cfg *l, char *err, size_t errlen)
         bool any = IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr) && l->dual_stack;
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, any ? &zero : &one, sizeof one);
     }
+#ifdef __linux__
     /* TPROXY delivers only to a transparent socket; the original destination of each datagram
      * comes with it, and the replies of flows sent to titer's own address leave from there */
     if (!set_transparent(fd, fam)) {
@@ -235,13 +268,63 @@ static int open_sock(const listener_cfg *l, char *err, size_t errlen)
         close(fd);
         return -1;
     }
-    if (bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0) {
+#else
+    /* pf's rdr-to delivers with the destination rewritten to this listener: the address each datagram came to
+     * (IP_RECVDSTADDR, IPV6_PKTINFO) and the client's name a flow in pf's state, which holds the original destination
+     * (DIOCNATLOOK); each flow then has a socket of its own bound to the same address and port, connected to the
+     * client (SO_REUSEPORT: an exact match wins over the listener), which its replies leave from */
+    bool v6 = fam == AF_INET6;
+#ifdef __OpenBSD__
+    /* OpenBSD: pf's divert-to delivers each datagram unchanged to this socket; its original destination, address
+     * and port, comes with it (IP_RECVDSTADDR and IP_RECVDSTPORT, IPV6_PKTINFO and IPV6_RECVDSTPORT), and each flow's
+     * replies leave from a socket bound to that destination (SO_BINDANY: titer as root, else titer-opener) */
+    if ((!v6 && (setsockopt(fd, IPPROTO_IP, IP_RECVDSTADDR, &one, sizeof one) != 0 ||
+                 setsockopt(fd, IPPROTO_IP, IP_RECVDSTPORT, &one, sizeof one) != 0)) ||
+        (v6 && (setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) != 0 ||
+                setsockopt(fd, IPPROTO_IPV6, IPV6_RECVDSTPORT, &one, sizeof one) != 0))) {
+#else
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0 ||
+        (!v6 && setsockopt(fd, IPPROTO_IP, IP_RECVDSTADDR, &one, sizeof one) != 0) ||
+        (v6 && setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) != 0)) {
+#endif
+        snprintf(err, errlen, "listen %s quic: %s", a, strerror(errno));
+        close(fd);
+        return -1;
+    }
+#endif
+    if (priv_bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0) {
         snprintf(err, errlen, "listen %s quic: %s", a, strerror(errno));
         close(fd);
         return -1;
     }
     return fd;
 }
+
+#ifdef __FreeBSD__
+/* FreeBSD shares a port only between sockets of one user (SO_REUSEPORT): a flow's socket bound to the listener's
+ * address and port, made after the user switch, needs a listener of the same user. A listener on a port that needs
+ * no root (above net.inet.ip.portrange.reservedhigh; the anchor sends 443 there) is therefore opened by quic_start,
+ * after the user switch (its bind through the sandbox helper in capability mode); one below keeps root's socket,
+ * and its flows reply through it (reply_via_listener, IP_SENDSRCADDR). The port group is no wider than titer's
+ * uid: the kernel refuses a bind of another unprivileged uid to the port (any address, with SO_REUSEPORT or
+ * without) with EADDRINUSE, and a port taken before the start fails titer's own bind. */
+static bool defer_open(const listener_cfg *l)
+{
+    int high = 1023;
+    size_t len = sizeof high;
+    sysctlbyname("net.inet.ip.portrange.reservedhigh", &high, &len, NULL, 0);
+    return getuid() == 0 && port_of(&l->addr) > high;
+}
+
+static bool open_deferred(char *err, size_t errlen)
+{
+    for (size_t i = 0; i < g_nls; i++)
+        if (g_ls[i].fd < 0 && (g_ls[i].fd = open_sock(&g_c->listeners[g_ls[i].li], err, errlen)) < 0)
+            return false;
+    return true;
+}
+#endif
 
 bool quic_open(const config *c, char *err, size_t errlen)
 {
@@ -255,6 +338,10 @@ bool quic_open(const config *c, char *err, size_t errlen)
             char a[64];
             sockaddr_format(&l->addr, a, sizeof a);
             log_info("listen %s quic: the UDP socket from the previous titer", a);
+#ifdef __FreeBSD__
+        } else if (defer_open(l)) {
+            u = -1;                             /* opened by quic_start, as titer's user (open_deferred) */
+#endif
         } else if ((u = open_sock(l, err, errlen)) < 0) {
             return false;
         }
@@ -286,8 +373,7 @@ static char g_ep_why[96];
 
 static bool ep_add(int fd, void *obj)
 {
-    struct epoll_event e = { .events = EPOLLIN, .data.ptr = obj };
-    if (epoll_ctl(g_ep, EPOLL_CTL_ADD, fd, &e) == 0)
+    if (evq_add(g_ep, fd, EVQ_IN, (uint64_t)(uintptr_t)obj) == 0)
         return true;
     snprintf(g_ep_why, sizeof g_ep_why, "cannot watch the flow's sockets: %s", strerror(errno));
     return false;
@@ -298,7 +384,7 @@ static void close_fd(int *fd)
 {
     if (*fd < 0)
         return;
-    epoll_ctl(g_ep, EPOLL_CTL_DEL, *fd, NULL);
+    evq_del(g_ep, *fd);
     close(*fd);
     *fd = -1;
 }
@@ -320,10 +406,10 @@ static size_t bucket(uint32_t li, const struct sockaddr_storage *peer, const str
     return (size_t)(h ^ h >> 32) % QUIC_BUCKETS;
 }
 
-static flow *find(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *orig)
+static flow *find(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *key)
 {
-    for (flow *f = g_hash[bucket(li, peer, orig)]; f; f = f->hnext)
-        if (f->li == li && sockaddr_same(&f->peer, peer) && sockaddr_same(&f->orig, orig))
+    for (flow *f = g_hash[bucket(li, peer, key)]; f; f = f->hnext)
+        if (f->li == li && sockaddr_same(&f->peer, peer) && sockaddr_same(&f->key, key))
             return f;
     return NULL;
 }
@@ -445,7 +531,7 @@ static void flow_free(flow *f, const char *result)
     if (f->limit_held)
         climit_release(g_climit, f->addr);
     rules_release(f->rs);
-    flow **pp = &g_hash[bucket(f->li, &f->peer, &f->orig)];
+    flow **pp = &g_hash[bucket(f->li, &f->peer, &f->key)];
     while (*pp != f)
         pp = &(*pp)->hnext;
     *pp = f->hnext;
@@ -566,9 +652,24 @@ static const char *keep_client(flow *f, int fam)
     else
         ((struct sockaddr_in6 *)&src)->sin6_port = 0;
     if (!set_transparent(f->sfd, fam))
-        return "cannot use the client's address (needs CAP_NET_ADMIN)";
+        return "cannot use the client's address (" TRANSPARENT_NEEDS ")";
+#ifdef __FreeBSD__
+    uint32_t cookie = EGRESS_KEEP_COOKIE;       /* the state of titer's ipfw rules (sockarg) */
+    if (setsockopt(f->sfd, SOL_SOCKET, SO_USER_COOKIE, &cookie, sizeof cookie) != 0)
+        return "cannot mark the socket for ipfw (SO_USER_COOKIE)";
+#endif
     return egress_bind(f->sfd, &src, fam);
 }
+
+#ifdef __OpenBSD__
+/* The socket a diverted flow's replies leave from: bound to the original destination (SO_BINDANY, which needs root)
+ * and connected to the client. titer-opener makes it and hands it over, whether titer runs as root or as its user
+ * (the owner's decision of 21 December 2026: SO_BINDANY only in that one program). */
+static const char *reply_socket(flow *f)
+{
+    return opener_udp_reply(&f->orig, &f->peer, &f->cfd);
+}
+#endif
 
 static const char *open_sockets(flow *f, const rule_t *r)
 {
@@ -576,13 +677,44 @@ static const char *open_sockets(flow *f, const rule_t *r)
     f->sfd = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (f->sfd < 0)
         return "socket";
-    const char *why = egress_apply(f->sfd, r, fam);
+    const char *why = egress_apply(f->sfd, r, fam, &f->dst);
     if (!why && g_c->listeners[f->li].keep_client_ip && !(r && r->has_bind))  /* the rule's bind wins */
         why = keep_client(f, fam);
     if (why)
         return why;
     if (connect(f->sfd, (const struct sockaddr *)&f->dst, sa_len(&f->dst)) != 0)
         return strerror(errno);
+#if defined(__OpenBSD__)
+    if (!to_titer(f)) {             /* replies from the original destination, as the client expects */
+        const char *why2 = reply_socket(f);
+        if (why2)
+            return why2;
+        if (!ep_add(f->cfd, &f->tc))
+            return g_ep_why;
+    }
+#elif !defined(__linux__)
+    /* FreeBSD: the replies leave from where pf's rdr-to delivered the flow (key), on a socket of the flow's own
+     * connected to the client; pf's state gives them the original destination as their source */
+    {
+        int one = 1, cf = f->key.ss_family;
+        f->cfd = socket(cf, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (f->cfd < 0)
+            return "socket";
+        if (setsockopt(f->cfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
+            setsockopt(f->cfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0)
+            return strerror(errno);
+        if (bind(f->cfd, (const struct sockaddr *)&f->key, sa_len(&f->key)) != 0) {
+            if (errno != EADDRINUSE && errno != EACCES)
+                return strerror(errno);
+            close(f->cfd);                      /* a reserved port, its listener root's: replies through that */
+            f->cfd = -1;
+        } else if (connect(f->cfd, (const struct sockaddr *)&f->peer, sa_len(&f->peer)) != 0) {
+            return strerror(errno);
+        } else if (!ep_add(f->cfd, &f->tc)) {
+            return g_ep_why;
+        }
+    }
+#else
     if (!to_titer(f)) {             /* replies from the original destination, as the client expects */
         int one = 1, cf = f->orig.ss_family;
         f->cfd = socket(cf, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -595,6 +727,7 @@ static const char *open_sockets(flow *f, const rule_t *r)
         if (!ep_add(f->cfd, &f->tc))
             return g_ep_why;
     }
+#endif
     return ep_add(f->sfd, &f->ts) ? NULL : g_ep_why;
 }
 
@@ -658,6 +791,7 @@ static void to_server(flow *f, const uint8_t *d, size_t n)
 }
 
 static void decided(flow *f, const char *why);
+static bool new_connection(const flow *f, const uint8_t *d, size_t n);
 
 /* The facts the rules decide f by, from its hello th (NULL: none was read): the name into host
  * ("" without one), the fingerprint into ja4. */
@@ -670,8 +804,10 @@ static void hello_facts(const flow *f, const tls_hello *th, conn_facts *fs, char
     memcpy(fs->client, fs->family == AF_INET ? a + 12 : a, fs->family == AF_INET ? 4 : 16);
     /* 'dst': where the flow was sent; sent to titer itself, the address of its name (looked up when a
      * 'dst' rule is reached; with the address of the decision made after that lookup, if any) */
-    if (!to_titer(f))
+    if (!to_titer(f)) {
+        fs->udp_port = port_of(&f->orig);
         facts_set_dst(fs, &f->orig);
+    }
     else if (f->ddst.ss_family)
         facts_set_dst(fs, &f->ddst);
     else
@@ -754,6 +890,16 @@ static void decide(flow *f, int status, const tls_hello *th)
             f->h3 = true;
         i += l;
     }
+    if (fs.host) {                      /* an internal host (src/inthost.h): never relayed; the browser falls back to TCP */
+        const config *lc = live_acquire();
+        unsigned ik = inthost_kind(lc, fs.host);
+        live_release(lc);
+        if (ik) {
+            f->rule = NULL;
+            decided(f, "internal-page");
+            return;
+        }
+    }
     f->rs = rules_acquire();
     /* sent to an address the client chose with a name in the hello: whether that address is one of the name's
      * is known after a lookup, made when a rule asks for connect_mismatch */
@@ -810,16 +956,24 @@ static void decided(flow *f, const char *why)
         if ((r && r->log) || log_enabled(LOG_DEBUG))
             log_msg(r && r->log ? LOG_INFO : LOG_DEBUG, "quic %s -> %s %s: %s", cl, ds, f->host[0] ? f->host : "-",
                     r ? "rule" : "default");
-        for (dgram *d = f->held; d; d = d->next)
-            to_server(f, d->d, d->len);
         f->dcid_len = f->qs->dcid_len;  /* 0 for a flow decided as plain UDP */
         memcpy(f->dcid, f->qs->dcid, f->dcid_len);
+        f->version = f->qs->version;
+        /* what was held (read with the hello, or unread during a lookup) goes on as a datagram
+         * after the decision would: an Initial of another connection is dropped */
+        for (dgram *d = f->held; d; d = d->next)
+            if (new_connection(f, d->d, d->len))
+                flow_moved(f, true, (uint64_t)d->len);
+            else
+                to_server(f, d->d, d->len);
         hello_end(f);
         f->state = F_RELAY;
         f->relayed = true;
         return;
     }
-    if (strcmp(why, "denied"))
+    if (!strcmp(why, "internal-page"))
+        log_debug("quic %s -> %s %s: an internal host: dropped (TCP serves it)", cl, ds, f->host);
+    else if (strcmp(why, "denied"))
         log_info("quic %s -> %s %s: refused: %s", cl, ds, f->host[0] ? f->host : "-", why);
     else if ((r && r->log) || log_enabled(LOG_DEBUG))
         log_msg(r && r->log ? LOG_INFO : LOG_DEBUG, "quic %s -> %s %s: denied", cl, ds, f->host[0] ? f->host : "-");
@@ -830,7 +984,8 @@ static void decided(flow *f, const char *why)
         f->be = NULL;
     }
     flow_end(f, strcmp(why, "denied") ? (strcmp(why, "loop") && strcmp(why, "no-destination") &&
-                                         strcmp(why, "bad-hello") && strcmp(why, "resolve-failed") ? "refused" : why)
+                                         strcmp(why, "bad-hello") && strcmp(why, "resolve-failed") &&
+                                         strcmp(why, "internal-page") ? "refused" : why)
                                       : "denied");
     hello_end(f);
     f->state = F_DROP;               /* the rest is dropped undecided, until hello_timeout passes without a datagram */
@@ -931,7 +1086,8 @@ static void hold(flow *f, const uint8_t *d, size_t n)
     f->held_bytes += n;
 }
 
-static flow *flow_new(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *orig)
+static flow *flow_new(uint32_t li, const struct sockaddr_storage *peer, const struct sockaddr_storage *orig,
+                      const struct sockaddr_storage *key)
 {
     const config *lc = live_acquire();
     uint32_t max = lc ? lc->max_connections : 0, per = lc ? lc->max_connections_per_client : 0;
@@ -972,13 +1128,14 @@ static flow *flow_new(uint32_t li, const struct sockaddr_storage *peer, const st
     f->li = li;
     f->peer = *peer;
     f->orig = *orig;
+    f->key = *key;
     f->held_tail = &f->held;
     f->start_ms = f->last_ms = mono_ms();
     f->id = proxy_next_id();
     atomic_fetch_add_explicit(&g_m_active[li], 1, memory_order_relaxed);
     f->lk = f->proto != P_QUIC;
     atomic_fetch_add_explicit(&g_m_kact[f->lk], 1, memory_order_relaxed);
-    size_t b = bucket(li, peer, orig);
+    size_t b = bucket(li, peer, key);
     f->hnext = g_hash[b];
     g_hash[b] = f;
     f->next = g_flows;
@@ -990,23 +1147,98 @@ static flow *flow_new(uint32_t li, const struct sockaddr_storage *peer, const st
     return f;
 }
 
-/* A client Initial of another QUIC connection on a relayed flow's addresses: its DCID differs
- * from the one decided on (any DCID, on a flow decided as plain UDP) and it is protected with
- * the keys of its own DCID. The client's later Initials of the same connection carry the
- * server's connection ID but keep the keys of the first DCID (RFC 9001 section 5.2), so they do
- * not authenticate here. Such a datagram is dropped: it would open a connection to any name the
- * rules never saw (a datagram of junk first would otherwise let any QUIC hello through a
- * 'proto udp' rule). */
+/* A QUIC variable-length integer at d[*p] within n bytes; false when it does not fit. */
+static bool varint_at(const uint8_t *d, size_t n, size_t *p, uint64_t *v)
+{
+    if (*p >= n)
+        return false;
+    size_t len = (size_t)1 << (d[*p] >> 6);
+    if (len > n - *p)
+        return false;
+    *v = d[*p] & 0x3f;
+    for (size_t i = 1; i < len; i++)
+        *v = *v << 8 | d[*p + i];
+    *p += len;
+    return true;
+}
+
+/* The long-header packets coalesced in a client datagram: false when one after the first has
+ * another version or DCID than the first, or one has a version not read here. A sender never
+ * coalesces packets with different connection IDs (RFC 9000 section 12.2), but a receiver need
+ * not ignore them, and a server that speaks several versions may take each packet by its own
+ * version field: such a packet is another connection the rules never saw. Only headers are read,
+ * nothing is decrypted; the walk ends at a short header, a Retry (no Length field) or a header
+ * that does not fit, where a server's parse ends too. */
+static bool coalesced_alike(const uint8_t *d, size_t n)
+{
+    size_t pos = 0;
+    uint32_t v0 = 0;
+    while (n - pos >= 6 && (d[pos] & 0x80)) {
+        uint32_t v = (uint32_t)d[pos + 1] << 24 | (uint32_t)d[pos + 2] << 16 | (uint32_t)d[pos + 3] << 8 | d[pos + 4];
+        uint8_t dl = d[pos + 5];
+        if (dl > n - pos - 6)
+            break;
+        if (!pos)
+            v0 = v;
+        else if (v != v0 || dl != d[5] || memcmp(d + pos + 6, d + 6, dl) != 0)
+            return false;
+        if (v != QUIC_V1 && v != QUIC_V2)
+            return false;
+        size_t p = pos + 6 + dl;
+        uint64_t tl, len;
+        if (p >= n || (size_t)d[p] >= n - p)
+            break;
+        p += 1u + d[p];                                    /* SCID */
+        unsigned type = d[pos] >> 4 & 3;
+        if (type == (v == QUIC_V2 ? 0u : 3u))              /* Retry */
+            break;
+        if (type == (v == QUIC_V2 ? 1u : 0u)) {            /* an Initial's token */
+            if (!varint_at(d, n, &p, &tl) || tl > n - p)
+                break;
+            p += (size_t)tl;
+        }
+        if (!varint_at(d, n, &p, &len) || len > n - p)
+            break;
+        pos = p + (size_t)len;
+    }
+    return true;
+}
+
+/* A client Initial of another QUIC connection on a relayed flow's addresses: its DCID or its
+ * version differs from the one decided on (any DCID, on a flow decided as plain UDP) and it is
+ * protected with the keys of its own DCID and version. A server answers an Initial of a version it
+ * does not speak with a Version Negotiation and keeps nothing, so the client's next Initial under
+ * the same DCID in another version starts another connection. The client's later Initials of the
+ * same connection carry the server's connection ID but keep the keys of the first DCID (RFC 9001
+ * section 5.2), so they do not authenticate here. Such a datagram is dropped: it would open a
+ * connection to any name the rules never saw (a datagram of junk first would otherwise let any
+ * QUIC hello through a 'proto udp' rule). On a flow decided as QUIC, a long header of a version
+ * not read here (draft-29, gQUIC, any other) under any DCID is dropped too: its hello cannot be
+ * read, and a server that still speaks that version would open a connection to an unseen name.
+ * Compatible version negotiation (RFC 9368) moves a connection only between versions read here
+ * (v1 and v2); the client's later packets in the negotiated version carry the server's
+ * connection ID and do not authenticate as an Initial of their own, so they go on. An Initial
+ * that authenticates under its own DCID in a datagram below 1200 bytes is another connection as
+ * well: a conforming server discards it (RFC 9000 section 14.1), one that does not would read a
+ * hello titer skipped. A datagram that coalesces a packet of another version or DCID behind its
+ * first one is another connection too (coalesced_alike). */
 static bool new_connection(const flow *f, const uint8_t *d, size_t n)
 {
     if (n < 6 || !quic_peek_version(d, n))
         return false;
-    if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0)
+    if (f->dcid_len && !coalesced_alike(d, n))
+        return true;
+    if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0 &&
+        (!f->dcid_len || quic_peek_version(d, n) == f->version))
         return false;
     quic_hello_init(&g_probe);
     tls_hello th;
     int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
-    return rc != QUIC_NOT_QUIC && rc != QUIC_IGNORED && rc != QUIC_UNKNOWN_VER;
+    if (rc == QUIC_UNKNOWN_VER)         /* a version not read here (draft-29, gQUIC, any other): */
+        return f->dcid_len != 0;        /* on a flow decided as QUIC, another connection, unread */
+    if (rc == QUIC_IGNORED)             /* authenticated in a datagram below 1200 bytes: skipped by */
+        return g_probe.small;           /* the reader as by a conforming server, still another one */
+    return rc != QUIC_NOT_QUIC;
 }
 
 /* A server's Retry on a relayed QUIC flow: the client's next Initials come under the Retry's
@@ -1055,10 +1287,16 @@ static void retry_hello(flow *f, const uint8_t *d, size_t n)
         return;
     const char *why = rc != QUIC_OK ? quic_strerror(rc) : !same_decision(f, &th) ? "another name or rule" : NULL;
     if (!why) {
-        for (dgram *g = f->held; g; g = g->next)
-            to_server(f, g->d, g->len);
         f->dcid_len = f->rdcid_len;     /* the connection decided on from now */
         memcpy(f->dcid, f->rdcid, f->dcid_len);
+        f->version = f->rqs->version;
+        /* what was held goes on as a datagram after the decision would: one the reader skipped
+         * (another version under that ID, with a hello of its own) is another connection */
+        for (dgram *g = f->held; g; g = g->next)
+            if (new_connection(f, g->d, g->len))
+                flow_moved(f, true, (uint64_t)g->len);
+            else
+                to_server(f, g->d, g->len);
     } else {
         char cl[CLIENTADDR_LEN];
         clientaddr_text(&f->peer, true, cl, sizeof cl);
@@ -1125,6 +1363,7 @@ static void listen_read(lsock *s)
         ssize_t n = recvmsg(s->fd, &m, 0);
         if (n < 0)
             return;
+#ifdef __linux__
         for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
             if ((c->cmsg_level == SOL_IP && c->cmsg_type == IP_ORIGDSTADDR) ||
                 (c->cmsg_level == SOL_IPV6 && c->cmsg_type == IPV6_ORIGDSTADDR))
@@ -1134,8 +1373,70 @@ static void listen_read(lsock *s)
             continue;
         unmap(&peer);
         unmap(&orig);
-        flow *f = find(s->li, &peer, &orig);
-        if (!f && !(f = flow_new(s->li, &peer, &orig))) {
+        struct sockaddr_storage key = orig;
+#elif defined(__OpenBSD__)
+        /* pf's divert-to: the original destination, address and port, of each datagram */
+        uint16_t dport = 0;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVDSTADDR &&
+                c->cmsg_len >= CMSG_LEN(sizeof(struct in_addr))) {
+                struct sockaddr_in *o4 = (struct sockaddr_in *)&orig;
+                o4->sin_len = sizeof *o4;
+                o4->sin_family = AF_INET;
+                memcpy(&o4->sin_addr, CMSG_DATA(c), sizeof o4->sin_addr);
+            } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
+                       c->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo))) {
+                struct sockaddr_in6 *o6 = (struct sockaddr_in6 *)&orig;
+                o6->sin6_len = sizeof *o6;
+                o6->sin6_family = AF_INET6;
+                memcpy(&o6->sin6_addr, &((const struct in6_pktinfo *)CMSG_DATA(c))->ipi6_addr, sizeof o6->sin6_addr);
+            } else if (((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVDSTPORT) ||
+                        (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVDSTPORT)) &&
+                       c->cmsg_len >= CMSG_LEN(sizeof dport)) {
+                memcpy(&dport, CMSG_DATA(c), sizeof dport);       /* network order */
+            }
+        }
+        if (!orig.ss_family || !dport || n == 0)
+            continue;
+        if (orig.ss_family == AF_INET)
+            ((struct sockaddr_in *)&orig)->sin_port = dport;
+        else
+            ((struct sockaddr_in6 *)&orig)->sin6_port = dport;
+        struct sockaddr_storage key = orig;
+#else
+        /* the address this datagram came to, with the listener's port: where pf's rdr-to sent it */
+        struct sockaddr_storage key = { 0 };
+        uint16_t lport = port_of(&g_c->listeners[s->li].addr);
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVDSTADDR) {
+                struct sockaddr_in *k4 = (struct sockaddr_in *)&key;
+                k4->sin_len = sizeof *k4;
+                k4->sin_family = AF_INET;
+                k4->sin_port = htons(lport);
+                memcpy(&k4->sin_addr, CMSG_DATA(c), sizeof k4->sin_addr);
+            } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) {
+                struct sockaddr_in6 *k6 = (struct sockaddr_in6 *)&key;
+                k6->sin6_len = sizeof *k6;
+                k6->sin6_family = AF_INET6;
+                k6->sin6_port = htons(lport);
+                memcpy(&k6->sin6_addr, &((const struct in6_pktinfo *)CMSG_DATA(c))->ipi6_addr, sizeof k6->sin6_addr);
+            }
+        if (!key.ss_family || n == 0)
+            continue;
+        unmap(&peer);
+        unmap(&key);
+        flow *f0 = find(s->li, &peer, &key);
+        if (f0) {
+            from_client(f0, g_buf, (size_t)n);
+            continue;
+        }
+        /* a new flow: its original destination from pf's state; none, it was sent to this host itself */
+        if (!pfnat_lookup_addr(IPPROTO_UDP, &peer, &key, &orig))
+            orig = key;
+        unmap(&orig);
+#endif
+        flow *f = find(s->li, &peer, &key);
+        if (!f && !(f = flow_new(s->li, &peer, &orig, &key))) {
             g_dropped++;                /* logged at most every 10 s: a flood must not flood the log */
             uint64_t now = mono_ms();
             if (!g_drop_logged_ms || now - g_drop_logged_ms >= 10000) {
@@ -1151,9 +1452,59 @@ static void listen_read(lsock *s)
     }
 }
 
-/* A reply for a flow sent to titer's own address: from that address, out of the listener. */
+/* A reply for a flow sent to titer's own address: from that address, out of the listener (Linux; on FreeBSD every
+ * relayed flow has its own socket). */
 static void reply_via_listener(flow *f, uint8_t *d, size_t n)
 {
+#ifndef __linux__
+    /* FreeBSD: from the address pf's rdr-to delivered the flow to (key), which pf's state turns back into the
+     * original destination; through the sandbox helper in capability mode (a destination address) */
+    int fd = -1;
+    for (size_t i = 0; i < g_nls; i++)
+        if (g_ls[i].li == f->li)
+            fd = g_ls[i].fd;
+    if (fd < 0)
+        return;
+    union {
+        uint8_t b[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+        struct cmsghdr align;
+    } ctl;
+    memset(&ctl, 0, sizeof ctl);
+    struct sockaddr_storage to = f->peer;
+    struct iovec iov = { d, n };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl.b };
+    struct cmsghdr *c = (struct cmsghdr *)ctl.b;
+    if (g_c->listeners[f->li].addr.ss_family == AF_INET6 && to.ss_family == AF_INET) {
+        /* a dual-stack listener (*:PORT) is an IPv6 socket: an IPv4 client in the mapped form, which udp6_send
+         * hands to the IPv4 output with the IP_SENDSRCADDR below (an IPv4 address is refused, EAFNOSUPPORT) */
+        struct sockaddr_in a4;
+        memcpy(&a4, &to, sizeof a4);
+        struct sockaddr_in6 a6 = { .sin6_len = sizeof a6, .sin6_family = AF_INET6, .sin6_port = a4.sin_port };
+        a6.sin6_addr.s6_addr[10] = a6.sin6_addr.s6_addr[11] = 0xff;
+        memcpy(a6.sin6_addr.s6_addr + 12, &a4.sin_addr, 4);
+        memset(&to, 0, sizeof to);
+        memcpy(&to, &a6, sizeof a6);
+    }
+    if (f->key.ss_family == AF_INET) {
+        c->cmsg_level = IPPROTO_IP;
+        c->cmsg_type = IP_SENDSRCADDR;
+        c->cmsg_len = CMSG_LEN(sizeof(struct in_addr));
+        memcpy(CMSG_DATA(c), &((const struct sockaddr_in *)&f->key)->sin_addr, sizeof(struct in_addr));
+        m.msg_controllen = CMSG_SPACE(sizeof(struct in_addr));
+    } else {
+        struct in6_pktinfo pi = { .ipi6_addr = ((const struct sockaddr_in6 *)&f->key)->sin6_addr };
+        c->cmsg_level = IPPROTO_IPV6;
+        c->cmsg_type = IPV6_PKTINFO;
+        c->cmsg_len = CMSG_LEN(sizeof pi);
+        memcpy(CMSG_DATA(c), &pi, sizeof pi);
+        m.msg_controllen = CMSG_SPACE(sizeof pi);
+    }
+    m.msg_name = &to;
+    m.msg_namelen = sa_len(&to);
+    if (sendmsg(fd, &m, 0) >= 0)
+        flow_moved(f, false, (uint64_t)n);
+}
+#else
     int fd = -1;
     for (size_t i = 0; i < g_nls; i++)
         if (g_ls[i].li == f->li)
@@ -1197,6 +1548,7 @@ static void reply_via_listener(flow *f, uint8_t *d, size_t n)
     if (sendmsg(fd, &m, 0) >= 0)
         flow_moved(f, false, (uint64_t)n);
 }
+#endif
 
 static void server_read(flow *f)
 {
@@ -1215,12 +1567,19 @@ static void server_read(flow *f)
     }
 }
 
+/* The flow's socket is bound to the listener's address before it is connected to the client: a datagram of
+ * another client that arrives in between is queued on it (the newest socket of an address takes it), and is not
+ * this client's: it is dropped (QUIC sends it again, to the listener then) */
 static void client_read(flow *f)
 {
     for (int k = 0; k < 64; k++) {
-        ssize_t n = recv(f->cfd, g_buf, sizeof g_buf, 0);
+        struct sockaddr_storage from;
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(f->cfd, g_buf, sizeof g_buf, 0, (struct sockaddr *)&from, &fl);
         if (n < 0)
             return;
+        if (!sockaddr_same(&from, &f->peer))
+            continue;
         from_client(f, g_buf, (size_t)n);
     }
 }
@@ -1288,7 +1647,7 @@ static void *quic_main(void *arg)
 {
     (void)arg;
     thread_signals();
-    struct epoll_event ev[64];
+    evq_event ev[64];
     for (;;) {
         if (atomic_load(&g_drain) && !g_drained)
             drain_listeners();
@@ -1297,14 +1656,12 @@ static void *quic_main(void *arg)
         free_dead();
         if (atomic_load(&g_stop) || (g_drained && !g_flows))
             break;
-        int n = epoll_wait(g_ep, ev, 64, t);
+        int n = evq_wait(g_ep, ev, 64, t);
         for (int i = 0; i < n; i++) {
-            int *kind = ev[i].data.ptr;
+            int *kind = (int *)(uintptr_t)EVQ_TAG(ev[i]);
             switch (*kind) {
             case K_WAKE: {
-                uint64_t v;
-                ssize_t k = read(g_wake, &v, sizeof v);
-                (void)k;
+                evq_wake_drain(g_wake[0]);
                 for (res_job *j = resolve_take(&g_resq), *nx; j; j = nx) {
                     nx = j->next;
                     if (j->owner)
@@ -1337,7 +1694,7 @@ bool quic_start(char *err, size_t errlen)
 {
     if (!g_nls)
         return true;
-    if (getrandom(&g_seed, sizeof g_seed, 0) != sizeof g_seed)
+    if (!random_bytes(&g_seed, sizeof g_seed))
         g_seed = (uint64_t)mono_ms() ^ (uint64_t)getpid() << 32;
     g_climit_max = g_c->max_connections_per_client;
     g_climit_cap = g_c->max_connections;
@@ -1345,19 +1702,56 @@ bool quic_start(char *err, size_t errlen)
         snprintf(err, errlen, "quic: out of memory");
         return false;
     }
-    g_ep = epoll_create1(EPOLL_CLOEXEC);
-    g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (g_ep < 0 || g_wake < 0) {
-        snprintf(err, errlen, "quic: epoll/eventfd: %s", strerror(errno));
+    g_ep = evq_open();
+    if (g_ep < 0 || evq_wake_open(g_wake) != 0) {
+        snprintf(err, errlen, "quic: %s: %s", EVQ_OPEN_CALL, strerror(errno));
         return false;
     }
+#ifdef __FreeBSD__
+    if (!open_deferred(err, errlen))
+        return false;
+#endif
+#ifdef __OpenBSD__
+    /* the reply sockets of diverted flows come from titer-opener: asked at the start; no opener: titer starts all the
+     * same (TCP is not held back) and the flows that need one are dropped until it runs */
+    {
+        uint16_t op[OPENER_PORTS];
+        unsigned nop = 0;
+        char why[160];
+        if (!opener_hello(op, &nop, why, sizeof why)) {
+            log_error("quic: %s: the flows diverted to the quic listener are dropped until it runs (rcctl enable "
+                      "titeropener; rcctl start titeropener)", why);
+        } else {
+            for (uint32_t i = 0; FEAT_firewall && g_c->firewall && !g_c->fw_quic_all && i < g_c->n_fw_quic_ports; i++) {
+                bool given = false;
+                for (unsigned k = 0; k < nop && !given; k++)
+                    given = op[k] == g_c->fw_quic_ports[i];
+                if (!given)
+                    log_warn("quic: firewall_quic_ports %u: titer-opener does not give that port (its -p); the flows "
+                             "to it are dropped", (unsigned)g_c->fw_quic_ports[i]);
+            }
+            /* titer-opener's guard refuses the UDP of titer's user from or to a port of its -p on this machine's
+             * addresses: a quic or dns listener of titer's own on such a port would get nothing */
+            for (uint32_t i = 0; i < g_c->n_listeners; i++) {
+                const listener_cfg *l = &g_c->listeners[i];
+                if (l->mode != LM_QUIC && l->mode != LM_DNS)
+                    continue;
+                for (unsigned k = 0; k < nop; k++)
+                    if (op[k] == port_of(&l->addr))
+                        log_error("quic: listener %s (udp port %u): titer-opener's guard refuses the UDP of titer's user "
+                                  "on its ports (-p); the listener gets nothing: another port for it, or another -p",
+                                  l->name[0] ? l->name : "(unnamed)", (unsigned)op[k]);
+            }
+        }
+    }
+#endif
     static int wake_kind = K_WAKE;
-    bool watched = ep_add(g_wake, &wake_kind);
-    g_resq.wake = g_wake;
+    bool watched = ep_add(g_wake[0], &wake_kind);
+    g_resq.wake = g_wake[1];
     for (size_t i = 0; watched && i < g_nls; i++)
         watched = ep_add(g_ls[i].fd, &g_ls[i]);
     if (!watched) {
-        snprintf(err, errlen, "quic: epoll_ctl: %s", strerror(errno));
+        snprintf(err, errlen, "quic: %s: %s", EVQ_CALL, strerror(errno));
         return false;
     }
     atomic_store(&g_alive, true);
@@ -1372,11 +1766,8 @@ bool quic_start(char *err, size_t errlen)
 
 static void wake(void)
 {
-    uint64_t one = 1;
-    if (g_wake >= 0) {
-        ssize_t k = write(g_wake, &one, sizeof one);
-        (void)k;
-    }
+    if (g_wake[1] >= 0)
+        evq_wake(g_wake[1]);
 }
 
 void quic_drain(uint64_t deadline_ms)
@@ -1417,9 +1808,8 @@ void quic_stop(void)
     g_nls = 0;
     if (g_ep >= 0)
         close(g_ep);
-    if (g_wake >= 0)
-        close(g_wake);
-    g_ep = g_wake = -1;
+    evq_wake_close(g_wake);
+    g_ep = g_wake[0] = g_wake[1] = -1;
 }
 
 /* ---- titerctl and the metrics (the admin thread) ------------------------------------------------ */

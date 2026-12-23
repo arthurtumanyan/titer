@@ -41,7 +41,29 @@ int main(void)
     CHECK_EQ(landlock_merge(r, 0), 0);
     CHECK_EQ(landlock_merge(r, 1), 1);
 
-    /* the unix sockets titer sends to: "w" on each under unveil (connect and sendto need it), nothing on Linux */
+    /* landlock_inherit: a path beneath another takes its rights too (Landlock's union; unveil(2) would apply the
+     * closest path alone): the list directory beneath titer.conf's writable directory is writable, a sibling with a
+     * common prefix and the directory above are not */
+    static const struct { const char *p; uint64_t a; } in2[] = {
+        { "/etc/titer", LL_R | LL_WRITE_FILE | LL_MAKE_REG },      /* titer.conf's directory (written) */
+        { "/etc/titer/lists", LL_R },                               /* a list directory */
+        { "/etc/titer-other", LL_R },                               /* a common prefix, not beneath */
+        { "/etc", LL_R },
+        { "/", LL_EXECUTE },
+    };
+    for (size_t i = 0; i < 5; i++) {
+        memcpy(r[i].path, in2[i].p, strlen(in2[i].p) + 1);
+        r[i].access = in2[i].a;
+    }
+    landlock_inherit(r, 5);
+    CHECK_EQ(r[1].access, LL_R | LL_WRITE_FILE | LL_MAKE_REG | LL_EXECUTE);
+    CHECK_EQ(r[2].access, LL_R | LL_EXECUTE);
+    CHECK_EQ(r[0].access, LL_R | LL_WRITE_FILE | LL_MAKE_REG | LL_EXECUTE);
+    CHECK_EQ(r[3].access, LL_R | LL_EXECUTE);
+    CHECK_EQ(r[4].access, LL_EXECUTE);
+
+    /* the unix sockets titer sends to: "w" on each under unveil and the sandbox helper of FreeBSD (connect and
+     * sendto need it), nothing on Linux */
     static config c;
     static ll_rule all[64];
     snprintf(c.classifier, sizeof c.classifier, "/home/t/cls.sock");
@@ -55,7 +77,7 @@ int main(void)
         for (size_t i = 0; i < k; i++)
             if (!strcmp(all[i].path, *s) && (all[i].access & LL_WRITE_FILE))
                 w = true;
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
         CHECK(w);
 #else
         CHECK(!w);

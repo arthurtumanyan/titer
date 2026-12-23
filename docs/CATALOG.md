@@ -96,8 +96,8 @@ Each `listen` line names an address, a mode and optionally a name for rules (`li
 **What.** Connections redirected by an nftables `redirect` rule; the original destination is read from the socket and the connection goes there, unchanged. **Why.** Clients need no configuration: the router decides.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent name=lan
-listen [::]:8443 transparent name=lan6
+listen 0.0.0.0:299 transparent name=lan
+listen [::]:299 transparent name=lan6
 ```
 
 IDs: F-PROXY-TRANSPARENT, F-PROXY-NOMITM, F-PROXY-IPV6, F-PROXY-HTTP, F-PROXY-DUALSTACK, F-PROXY-LOOP. More: handbook chapter 6.
@@ -180,18 +180,18 @@ IDs: F-SOCKS, F-SOCKS4, F-SOCKS-UDP. More: handbook chapter 5.
 **What.** UDP flows taken by TPROXY, decided from the hello in their QUIC Initials, then relayed both ways. Plain UDP is decided as `proto udp`. Build feature `quic`; needs CAP_NET_ADMIN or CAP_NET_RAW. **Why.** Without it, HTTP/3 traffic passes by every rule.
 
 ```titer-conf
-listen 0.0.0.0:4433 quic name=q
-listen [::]:4433 quic name=q6
+listen 0.0.0.0:299 quic name=q
+listen [::]:299 quic name=q6
 ```
 
 IDs: F-QUIC-RELAY, F-CTL-QUIC. More: handbook chapter 7.
 
 ### The firewall of the listeners
 
-**What.** `firewall yes` has the service load the redirects of the transparent, tproxy and quic listeners into the nftables table `inet titer` (the only table titer writes), with the policy routing of TPROXY, and `forwarding` sets IP forwarding. Each change is recorded with its value before in /var/lib/titer/changes.json; the service's stop takes the redirects back, also of a titer that failed (its restart and a crash keep them, so that nothing passes outside titer in the gap), `titerctl undo` and the removal of the package everything. A chain `forward` resets the forwarded connections to the redirected ports that bypass titer, such as one opened while the table was missing, and leaves port forwards (DNAT) alone; each load of the table takes such connections out of connection tracking, so that flow offload cannot keep them past it. `titerctl changes` lists the journal, `titer system show` prints the ruleset for a firewall managed otherwise. Build feature `firewall`. **Why.** No firewall script to write and keep in step with the listeners, and nothing left on the machine after titer is gone.
+**What.** `firewall yes` has the service load the redirects of the transparent, tproxy and quic listeners into the nftables table `inet titer` (the only table titer writes), with the policy routing of TPROXY, and `forwarding` sets IP forwarding. Each change is recorded with its value before in /var/lib/titer-system/changes.json; the service's stop takes the redirects back, also of a titer that failed (its restart and a crash keep them, so that nothing passes outside titer in the gap), `titerctl undo` and the removal of the package everything. A chain `forward` resets the forwarded connections to the redirected ports that bypass titer, such as one opened while the table was missing, and leaves port forwards (DNAT) alone; each load of the table takes such connections out of connection tracking, so that flow offload cannot keep them past it. `titerctl changes` lists the journal, `titer system show` prints the ruleset for a firewall managed otherwise. Build feature `firewall`. **Why.** No firewall script to write and keep in step with the listeners, and nothing left on the machine after titer is gone.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent name=lan
+listen 0.0.0.0:299 transparent name=lan
 listen 127.0.0.1:8444 transparent name=local
 firewall yes
 firewall_interfaces eth1
@@ -314,7 +314,10 @@ IDs: F-RULE-ACTIONS, F-RULE-LOG, F-PROXY-DENY, F-PROXY-DEFAULT, F-RULE-ERRORS, F
 
 ```titer-conf-part
 deny_page /etc/titer/deny.html
+pages_host pages.example.internal
 ```
+
+The same pages under a name of the router's own (`pages_host`): `http://pages.example.internal/denied` and `/sign-in`, answered by titer before any rule, never relayed, and named by every dns listener with titer's address.
 
 ```titer-rules
 host .tiktok.com,.facebook.com -> deny
@@ -326,7 +329,9 @@ host www.facebook.com => 1
 host x.ads.example => 2
 ```
 
-IDs: F-DENY-PAGE, F-DENY-ALERT, F-ANSWERS, F-CONNECT-EARLY, F-ERROR-PAGE. More: titer.conf(5) `deny_page`, `error_page`, "Actions" and ANSWERS, handbook chapter 11, "deny, and what each client sees" and "Deny and error answers".
+The 407 of a proxy listener with logins and the 429 of a client over `max_connections_per_client` are pages as well (`auth_page`, `limit_page`).
+
+IDs: F-DENY-PAGE, F-DENY-ALERT, F-ANSWERS, F-CONNECT-EARLY, F-ERROR-PAGE, F-AUTH-PAGE, F-LIMIT-PAGE, F-PAGES-HOST. More: titer.conf(5) `deny_page`, `error_page`, `auth_page`, `limit_page`, `pages_host`, "Actions" and ANSWERS, handbook chapter 11, "deny, and what each client sees", "Deny and error answers" and "Every refusal, and what the client sees".
 
 ### Trying rules without traffic
 
@@ -348,7 +353,7 @@ IDs: F-MATCH, F-CLI, F-EXAMPLES, F-COOKBOOK, F-CFG-VALUES, F-CFG-DEFAULTS, F-CFG
 
 ### mark, dev, bind
 
-**What.** `mark N` sets a firewall mark (policy routing picks the table), `dev IFNAME` sends the connection out through one interface, `bind IP` chooses the source address (the wrong family fails as `connect-failed`). **Why.** Split routing by name: one service over a VPN, another over a second uplink.
+**What.** `mark N` sets a firewall mark (policy routing picks the table), `dev IFNAME` sends the connection out through one interface (on FreeBSD through the routing table of that interface), `bind IP` chooses the source address (the wrong family fails as `connect-failed`). **Why.** Split routing by name: one service over a VPN, another over a second uplink.
 
 ```titer-rules
 host .netflix.com -> mark 0x2
@@ -373,7 +378,7 @@ host .googlevideo.com -> bind classifier
 ```
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 classifier /run/classifier/cc.sock
 classifier_timeout 300ms
 classifier_ttl 10m
@@ -458,7 +463,7 @@ IDs: F-RATE-ACCURACY, F-RATE-SCOPE. More: handbook chapter 14.
 **What.** `max_connections` and `max_connections_per_client` enforced exactly; `hello_timeout` (decide without a name when the hello does not come), `connect_timeout`, `idle_timeout`. `keepalive` (default 60 s, then 3 probes 10 s apart) ends a TCP connection whose client or upstream vanished without a close, such as a pulled cable, after about 90 s (`client-gone`, `upstream-gone`), also in the middle of a download, instead of at `idle_timeout`; a client that only stops reading for a while (a paused video) is not ended by it. A connection whose timer cannot be set (out of memory) is closed at once rather than left without a deadline. **Why.** One client, or many silent ones, cannot use up titer.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 max_connections 20000
 max_connections_per_client 512
 hello_timeout 5s
@@ -513,7 +518,7 @@ IDs: F-ELITE. More: handbook chapter 10.
 
 ### Host lists
 
-**What.** `list NAME PATH [format auto|hosts|plain|adblock]` loads a blocklist (about 50 bytes a name); rules use it with `hostlist NAME`. By its format, an entry covers the name, the names below it, or both, by whole labels (a hosts line: the name only; `||NAME^`: both). Unusable lines are skipped and counted. **Why.** Public blocklists of hundreds of thousands of names, without a rule per name.
+**What.** `list NAME PATH [format auto|hosts|plain|filter]` loads a blocklist (about 50 bytes a name; `filter` is the domain-rule syntax of common ad-blocking filter lists, `adblock` its former name, still read); rules use it with `hostlist NAME`. By its format, an entry covers the name, the names below it, or both, by whole labels (a hosts line: the name only; `||NAME^`: both). Exception rules (`@@||NAME^`) lift names from the blocking lines of their own file; `$important` and `$badfilter` are read too. Unusable lines are skipped and counted. **Why.** Public blocklists of hundreds of thousands of names, without a rule per name.
 
 ```titer-list ads
 0.0.0.0 ads.example
@@ -531,7 +536,7 @@ host pixel.tracker.example => 1
 host www.example => 2
 ```
 
-IDs: F-LIST-MATCH, F-LIST-FORMATS, F-LIST-SCALE, F-LIST-RULES, F-LIST-RELOAD. More: handbook chapter 12.
+IDs: F-LIST-MATCH, F-LIST-FORMATS, F-LIST-EXCEPTIONS, F-LIST-SCALE, F-LIST-RULES, F-LIST-RELOAD. More: handbook chapter 12.
 
 ### Redis and Riak
 
@@ -544,10 +549,10 @@ hostlist blocked -> deny reset
 ```
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 rules redis://:secret@10.0.0.30:6379/2/titer:rules
 redis_channel titer-reload
-list blocked riak://10.0.0.31:8098/types/default/buckets/lists/keys/blocked format adblock
+list blocked riak://10.0.0.31:8098/types/default/buckets/lists/keys/blocked format filter
 list allowed redis://:secret@10.0.0.30:6379/2/titer:allowed format plain
 source_interval 1m
 source_timeout 5s
@@ -570,7 +575,7 @@ IDs: F-RELOAD-FILE, F-RELOAD-LINK, F-RELOAD-BAD, F-RELOAD-SIGHUP, F-RELOAD-CONF,
 **What.** SIGUSR2 or `titerctl upgrade` starts the binary again, hands every listening socket to the new process and lets the old one finish its connections up to `drain_timeout` (30 s by default; then what is left is closed and the old process exits, the new one stays the systemd unit's main process) (`upgrade_timeout` bounds the start). A new listener is opened, a removed one closed; an upgrade that cannot complete changes nothing. `titerctl drain` stops accepting and exits when the open connections end. **Why.** A new version, or a changed listener, without a dropped connection.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 upgrade_timeout 2m
 drain_timeout 30m
 pid_file /run/titer/titer.pid
@@ -578,7 +583,7 @@ pid_file /run/titer/titer.pid
 
 Connection ids go on growing across an upgrade: the new process numbers from 2^24 above the old one's last id, so that the two never show the same id while the old one drains.
 
-IDs: F-UPGRADE, F-UPGRADE-LISTEN, F-UPGRADE-FAIL, F-UPGRADE-SD, F-UPGRADE-USER, F-UPGRADE-IDS, F-UPGRADE-ABSENT, F-DRAIN, F-DRAIN-TIMEOUT, F-PROXY-SHUTDOWN. More: ADMIN.md "Binary upgrade and configuration changes".
+IDs: F-UPGRADE, F-UPGRADE-LISTEN, F-UPGRADE-FAIL, F-UPGRADE-SD, F-UPGRADE-USER, F-UPGRADE-IDS, F-UPGRADE-SUPERVISED, F-UPGRADE-ABSENT, F-DRAIN, F-DRAIN-TIMEOUT, F-PROXY-SHUTDOWN. More: ADMIN.md "Binary upgrade and configuration changes".
 
 ## Hardening
 
@@ -739,7 +744,7 @@ IDs: F-STRIPPED, F-DEBUGPKG. More: docs/INSTALL.md "Licence", "Debug packages".
 **What.** One access-log line per connection (and per answered DNS query with `dns_access_log`), as text or JSON, to a file (directories created 0750, file 0640) or to syslog (daemon.info, one datagram per line); `error_log stderr|syslog` and `log_level` for titer's own messages. **Why.** Every decision can be traced back: listener, client, destination, host, rule, result, bytes, time.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 access_log /var/log/titer/access.log json
 error_log syslog
 log_level info
@@ -752,7 +757,7 @@ IDs: F-PROXY-ACCESSLOG, F-LOG-FILE, F-LOG-SYSLOG, F-LOG-ERRORLOG, F-DNS-LOG. Mor
 **What.** `client_address full|truncate|hash` decides how logs, events, accounting and `titerctl conns` name a client; `account_clients no` keeps per-host totals only. **Why.** Records that are useful without holding personal data.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 client_address truncate 24 48
 account_clients no
 ```
@@ -778,7 +783,7 @@ IDs: F-LOGFMT, F-LOG-METRICS. More: MONITORING.md "Access log", "/metrics", tite
 **What.** `admin ADDRESS:PORT` serves `GET /metrics` (Prometheus) and `GET /stats` (JSON), read-only, with its own limits and optional Basic logins (`admin_users`). Accounting counts connections, denials and bytes per host and per client (`account_max`), optionally pushed to Redis (`account_redis`). `events` sends each denied connection as JSON to Redis, a unix socket or an HTTP endpoint. **Why.** Dashboards and alerts from what titer decided, without parsing logs.
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent
+listen 0.0.0.0:299 transparent
 admin 127.0.0.1:9180
 admin_users /etc/titer/admin.users
 account_max 100000

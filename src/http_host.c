@@ -114,40 +114,103 @@ static bool same_authority(const uint8_t *v, size_t n, const uint8_t *t, size_t 
     return got == want;
 }
 
-int http_request_like(const uint8_t *d, size_t n)
+/* A byte that servers splitting the request line on any whitespace take as a separator: Python's
+ * str.split() over the latin-1 line (SP, HTAB, VT, FF, CR, 0x1c-0x1f, NEL 0x85, NBSP 0xa0) */
+static bool is_line_ws(uint8_t c)
 {
-    if (n && (d[0] == '\r' || d[0] == '\n'))
-        return HTTP_LIKE_YES;
+    return c == ' ' || c == '\t' || c == '\r' || c == 0x0b || c == 0x0c || (c >= 0x1c && c <= 0x1f) ||
+           c == 0x85 || c == 0xa0;
+}
+
+/* "HTTP/" in any case at d[0..avail): 1 whole, 0 a prefix of it, -1 neither */
+static int http_slash(const uint8_t *d, size_t avail)
+{
+    for (size_t k = 0; k < 5; k++) {
+        if (k == avail)
+            return 0;
+        if (lower_c(d[k]) != (uint8_t)"http/"[k])
+            return -1;
+    }
+    return 1;
+}
+
+static int request_like(const uint8_t *d, size_t n)
+{
+    /* the HTTP/2 connection preface (prior knowledge) is another protocol for this reader */
+    static const char h2[] = "PRI * HTTP/2.0\r\n";
+    size_t m = n < sizeof h2 - 1 ? n : sizeof h2 - 1;
+    if (m >= 4 && memcmp(d, h2, m) == 0)
+        return m == sizeof h2 - 1 ? HTTP_LIKE_NO : HTTP_LIKE_MAYBE;
     size_t i = 0;
-    while (i < n && is_tchar(d[i]))
+    bool upper = true;                                      /* no lower-case letter in the method */
+    while (i < n && is_tchar(d[i])) {
+        if (d[i] >= 'a' && d[i] <= 'z')
+            upper = false;
         i++;
-    if (i == 0 || (i < n && d[i] != ' '))
+    }
+    if (i == 0 || (i < n && !is_line_ws(d[i])))
         return HTTP_LIKE_NO;
     const uint8_t *lf = memchr(d + i, '\n', n - i);
     size_t ll = lf ? (size_t)(lf - d) : n;
-    static const char ver[] = " HTTP/1.";
-    for (size_t k = i; k + sizeof ver - 1 <= ll; k++)
-        if (memcmp(d + k, ver, sizeof ver - 1) == 0)
+    /* any word starting with "HTTP/" after the method: servers take it as the version whatever its
+     * digits (Python's http.server reads HTTP/01.1, HTTP/0.9 and HTTP/001.0000 and then the headers) */
+    for (size_t k = i; k + 1 < ll; k++)
+        if (is_line_ws(d[k]) && http_slash(d + k + 1, ll - k - 1) == 1)
             return HTTP_LIKE_YES;
-    if (lf)
-        return HTTP_LIKE_NO;
+    if (lf) {
+        /* an HTTP/0.9 line, GET and one target: Python's http.server still reads the headers after it */
+        size_t j = i;
+        while (j < ll && is_line_ws(d[j]))
+            j++;
+        size_t t = j;
+        while (j < ll && !is_line_ws(d[j]))
+            j++;
+        bool one = j > t;
+        while (j < ll && is_line_ws(d[j]))
+            j++;
+        return i == 3 && memcmp(d, "GET", 3) == 0 && one && j == ll ? HTTP_LIKE_YES : HTTP_LIKE_NO;
+    }
     /* A method may arrive alone. Once a target begins, ordinary text such as
      * "hello there" can be distinguished from an origin, asterisk or HTTP proxy target. */
     if (i == n && !(d[0] >= 'A' && d[0] <= 'Z')) {
         static const char *const methods[] = { "get", "head", "post", "put", "delete", "connect", "options", "trace", "patch" };
-        for (size_t m = 0; m < sizeof methods / sizeof methods[0]; m++)
-            if (n <= strlen(methods[m]) && strncasecmp((const char *)d, methods[m], n) == 0)
+        for (size_t mm = 0; mm < sizeof methods / sizeof methods[0]; mm++)
+            if (n <= strlen(methods[mm]) && strncasecmp((const char *)d, methods[mm], n) == 0)
                 return HTTP_LIKE_MAYBE;
         return HTTP_LIKE_NO;
     }
-    if (i + 1 >= n || d[i + 1] == '/' || d[i + 1] == '*' || ieq(d, i, "connect"))
+    /* any run of separators may stand before the target; a method without a lower-case letter may
+     * be followed by any target (Python's http.server takes "POST foo HTTP/1.1"), so its line is
+     * read to its end */
+    size_t j = i;
+    while (j < n && is_line_ws(d[j]))
+        j++;
+    if (j >= n || upper || d[j] == '/' || d[j] == '*' || ieq(d, i, "connect"))
         return HTTP_LIKE_MAYBE;
-    const uint8_t *target = d + i + 1;
-    size_t tlen = n - i - 1;
+    const uint8_t *target = d + j;
+    size_t tlen = n - j;
     for (size_t k = 0; k < tlen && k < 4; k++)
         if (lower_c(target[k]) != (uint8_t)"http"[k])
             return HTTP_LIKE_NO;
     return HTTP_LIKE_MAYBE;
+}
+
+int http_request_like(const uint8_t *d, size_t n)
+{
+    if (n && (d[0] == '\r' || d[0] == '\n'))
+        return HTTP_LIKE_YES;
+    /* whitespace before the method is dropped by servers that split the line on any whitespace:
+     * the rest is judged as a line of its own, and whitespace alone may still become one */
+    size_t s = 0;
+    while (s < n && is_line_ws(d[s]))
+        s++;
+    if (s == 0)
+        return request_like(d, n);
+    if (s == n)
+        return HTTP_LIKE_MAYBE;
+    if (d[s] == '\n')
+        return HTTP_LIKE_YES;
+    return request_like(d + s, n - s);
 }
 
 int http_host_parse(const uint8_t *data, size_t len, size_t max, http_req *r)

@@ -7,7 +7,9 @@
 # table inet titer, fwmark rules and local routes for TPROXY, forwarding) and records each with its earlier value;
 # applying again keeps the earlier values; undo leaves the namespace byte for byte as before (nft list ruleset, ip
 # rule, ip route show table all, the sysctls), a foreign table untouched throughout; a crash's leftovers are taken
-# back by the next apply; entries of another boot are dropped without an undo; a journal that is not root's, a link,
+# back by the next apply; entries of another boot are dropped without an undo; the journal of revision 56 moved to the
+# directory of root's (one others may write left and named), a journal directory others may write refused; a journal
+# that is not root's, a link,
 # or one naming a change or an owner outside the vocabulary is refused and nothing runs; an unknown subcommand is
 # a usage error; titer -t refuses inconsistent firewall directives; titerctl changes
 # and titerctl undo. Exit 77 without unshare, nft or ip, or a titer without the feature firewall.
@@ -458,6 +460,54 @@ printf '{"version": 1, "changes": [\n  {"kind": "nft-table", "owner": "other", "
 check "a journal entry of another owner: refused" sh -c "! titer system undo 2> $T/err && grep -q 'unknown owner' $T/err"
 rm -f "$J"
 
+# the journal's lock is a regular file of root's with one link: another name of it, put where only
+# root may write, is refused before anything is changed
+rm -f "$J.lock"; : > "$T/lock2"; ln "$T/lock2" "$J.lock"
+check "a lock with two names: apply refused, nothing applied" sh -c "! titer system apply -c $T/local.conf 2> $T/err && grep -q '$J.lock: not a regular file of root.s with one link' $T/err && ! nft list table inet titer 2> /dev/null && test ! -e $J"
+check "... undo refused too" sh -c "! titer system undo 2> $T/err && grep -q 'not a regular file of root.s with one link' $T/err"
+rm -f "$J.lock" "$T/lock2"
+check "the lock made again, one link: apply goes on" sh -c "titer system apply -c $T/local.conf > /dev/null && nft list table inet titer > /dev/null && titer system undo --stop -c $T/local.conf && ! nft list table inet titer 2> /dev/null"
+rm -f "$J" "$J.lock"
+
+# the default journal (no TITER_JOURNAL): the one of revision 56 and earlier, in the service's state directory
+# /var/lib/titer, is moved to the directory of root's alone by the first command of root's when it is root's and no
+# one else may write it; otherwise it is left, named and not trusted. Once: the marker .journal-moved is written
+# either way, and the old path is never read again. A journal directory others may write is refused.
+OLD=/var/lib/titer/changes.json NEW=/var/lib/titer-system/changes.json MK=/var/lib/titer-system/.journal-moved
+D0="env -u TITER_JOURNAL"
+mkdir -p /var/lib/titer; chmod 755 /var /var/lib
+oldj() { TITER_JOURNAL=$OLD titer system apply -c $T/local.conf > /dev/null && rm -f $OLD.lock; }   # a real journal there
+oldj
+chmod 664 $OLD
+check "an old journal others may write: left, named, nothing taken back" sh -c "$D0 titer system undo 2> $T/err; grep -q '^titer system: $OLD not moved to $NEW: ' $T/err && test -e $OLD && test ! -e $NEW && test -e $MK && nft list table inet titer > /dev/null || { cat $T/err; exit 1; }"
+chmod 644 $OLD
+check "... made root's alone afterwards: still not read (the move is done once)" sh -c "$D0 titer system undo 2> $T/err && ! grep -q moved $T/err && test -e $OLD && nft list table inet titer > /dev/null || { cat $T/err; exit 1; }"
+rm -f $MK
+check "an old journal of root's: moved, then undone from its new place" sh -c "$D0 titer system undo 2> $T/err && grep -q '^titer system: the journal moved from $OLD to $NEW' $T/err && test ! -e $OLD && test -e $MK && ! nft list table inet titer 2> /dev/null && test \"\$(stat -c '%u %a' /var/lib/titer-system)\" = '0 711' || { cat $T/err; exit 1; }"
+oldj
+check "a stale old journal back after the move (no journal since the undo): not read, its table kept" sh -c "$D0 titer system undo 2> $T/err && ! grep -q moved $T/err && test -e $OLD && test ! -e $NEW && nft list table inet titer > /dev/null || { cat $T/err; exit 1; }"
+# the unit's UMask=0027 reaches the move of the old journal and its marker: both stay 0644, so that the service's own
+# user reads the journal
+rm -f $MK
+check "the old journal moved under umask 0027: the new one and the marker mode 644" sh -c "umask 027; $D0 titer system status > /dev/null 2> $T/err; test \"\$(stat -c '%a' $NEW)\" = 644 && test \"\$(stat -c '%a' $MK)\" = 644 || { cat $T/err; stat -c '%a %n' $NEW $MK; exit 1; }"
+rm -f $NEW
+nft delete table inet titer; rm -f $OLD
+chmod 775 /var/lib/titer-system
+check "a journal directory others may write: refused" sh -c "! $D0 titer system undo 2> $T/err && grep -q '/var/lib/titer-system: not a directory of root.s that only root writes' $T/err"
+chmod 711 /var/lib/titer-system
+if chown 1000 /var/lib/titer-system 2> /dev/null; then
+    check "a journal directory of the service's user: refused" sh -c "! $D0 titer system undo 2> $T/err && grep -q 'not a directory of root.s that only root writes' $T/err"
+fi
+# the units' UMask=0027 reaches the making of the directory: mode 711 all the same, so that the service's user (not in
+# root's group) can enter it to read the journal at the start and its accepted copy
+rm -rf /var/lib/titer-system
+check "umask 0027, first apply: the journal's directory made with mode 711" sh -c "umask 027; $D0 titer system apply -c $T/local.conf > /dev/null && test \"\$(stat -c '%u %a' /var/lib/titer-system)\" = '0 711' && test \"\$(stat -c '%a' /var/lib/titer-system/changes.json)\" = 644"
+check "... taken back" sh -c "$D0 titer system undo --stop -c $T/local.conf && ! nft list table inet titer 2> /dev/null"
+rm -rf /var/lib/titer-system
+check "umask 0027, undo before any apply (the lock makes it): mode 711" sh -c "umask 027; $D0 titer system undo > /dev/null 2>&1; test \"\$(stat -c '%u %a' /var/lib/titer-system)\" = '0 711'"
+check "... and it stays 711 after the apply that follows (a stop's undo before the first apply made it 710)" sh -c "umask 027; $D0 titer system apply -c $T/local.conf > /dev/null && test \"\$(stat -c '%u %a' /var/lib/titer-system)\" = '0 711' && $D0 titer system undo --stop -c $T/local.conf"
+rm -rf /var/lib/titer /var/lib/titer-system
+
 check "everything as before" same
 check "the foreign table untouched at the end" mine
 echo "test_syschange: $pass passed, $fail failed"
@@ -478,6 +528,69 @@ if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces e
 if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces "eth1"\n' && grep -q 'expected an interface name' "$T/t.out"; then ok; else bad "a quoted interface name"; fi
 if ! tconf 'firewall_table 254\n' && grep -q 'other than 253, 254 and 255' "$T/t.out"; then ok; else bad "the main table"; fi
 if ! tconf 'forwarding maybe\n' && grep -q 'expected no, ipv4, ipv6 or yes' "$T/t.out"; then ok; else bad "forwarding value"; fi
+# A listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above
+# is named in a warning by titer -t and at the start (any local user may bind the port while titer is down); not one
+# below 1024, not without firewall yes, not a listener no firewall rule targets
+LW='which any local user may bind while titer is not running'
+lw() { tconf "$1" && grep -q "warning: listener $2 ($3).*$LW.*below 1024" "$T/t.out"; }
+nlw() { tconf "$1" && grep -q 'is valid' "$T/t.out" && ! grep -q "$LW" "$T/t.out"; }
+if lw 'listen 0.0.0.0:8443 transparent name=lan\nfirewall yes\nfirewall_interfaces eth1\n' lan 'transparent 0.0.0.0:8443'; then ok; else bad "a transparent listener on 8443 with firewall yes: no warning"; fi
+if lw 'listen 0.0.0.0:4433 quic name=q\nfirewall yes\nfirewall_interfaces eth1\n' q 'quic 0.0.0.0:4433'; then ok; else bad "a quic listener on 4433 with firewall yes: no warning"; fi
+if lw 'listen 0.0.0.0:9443 tproxy name=t\nfirewall yes\nfirewall_interfaces eth1\n' t 'tproxy 0.0.0.0:9443'; then ok; else bad "a tproxy listener on 9443 with firewall yes: no warning"; fi
+if lw 'listen 127.0.0.1:1024 transparent name=own\nfirewall yes\n' own 'transparent 127.0.0.1:1024'; then ok; else bad "a loopback transparent listener on 1024 with firewall yes: no warning"; fi
+if nlw 'listen 0.0.0.0:299 transparent name=lan\nlisten 0.0.0.0:299 quic name=q\nlisten [::]:1023 transparent name=lan6\nfirewall yes\nfirewall_interfaces eth1\n'; then ok; else bad "listeners on 299 and 1023 with firewall yes: a warning"; fi
+if nlw 'listen 0.0.0.0:8443 transparent name=lan\nlisten 0.0.0.0:4433 quic name=q\n'; then ok; else bad "listeners on 8443 and 4433 without firewall: a warning"; fi
+if nlw 'listen 0.0.0.0:299 transparent name=lan\nlisten 127.0.0.1:3910 proxy name=p\nlisten 127.0.0.1:1080 socks name=s\nfirewall yes\nfirewall_interfaces eth1\n'; then ok; else bad "proxy and socks listeners on 3910 and 1080 with firewall yes: a warning"; fi
+# started OUT PID: true once OUT says started; false once PID ended without it. Waits on the event, not on a time:
+# the bound (60 s) only ends a titer that never gets there, and then names the state of its threads, so that a start
+# that is held says where (a start takes milliseconds; a fixed 10 s bound failed once with nothing to show)
+started() {
+    _i=0
+    while [ $_i -lt 600 ]; do
+        grep -q 'started' "$1" && return 0
+        kill -0 "$2" 2> /dev/null || { grep -q 'started' "$1"; return; }
+        sleep 0.1; _i=$((_i + 1))
+    done
+    printf '    not started after 60 s: %s\n' "$(for t in /proc/$2/task/*; do printf '%s:%s:%s ' "$(cat $t/comm)" \
+        "$(cut -d' ' -f3 $t/stat)" "$(cat $t/wchan 2> /dev/null)"; done)"
+    return 1
+}
+# the same warning in the start log (a loopback listener on a free port, as this user)
+P=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+printf 'listen 127.0.0.1:%s transparent name=own\nfirewall yes\n' "$P" > "$T/s.conf"
+"$BIN" -c "$T/s.conf" > "$T/s.out" 2>&1 &
+SP=$!
+started "$T/s.out" $SP; st=$?
+kill -TERM $SP 2> /dev/null; wait $SP 2> /dev/null
+if [ $st = 0 ] && grep -q "warn.*listener own (transparent 127.0.0.1:$P).*$LW" "$T/s.out"; then ok; else bad "the start log names the listener on port $P"; sed 's/^/    /' "$T/s.out" | head -5; fi
+# the journal is root's: a titer of another user (User=titer) whose open of it is refused starts without a warning
+#; one that may read it still checks the firewall of this boot, and so does the root of a namespace
+slog() {        # slog JOURNAL CONF [PREFIX...]: start, wait for "started" (started), stop; the log in $T/s2.out
+    j=$1; c=$2; shift 2
+    : > "$T/s2.out"
+    env TITER_JOURNAL="$j" "$@" "$BIN" -c "$c" > "$T/s2.out" 2>&1 &
+    sp=$!
+    started "$T/s2.out" $sp; _st=$?
+    kill -TERM $sp 2> /dev/null; wait $sp 2> /dev/null
+    return $_st
+}
+HNL='has not loaded the table inet titer'
+mkdir -m 711 "$T/jd"
+printf '{"version":1,"changes":[]}\n' > "$T/jd/changes.json"
+chmod 0000 "$T/jd/changes.json"
+if [ "$(id -u)" != 0 ]; then
+    if slog "$T/jd/changes.json" "$T/s.conf" && ! grep -q 'system changes' "$T/s2.out" && ! grep -q "$HNL" "$T/s2.out"; then ok
+    else bad "a start as a user the journal's mode refuses: a warning about the journal"; sed 's/^/    /' "$T/s2.out" | head -5; fi
+    chmod 0644 "$T/jd/changes.json"
+    if slog "$T/jd/changes.json" "$T/s.conf" && grep -q "warn.*$HNL" "$T/s2.out"; then ok
+    else bad "a start as a user who reads the journal: no check of the firewall of this boot"; sed 's/^/    /' "$T/s2.out" | head -5; fi
+    chmod 0600 "$T/jd/changes.json"
+fi
+# the root of a namespace reads a journal of mode 0600 (its own file maps to uid 0 there) and makes the check
+printf 'listen 127.0.0.1:%s transparent name=own\nfirewall yes\nuser root\n' "$P" > "$T/s3.conf"
+chmod 0600 "$T/jd/changes.json"
+if slog "$T/jd/changes.json" "$T/s3.conf" unshare -rn && grep -q "warn.*$HNL" "$T/s2.out"; then ok
+else bad "a start as root: the journal of mode 0600 not read (no check of the firewall of this boot)"; sed 's/^/    /' "$T/s2.out" | head -5; fi
 # as a user: nothing is changed
 if ! TITER_JOURNAL=$T/j.json "$BIN" system apply -c "$T/t.conf" 2> "$T/t.out" && grep -q 'needs root' "$T/t.out"; then ok; else bad "apply as a user"; fi
 echo "test_syschange (titer -t, user): $pass passed, $fail failed"

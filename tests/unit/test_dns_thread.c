@@ -34,7 +34,7 @@ static void watch_errors(void)
     client c = { .kind = K_CLIENT };
     pend p = { .kind = K_UP };
     lsock l = { .kind = K_UDP };
-    /* g_ep is -1: epoll_ctl fails (EBADF), as it does without memory or watches */
+    /* g_ep is -1: epoll_ctl or kevent fails (EBADF), as it does without memory or watches */
     bool r3 = ep_set(0, &l, EVQ_IN, EP_ADD), r1 = ep_set(0, &c, EVQ_IN, EP_ADD), r2 = ep_set(0, &p, EVQ_IN, EP_ADD);
     fflush(stderr);
     dup2(keep, 2);
@@ -43,8 +43,8 @@ static void watch_errors(void)
     close(fd);
     unlink(path);
     CHECK(!r1 && !r2 && !r3 && k > 0);
-    const char *a = strstr(buf, "dns: epoll_ctl: Bad file descriptor: the TCP client is closed\n"),
-               *b = strstr(buf, "dns: epoll_ctl: Bad file descriptor: the query gets SERVFAIL\n");
+    const char *a = strstr(buf, "dns: " EVQ_CALL ": Bad file descriptor: the TCP client is closed\n"),
+               *b = strstr(buf, "dns: " EVQ_CALL ": Bad file descriptor: the query gets SERVFAIL\n");
     int lines = 0;
     for (const char *q = buf; (q = strchr(q, '\n')); q++)
         lines++;
@@ -127,10 +127,13 @@ static void drains(void)
     CHECK_EQ(drain_wait(-1, 100000, 1000), 60000);
 }
 
+static atomic_bool stopped;
+
 static void *stopper(void *arg)
 {
     (void)arg;
     dns_stop();
+    atomic_store(&stopped, true);
     return NULL;
 }
 
@@ -138,13 +141,16 @@ static void *stopper(void *arg)
 static bool stops(void)
 {
     pthread_t th;
+    atomic_store(&stopped, false);
     if (pthread_create(&th, NULL, stopper, NULL) != 0)
         return false;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 3;
-    if (pthread_timedjoin_np(th, NULL, &ts) == 0)
+    struct timespec tick = { 0, 10 * 1000 * 1000 };
+    for (int i = 0; i < 300 && !atomic_load(&stopped); i++)    /* 3 s in steps of 10 ms (no timed join on OpenBSD) */
+        nanosleep(&tick, NULL);
+    if (atomic_load(&stopped)) {
+        pthread_join(th, NULL);
         return true;
+    }
     atomic_store(&g_stop, true);
     wake();
     pthread_join(th, NULL);

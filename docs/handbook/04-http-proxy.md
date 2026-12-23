@@ -299,6 +299,18 @@ curl -sS -o /dev/null -w '%{http_connect} %{http_code}\n' -x http://bob:ieb6Shoo
 200 200
 ```
 
+The 407 carries a page: a browser shows it when its login dialog is cancelled, other programs get one line of text. The page names the host asked for, the client, the time and the connection's number, never the login; `auth_page FILE` replaces it with a template (the placeholders of `error_page`, chapter 11), examples/pages/auth.html is one to start from:
+
+```sh lab client
+curl -s -x http://192.168.1.1:3910 http://www.example.com/
+curl -s -H 'Accept: text/html' -x http://192.168.1.1:3910 http://www.example.com/ | grep -o '<h1>[^<]*</h1>\|<code>[^<]*</code>'
+```
+```
+Proxy Authentication Required: This proxy needs a user name and password (Proxy-Authorization: Basic).
+<h1>Sign-in required</h1>
+<code>www.example.com</code>
+```
+
 ## Logs and Grafana
 
 With logins, each access-log line names its login (`user=`), a wrong login never:
@@ -310,7 +322,7 @@ grep -c 'auth-required' /var/log/titer/access.log
 ```
       1 ok user=alice
       1 ok user=bob
-2
+4
 ```
 
 `log_user hash` writes a keyed hash instead of the name (`h:` and 16 hex digits), `log_user none` no login at all (docs/MONITORING.md "Access log"). The metrics per login:
@@ -346,7 +358,7 @@ A plain HTTP request through the proxy gets a connection of its own: its body is
 | `titer -t`: "a proxy or socks listener on a public address (or all addresses) without proxy_users would be an open proxy" | a public address, or `0.0.0.0`, without logins | `proxy_users`, or a LAN address; `open_proxy yes` only where meant |
 | the browser asks for the login again and again | a wrong password, or the file is not readable by titer | `grep auth-required /var/log/titer/access.log`; `ls -l /etc/titer/users` (owner titer, 0600) |
 | `titer[warn]: proxy_users ...: the logins are readable by group and others` | the file's mode | `chmod 600 /etc/titer/users` |
-| curl: `(56) CONNECT tunnel failed, response 407` | no login, or a wrong one | `-U user:password`, or `user:password@` in the proxy URL |
+| curl: `(56) CONNECT tunnel failed, response 407` (a newer curl, such as 8.24: `(7) CONNECT tunnel failed, response 407`) | no login, or a wrong one | `-U user:password`, or `user:password@` in the proxy URL |
 | a login that works gets 403 (curl: `CONNECT tunnel failed, response 403`), access log `user-feature` | `proxy_user_features` has no `connect` (or `http`) for that user, or no line for it | the user's line in the features file, hash or object (`HSET titer:feat alice connect,http`) |
 | `proxy_users not reloaded (a network source changed), the logins in use stay until it succeeds ...: unknown feature, word N of the line` | a feature name that does not exist in `proxy_user_features` (the word is not shown: it could be a password) | http, connect, socks, udp, all or none at that place of the line; the next `source_interval` builds again |
 | `no more users allowed: at most 1024, N more from line L on not used` | proxy_users has more users than `proxy_users_max` (1024 by default) | `proxy_users_max N` in titer.conf, then `titerctl reload` |

@@ -12,7 +12,7 @@ The redirect is network address translation (`redirect`): the server sees the ro
 
 ## Diagram
 
-![On a router, a client's TCP connection to port 80 or 443 arrives on eth1, the nat prerouting chain of the table inet titer redirects it to titer's port 8443, titer reads the original destination and connects there, and the router masquerades towards the internet; on the titer machine itself, the nat output chain redirects the machine's own connections to titer's port 8444 except those of the user titer, so titer's own connections leave directly](../img/transparent-router.svg)
+![On a router, a client's TCP connection to port 80 or 443 arrives on eth1, the nat prerouting chain of the table inet titer redirects it to titer's port 299, titer reads the original destination and connects there, and the router masquerades towards the internet; on the titer machine itself, the nat output chain redirects the machine's own connections to titer's port 298 except those of the user titer, so titer's own connections leave directly](../img/transparent-router.svg)
 
 ![A router redirects the client's TCP connection to titer, which connects to the original destination](../img/mode-transparent.svg)
 
@@ -21,7 +21,7 @@ The redirect is network address translation (`redirect`): the server sees the ro
 - Linux with nftables (`nft`; every current distribution); the titer machine is the clients' router (their default gateway) for the router part.
 - titer with its service (chapter 2), built with the feature firewall (`titer -V`; every package and the default build have it). Transparent listeners need no capability beyond the unit's; the firewall is loaded by `titer system apply`, which the packaged unit runs as root before titer starts (`ExecStartPre=+`).
 - The router's NAT towards the internet as before (unchanged).
-- On OpenBSD the redirect is a pf `divert-to` rule that titer does not load itself (no feature firewall there): docs/INSTALL.md, section "OpenBSD", has the listener and the pf.conf line; the rest of this chapter is about Linux.
+- On OpenBSD the redirect is a pf `divert-to` rule. With `firewall yes`, `titer system apply` loads it into the pf anchor `titer` (pf.conf calls the anchor with the one line `anchor "titer"`; titer never edits pf.conf); the listener is then on an address of this machine, one of the LAN's (divert-to reaches the socket bound to the address the rule names: a listener on any address or on a loopback address is refused). Without `firewall` the rule is written by hand: docs/INSTALL.md, section "OpenBSD", has the listener and the pf.conf line. The rest of this chapter is about Linux.
 
 ## Files
 
@@ -38,10 +38,10 @@ listener local,local6 proto http   -> deny
 EOF
 cat > /etc/titer/titer.conf <<'EOF'
 # transparent proxy for the LAN behind eth1, and for this machine's own connections
-listen 0.0.0.0:8443 transparent name=lan
-listen [::]:8443 transparent name=lan6
-listen 127.0.0.1:8444 transparent name=local
-listen [::1]:8444 transparent name=local6
+listen 0.0.0.0:299 transparent name=lan
+listen [::]:299 transparent name=lan6
+listen 127.0.0.1:298 transparent name=local
+listen [::1]:298 transparent name=local6
 firewall yes
 firewall_interfaces eth1
 forwarding yes
@@ -64,18 +64,18 @@ titer: configuration /etc/titer/titer.conf is valid: 4 listener(s), 3 rule(s) fr
    1. nftables table inet titer (titer /etc/titer/titer.conf, this boot)
 ```
 
-`firewall yes` has the service load the redirects into the nftables table `inet titer` before titer starts and remove them when the service stops (`systemctl stop`, `disable --now`, the removal of the package), so that traffic goes directly again while the service is stopped. A restart keeps them (`systemctl restart`, a crash that systemd answers with a new start, the binary handover of a package upgrade): no connection passes outside titer in the gap, and the LAN's web connections fail until titer is back. The table also has a chain `forward` for the connections that bypass titer: a forwarded TCP connection of `firewall_interfaces` to `firewall_ports` that was not redirected gets a reset, client and server alike, at its next packet (UDP to `firewall_quic_ports` an ICMP port unreachable, with chapter 7's quic listener). Such a connection was opened while the table was missing; nat sees only a connection's first packet, so connection tracking would forward it past titer for its whole life. A redirected connection is delivered to titer and never forwarded, so nothing titer handles is touched, nor the router's own traffic, other ports or other interfaces. The listeners on the LAN's addresses take the connections that arrive on `firewall_interfaces` (nat `prerouting`), those on a loopback address this machine's own programs' (nat `output`), except the connections of the user titer runs as: titer's own connections to the servers must not come back to it. A router that only serves its LAN leaves the loopback listeners out; a desktop that only filters itself has only those and needs no `firewall_interfaces` and no forwarding. Each change is recorded in the journal /var/lib/titer/changes.json with what was there before (`titerctl changes`; forwarding is listed as `sysctl net.ipv4.ip_forward 0 -> 1` when titer turned it on, and not at all when it was on already, as on this router); `titerctl undo` and the removal of the package take everything back (chapter 15). titer writes into no other table: a firewall of the machine's own (firewalld, a script) stays as it is. Root loads it only from a titer.conf of root's in a directory of root's, both not writable by others, below directories that are all root's and not writable by others (/ and /etc for /etc/titer): a titer.conf that titer's user owns and that says `firewall yes` stops the start. Root follows no link on the way to titer.conf in a directory others may write, opens nothing but a regular file, and in a directory it may not trust reads only a file of that directory's owner with one name.
+`firewall yes` has the service load the redirects into the nftables table `inet titer` before titer starts and remove them when the service stops (`systemctl stop`, `disable --now`, the removal of the package), so that traffic goes directly again while the service is stopped. A restart keeps them (`systemctl restart`, a crash that systemd answers with a new start, the binary handover of a package upgrade): no connection passes outside titer in the gap, and the LAN's web connections fail until titer is back. The table also has a chain `forward` for the connections that bypass titer: a forwarded TCP connection of `firewall_interfaces` to `firewall_ports` that was not redirected gets a reset, client and server alike, at its next packet (UDP to `firewall_quic_ports` an ICMP port unreachable, with chapter 7's quic listener). Such a connection was opened while the table was missing; nat sees only a connection's first packet, so connection tracking would forward it past titer for its whole life. A redirected connection is delivered to titer and never forwarded, so nothing titer handles is touched, nor the router's own traffic, other ports or other interfaces. The listeners on the LAN's addresses take the connections that arrive on `firewall_interfaces` (nat `prerouting`), those on a loopback address this machine's own programs' (nat `output`), except the connections of the user titer runs as: titer's own connections to the servers must not come back to it. A router that only serves its LAN leaves the loopback listeners out; a desktop that only filters itself has only those and needs no `firewall_interfaces` and no forwarding. Each change is recorded in the journal /var/lib/titer-system/changes.json with what was there before (`titerctl changes`; forwarding is listed as `sysctl net.ipv4.ip_forward 0 -> 1` when titer turned it on, and not at all when it was on already, as on this router); `titerctl undo` and the removal of the package take everything back (chapter 15). titer writes into no other table: a firewall of the machine's own (firewalld, a script) stays as it is. Root loads it only from a titer.conf of root's in a directory of root's, both not writable by others, below directories that are all root's and not writable by others (/ and /etc for /etc/titer): a titer.conf that titer's user owns and that says `firewall yes` stops the start. Root follows no link on the way to titer.conf in a directory others may write, opens nothing but a regular file, and in a directory it may not trust reads only a file of that directory's owner with one name.
 
 | Value | Meaning | Here |
 |---|---|---|
 | `eth1` | the router's interface towards the clients (`ip -br addr`); `wlan*` names a prefix, `any` every interface | |
 | `firewall_ports 80 443` | the ports taken (the default); other TCP (mail, SSH) passes as before. A port of another TLS protocol (993, 8443) may be added: titer decides it by its SNI | |
-| `:8443`, `:8444` | titer's ports for the LAN and for this machine | |
+| `:299`, `:298` | titer's ports for the LAN and for this machine: ports below 1024, which only root and the service (CAP_NET_BIND_SERVICE) may bind, so no other local user takes the redirected connections while titer is down; `titer -t` warns about a port of 1024 or above, which the next release refuses | |
 | `forwarding yes` | IPv4 and IPv6 forwarding for the clients (`ipv4` for one family); the value before is recorded and restored by `titerctl undo` | |
 | `max_connections_per_client 512` | one client cannot take every place (default: no limit per client; `max_connections` 65536 in all) | |
 | `hello_timeout 5s` | how long titer waits for the first bytes; a protocol where the server speaks first (SSH, SMTP on 80) is then decided without a name | |
 
-The redirects leave alone the connections to the router's own addresses (a web interface, titer's admin endpoint) and, from this machine, those to itself (`oifname != "lo"`). `0.0.0.0:8443` and `[::]:8443` are separate IPv4 and IPv6 sockets; `*:8443` would be one socket for both. A router usually also does NAT for the clients (`masquerade` on the internet interface); that stays as it is: titer's own connections leave from the router's address like any other.
+The redirects leave alone the connections to the router's own addresses (a web interface, titer's admin endpoint) and, from this machine, those to itself (`oifname != "lo"`). `0.0.0.0:299` and `[::]:299` are separate IPv4 and IPv6 sockets; `*:299` would be one socket for both. A router usually also does NAT for the clients (`masquerade` on the internet interface); that stays as it is: titer's own connections leave from the router's address like any other.
 
 **The ruleset alone**, for a router whose firewall is managed otherwise (firewalld, a script of its own), with `firewall no`: `titer system show -c /etc/titer/titer.conf` prints the commands and the ruleset that `firewall yes` would load, without changing anything. The redirect itself is one rule, loaded with `nft -f titer.nft` (`iifname "lan0"` before `tcp dport` limits it to one interface):
 
@@ -83,7 +83,7 @@ The redirects leave alone the connections to the router's own addresses (a web i
 table inet titer {
   chain prerouting {
     type nat hook prerouting priority dstnat;
-    tcp dport { 80, 443 } redirect to :8443
+    tcp dport { 80, 443 } redirect to :299
   }
 }
 ```
@@ -91,8 +91,8 @@ table inet titer {
 (The integration test of transparent listeners loads exactly this block, tests/integ/test_transparent.py.) With iptables instead of nftables, the same two redirects (Checks runs them), and the same with ip6tables:
 
 ```sh
-iptables -t nat -A PREROUTING -i eth1 -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 8443
-iptables -t nat -A OUTPUT ! -o lo -p tcp -m owner ! --uid-owner titer -m multiport --dports 80,443 -j REDIRECT --to-ports 8444
+iptables -t nat -A PREROUTING -i eth1 -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 299
+iptables -t nat -A OUTPUT ! -o lo -p tcp -m owner ! --uid-owner titer -m multiport --dports 80,443 -j REDIRECT --to-ports 298
 ```
 
 Traffic that the router itself originates must never reach titer's LAN listener: titer's own connections would loop. titer detects that case and refuses such a connection (`loop` in the access log, and the warning `refusing a connection to ...: that is titer itself, it would loop`). A destination is titer's own when it is one of the machine's addresses; with `net.ipv4.ip_nonlocal_bind=1` (or the IPv6 one) an address counts as the machine's when it is loopback or the route to it uses it as its source.
@@ -249,15 +249,15 @@ ct status dnat accept
 2
 ```
 
-Each apply that loads the table (the start, a reload, a change that widens the guard) also takes the connections the guard rejects out of connection tracking (ctnetlink): a flowtable (OpenWrt's `flow_offloading`, any `flow add @ft` rule) switches an offloaded connection past the forward chain, so the guard alone would never see it. Only forwarded connections to the redirected ports whose client the router reaches through `firewall_interfaces` (a route lookup, so a client behind another router counts too) are deleted, none of DNAT, none of the router's own and none that titer holds a socket for (TPROXY); `titer system apply` prints how many, and warns of any that stay.
+Each apply that loads the table (the start, a reload, a change that widens the guard) also takes the connections the guard rejects out of connection tracking (ctnetlink): a flowtable (OpenWrt's `flow_offloading`, any `flow add @ft` rule) switches an offloaded connection past the forward chain, so the guard alone would never see it. Only forwarded connections to the redirected ports whose client the router reaches through `firewall_interfaces` (a route lookup, so a client behind another router counts too) are deleted, none of DNAT, none of the router's own and none that titer holds a socket for (TPROXY); `titer system apply` prints how many, and warns of any that stay. On a kernel without the socket lookup of UDP (`CONFIG_INET_UDP_DIAG` not set, as in some distributions) or of TCP, no entry of that protocol is recognised as titer's own, and each one the guard covers is deleted: it is only tracked anew.
 
 The iptables form of the redirects, for a machine whose firewall is iptables, with `firewall no` in place of the nftables table: a client's HTTPS and the machine's own reach titer as before (the counters of the two rules count one packet each):
 
 ```sh lab router
 sed -i 's/^firewall yes$/firewall no/' /etc/titer/titer.conf
 systemctl restart titer
-iptables -t nat -A PREROUTING -i eth1 -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 8443
-iptables -t nat -A OUTPUT ! -o lo -p tcp -m owner ! --uid-owner titer -m multiport --dports 80,443 -j REDIRECT --to-ports 8444
+iptables -t nat -A PREROUTING -i eth1 -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 299
+iptables -t nat -A OUTPUT ! -o lo -p tcp -m owner ! --uid-owner titer -m multiport --dports 80,443 -j REDIRECT --to-ports 298
 ```
 
 ```sh lab local
@@ -281,8 +281,8 @@ sed -i 's/^firewall no$/firewall yes/' /etc/titer/titer.conf
 systemctl restart titer
 ```
 ```
-1 8443
-1 8444
+1 299
+1 298
 ```
 
 ## Logs and Grafana
@@ -290,7 +290,7 @@ systemctl restart titer
 The access-log lines are those of chapter 3; the listener's name tells the LAN's connections from the machine's own, and the destination is the address the client wanted. A client that connects to titer's port directly (not redirected) is refused as a loop: titer reads its request (the line has the host and the protocol, and the rule that held), then does not connect to itself, and answers the plain HTTP request with 502 and the error page:
 
 ```sh lab client
-curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.1:8443/ || true
+curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.1:299/ || true
 ```
 ```
 502
@@ -301,8 +301,8 @@ grep ' loop ' /var/log/titer/access.log | awk '{ print $2, $4, $5, $6, $7, $8 }'
 journalctl -u titer | grep -o 'refusing a connection to [0-9.:]*: that is titer itself, it would loop' | sort -u
 ```
 ```
-lan 192.168.1.1:8443 192.168.1.1 http rule=3 loop
-refusing a connection to 192.168.1.1:8443: that is titer itself, it would loop
+lan 192.168.1.1:299 192.168.1.1 http rule=3 loop
+refusing a connection to 192.168.1.1:299: that is titer itself, it would loop
 ```
 
 | Metric | Shows |
@@ -323,6 +323,7 @@ A rising `rate(titer_connections_refused_total{reason="loop"}[5m]) > 0` after a 
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `titer -t` or the start log: `warning: listener lan (transparent 0.0.0.0:8443): the firewall sends connections to port 8443, which any local user may bind while titer is not running` | a listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above: while titer is down (stopped by hand, crashed, a start that failed with the rules loaded) any local user can bind that port and receive the LAN's redirected connections | a port below 1024 for the listener (`listen 0.0.0.0:299 transparent`, `listen 0.0.0.0:299 quic`), then `systemctl restart titer` (the apply before the start loads the redirect to the new port); deprecated in 1.0.0-63, refused from the next release |
 | the clients get no answer at all | the router does not forward, or `firewall_interfaces` is not the clients' interface | `forwarding yes`; `sysctl net.ipv4.ip_forward` (1); `ip -br addr`; `titerctl changes` |
 | sites load, but nothing in the access log | the redirect is not loaded: `firewall yes` missing, a titer started without its service, or a titer built without the feature firewall | `titerctl changes`; `nft list table inet titer`; `titer -V`; titer's log warns `firewall yes, but titer system apply has not loaded the table inet titer` |
 | the service does not start: `titer system apply` failed | nft is missing, or a policy rule or route of another program is in the way (chapter 7) | `journalctl -u titer`; `titer system show -c /etc/titer/titer.conf` |
@@ -353,7 +354,7 @@ titerctl undo
 titerctl changes
 ```
 ```
-no system changes recorded (/var/lib/titer/changes.json)
+no system changes recorded (/var/lib/titer-system/changes.json)
 ```
 
 The removal of the package does the same (chapter 15).

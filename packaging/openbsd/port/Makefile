@@ -23,7 +23,7 @@ WANTLIB +=		c pthread
 USE_GMAKE =		Yes
 MAKE_FLAGS =		CC="${CC}" CFLAGS="${CFLAGS}" PREFIX="${PREFIX}" \
 			MANDIR="${PREFIX}/man" SYSCONFDIR="${SYSCONFDIR}"
-ALL_TARGET =		titer
+ALL_TARGET =		titer titer-supervise titer-opener
 
 TEST_DEPENDS =		shells/bash \
 			lang/python/3
@@ -31,8 +31,11 @@ TEST_TARGET =		test-only
 
 do-install:
 	${INSTALL_PROGRAM} ${WRKSRC}/titer ${PREFIX}/sbin/titer
+	${INSTALL_PROGRAM} ${WRKSRC}/titer-supervise ${PREFIX}/sbin/titer-supervise
+	${INSTALL_PROGRAM_DIR} ${PREFIX}/libexec/titer
+	${INSTALL_PROGRAM} ${WRKSRC}/titer-opener ${PREFIX}/libexec/titer/titer-opener
 	ln -sf titer ${PREFIX}/sbin/titerctl
-	${INSTALL_MAN} ${WRKSRC}/man/titer.8 ${WRKSRC}/man/titerctl.8 ${PREFIX}/man/man8/
+	${INSTALL_MAN} ${WRKSRC}/man/titer.8 ${WRKSRC}/man/titerctl.8 ${WRKSRC}/man/titer-opener.8 ${PREFIX}/man/man8/
 	${INSTALL_MAN} ${WRKSRC}/man/titer.conf.5 ${PREFIX}/man/man5/
 	${INSTALL_DATA_DIR} ${PREFIX}/share/examples/titer
 	sed -e 's,/run/titer/,/var/run/titer/,g' ${WRKSRC}/packaging/etc/titer.conf \
@@ -40,5 +43,6 @@ do-install:
 	printf '\n# the user titer switches to once its listeners are open\nuser _titer\n# its own messages (rc.d puts it in the background)\nerror_log syslog\n' \
 		>> ${PREFIX}/share/examples/titer/titer.conf
 	${INSTALL_DATA} ${WRKSRC}/packaging/etc/rules.conf ${PREFIX}/share/examples/titer/
+	${INSTALL_DATA} ${WRKSRC}/packaging/openbsd/newsyslog.conf ${PREFIX}/share/examples/titer/
 
 .include <bsd.port.mk>

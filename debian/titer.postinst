@@ -13,9 +13,26 @@ if [ "$1" = configure ]; then
                 --shell /usr/sbin/nologin --gecos "titer proxy" titer > /dev/null
         fi
     fi
+    # the state directory (StateDirectory=titer) as the unit's user's, as the rpm has it: a titer system record before
+    # the first start made it root's, and systemd then gave everything in it to titer at the start, the journal
+    # included, which titer system apply refuses as not root's; only the directory itself is given,
+    # never what is in it
+    if [ ! -e /var/lib/titer ] && [ ! -L /var/lib/titer ]; then
+        install -d -o titer -g titer -m 0750 /var/lib/titer
+    elif [ -d /var/lib/titer ] && [ ! -L /var/lib/titer ] && [ "$(stat -c %u /var/lib/titer)" = 0 ]; then
+        chown titer:titer /var/lib/titer && chmod 0750 /var/lib/titer
+    fi
 fi
 
 #DEBHELPER#
+
+# the unit files this package unpacked loaded before any unit is started, restarted or compared below:
+# dh_installsystemd reloads systemd only in the snippets of a start, and every unit here is installed --no-start, so
+# a start or restart before this reload ran the unit definitions loaded before the upgrade, and systemctl warned that
+# the unit file "changed on disk"; without systemd (a container, a chroot) or into another root, nothing
+if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload > /dev/null 2>&1 || true
+fi
 
 # an upgrade replaces the running binary without dropping connections; the new process takes over within
 # 20 s (its MainPID), or refuses (it logs why and the old one goes on): the refusal is shown here, since apt
@@ -106,10 +123,7 @@ titer_update() {
     titer_upgrade "$1"
     titer_reapply "$1"
 }
-# the unit files of this version loaded (the snippet above does it too): the comparison reads their paths
-if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
-    systemctl daemon-reload 2> /dev/null || true
-fi
+# the unit files of this version are loaded by the reload after #DEBHELPER#: the comparison reads their paths
 if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ] \
         && systemctl is-active -q titer.service 2> /dev/null; then
     titer_update titer.service
@@ -127,7 +141,6 @@ fi
 # (Restart=always), as after a switch to a titer built with fewer features than its titer.conf needs
 if { [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; } \
         && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] && ! systemctl is-active -q titer.service 2> /dev/null; then
-    systemctl --system daemon-reload > /dev/null 2>&1 || true
     if ! systemctl is-enabled -q titer.service 2> /dev/null || titer_check titer.service; then
         deb-systemd-invoke start titer.service > /dev/null || true
     else

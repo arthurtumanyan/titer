@@ -5,11 +5,11 @@
  * destination in full, and removing a flow must leave the others findable. Also the address
  * helpers, the access-log line and the recognition of another QUIC connection on a relayed
  * flow (the client Initial of RFC 9001 A.2 as golden file). Also, with a clock the test sets: the
- * connection IDs and limits of a server's Retry and of the datagrams held before a decision, the
- * facts read from a hello (a name of the largest size), the per-client hello count, the limits
- * changed by a reload, the poll time-out and the time-outs of flows, the end of the thread's
- * loop and a titerctl request it does not answer in time. The relay itself is tested end to end
- * by tests/integ/test_quic.py.
+ * connection IDs and limits of a server's Retry and of the datagrams held before a decision (an
+ * Initial of another connection among them dropped at the decision), the facts read from a hello
+ * (a name of the largest size), the per-client hello count, the limits changed by a reload, the
+ * poll time-out and the time-outs of flows, the end of the thread's loop and a titerctl request it
+ * does not answer in time. The relay itself is tested end to end by tests/integ/test_quic.py.
  */
 #define QUIC_BUCKETS 1
 /* time.h first: on 32-bit musl it renames clock_gettime to __clock_gettime64 by an asm label, which
@@ -21,9 +21,12 @@ static int t_clock_gettime(clockid_t id, struct timespec *ts);
 #undef clock_gettime
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
 #include "metrics.h"
 #include "t.h"
 #include "util.h"
+#include "vendor/gcm.h"
 
 static uint64_t t_mono;                 /* ms; 0: the real clock */
 
@@ -65,9 +68,9 @@ static void table(void)
     struct sockaddr_storage p1 = v4("10.1.0.2", 5000), p1b = v4("10.1.0.2", 5001), p2 = v4("10.1.0.3", 5000),
                             o1 = v4("10.2.0.2", 443), o2 = v4("10.2.0.3", 443), o1b = v4("10.2.0.2", 444),
                             q1 = v6("fd01::2", 5000), q2 = v6("fd02::2", 443);
-    flow *a = flow_new(0, &p1, &o1), *b = flow_new(0, &p2, &o1), *c = flow_new(0, &p1, &o2),
-         *d = flow_new(1, &p1, &o1), *e = flow_new(0, &p1b, &o1), *f = flow_new(0, &p1, &o1b),
-         *g = flow_new(0, &q1, &q2);
+    flow *a = flow_new(0, &p1, &o1, &o1), *b = flow_new(0, &p2, &o1, &o1), *c = flow_new(0, &p1, &o2, &o2),
+         *d = flow_new(1, &p1, &o1, &o1), *e = flow_new(0, &p1b, &o1, &o1), *f = flow_new(0, &p1, &o1b, &o1b),
+         *g = flow_new(0, &q1, &q2, &q2);
     CHECK(a && b && c && d && e && f && g);
     CHECK_EQ(g_nflows, 7);
     CHECK_EQ(g_npending, 7);
@@ -107,14 +110,14 @@ static void table(void)
     /* at most QUIC_PENDING flows wait for a hello */
     for (int i = 0; i < QUIC_PENDING; i++) {
         struct sockaddr_storage p = v4("10.1.0.2", (uint16_t)(10000 + i));
-        CHECK(flow_new(0, &p, &o1) != NULL);
+        CHECK(flow_new(0, &p, &o1, &o1) != NULL);
     }
     struct sockaddr_storage p = v4("10.1.0.2", 20000);
-    CHECK(flow_new(0, &p, &o1) == NULL);
+    CHECK(flow_new(0, &p, &o1, &o1) == NULL);
     CHECK_EQ(g_nflows, QUIC_PENDING);
     hello_end(g_flows);                         /* decided: no longer waiting, so room for one */
-    CHECK(flow_new(0, &p, &o1) != NULL);
-    CHECK(flow_new(0, &p1, &o1) == NULL);
+    CHECK(flow_new(0, &p, &o1, &o1) != NULL);
+    CHECK(flow_new(0, &p1, &o1, &o1) == NULL);
     while (g_flows)
         flow_free(g_flows, NULL);
     free_dead();
@@ -144,7 +147,7 @@ static void addresses(void)
 static void records(void)
 {
     struct sockaddr_storage p = v4("10.1.0.2", 5000), o = v4("10.2.0.2", 443), u = v4("10.2.0.3", 443);
-    flow *f = flow_new(0, &p, &o);
+    flow *f = flow_new(0, &p, &o, &o);
     CHECK(f != NULL);
     char line[1024];
     str_copy(f->host, "a.example");
@@ -174,6 +177,37 @@ static void records(void)
     free_dead();
 }
 
+/* A protected v1 client Initial under dcid (8 bytes) with a CRYPTO frame of a hello's first bytes
+ * and no padding: a datagram well below 1200 bytes that authenticates under its own keys. */
+static size_t small_initial(uint8_t *out, const uint8_t *dcid)
+{
+    static quic_hello_state ks;
+    static const uint8_t fr[] = { 0x06, 0x00, 0x10, 0x01, 0x00, 0x00, 0xed, 0x03, 0x03, 0xeb, 0xf8,
+                                  0xfa, 0x56, 0xf1, 0x29, 0x39, 0xb9, 0x58, 0x4a, 0x38 };
+    quic_initial_keys(&ks, QUIC_V1, dcid, 8);
+    size_t k = 0;
+    out[k++] = 0xc0;                                    /* Initial, packet number of 1 byte */
+    out[k++] = 0; out[k++] = 0; out[k++] = 0; out[k++] = 1;
+    out[k++] = 8;
+    memcpy(out + k, dcid, 8);
+    k += 8;
+    out[k++] = 0;                                       /* no SCID, no token */
+    out[k++] = 0;
+    out[k++] = 0x40;                                    /* Length: packet number, frames, tag */
+    out[k++] = (uint8_t)(1 + sizeof fr + 16);
+    size_t pn_off = k;
+    out[k++] = 0;                                       /* packet number 0 */
+    aes128_gcm_seal(&ks.key, ks.iv, out, k, fr, sizeof fr, out + k, out + k + sizeof fr);
+    k += sizeof fr + 16;
+    uint8_t mask[16];
+    aes128_encrypt(&ks.hp, out + pn_off + 4, mask);
+    out[0] ^= mask[0] & 0x0f;
+    out[pn_off] ^= mask[1];
+    return k;
+}
+
+static size_t long_head(uint8_t *p, uint8_t first, const uint8_t *cid, uint8_t n);
+
 static void other_connection(void)
 {
     /* proves: F-QUIC-RELAY */
@@ -191,7 +225,11 @@ static void other_connection(void)
     CHECK(new_connection(&f, d, n));                   /* a flow decided as plain UDP: any QUIC Initial */
     f.dcid_len = 8;
     memcpy(f.dcid, rfc_dcid, 8);
+    f.version = QUIC_V1;
     CHECK(!new_connection(&f, d, n));                  /* the connection decided on */
+    f.version = QUIC_V2;
+    CHECK(new_connection(&f, d, n));                   /* its DCID in another version: another connection */
+    f.version = QUIC_V1;
     memset(f.dcid, 0x11, 8);
     CHECK(new_connection(&f, d, n));                   /* a client Initial under its own keys */
     f.dcid_len = 9;
@@ -210,6 +248,114 @@ static void other_connection(void)
     memcpy(bad, d, n);
     bad[0] = 0x40;                                     /* short header */
     CHECK(!new_connection(&f, bad, n));
+    /* the Initial in a version not read here (draft-29, gQUIC Q050): on a flow decided as QUIC,
+     * another connection under any DCID, the decided one included; a flow decided as plain UDP
+     * keeps relaying what it cannot read */
+    static const uint8_t odd[2][4] = { { 0xff, 0x00, 0x00, 0x1d }, { 'Q', '0', '5', '0' } };
+    for (int i = 0; i < 2; i++) {
+        memcpy(bad, d, n);
+        memcpy(bad + 1, odd[i], 4);
+        memset(f.dcid, 0x11, 8);
+        CHECK(new_connection(&f, bad, n));             /* under another DCID */
+        memcpy(f.dcid, rfc_dcid, 8);
+        CHECK(new_connection(&f, bad, n));             /* under the DCID decided on */
+        f.dcid_len = 0;
+        CHECK(!new_connection(&f, bad, n));            /* plain UDP */
+        f.dcid_len = 8;
+    }
+    memset(f.dcid, 0x11, 8);
+    /* an Initial of another connection that authenticates in a datagram below 1200 bytes: a
+     * conforming server discards it (RFC 9000 section 14.1), another one would read it; dropped */
+    static const uint8_t ocid[8] = { 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58 };
+    size_t sn = small_initial(bad, ocid);
+    CHECK(sn < 100 && new_connection(&f, bad, sn));
+    bad[sn - 1] ^= 1;
+    CHECK(!new_connection(&f, bad, sn));               /* not authenticated: a later packet */
+    bad[sn - 1] ^= 1;
+    memcpy(f.dcid, ocid, 8);
+    CHECK(!new_connection(&f, bad, sn));               /* the connection decided on */
+    memset(f.dcid, 0x11, 8);
+    /* packets coalesced behind a v1 packet of the connection decided on (a Handshake packet of
+     * 4 bytes under its DCID): another one of the same version and DCID goes on; an Initial in
+     * draft-29 or Q050, or a v1 Initial under another DCID, is another connection */
+    static uint8_t co[4096];
+    size_t hl = long_head(co, 0xe0, f.dcid, 8);
+    co[hl++] = 0;                                      /* no SCID */
+    co[hl++] = 4;                                      /* Length */
+    memset(co + hl, 0x5a, 4);
+    hl += 4;
+    memcpy(co + hl, co, hl);                           /* the same packet again: one connection */
+    CHECK(!new_connection(&f, co, 2 * hl));
+    memcpy(co + hl, d, n);                             /* the golden v1 Initial, DCID 8394c8f0..: */
+    CHECK(new_connection(&f, co, hl + n));             /* another DCID */
+    for (int i = 0; i < 2; i++) {
+        memcpy(co + hl + 1, odd[i], 4);
+        memcpy(co + hl + 6, f.dcid, 8);                /* in draft-29 / Q050, also under its DCID */
+        CHECK(new_connection(&f, co, hl + n));
+    }
+    memcpy(co + hl, co, hl);
+    co[2 * hl] = 0x40;                                 /* a short header after it: not walked */
+    CHECK(!new_connection(&f, co, 2 * hl + 20));
+    /* a flow decided on a v2 hello, then a server's Retry: the hello read under the Retry's
+     * connection ID (here a v1 one) is the connection decided on, in its own version */
+    int sp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+    flow *r = calloc(1, sizeof *r);
+    r->sfd = sp[0];
+    r->state = F_RELAY;
+    r->peer = v4("10.1.0.2", 5000);
+    r->held_tail = &r->held;
+    r->dcid_len = 8;
+    memset(r->dcid, 0x11, 8);
+    r->version = QUIC_V2;
+    r->rqs = malloc(sizeof *r->rqs);
+    quic_hello_init(r->rqs);
+    r->rdcid_len = 8;
+    memcpy(r->rdcid, rfc_dcid, 8);
+    str_copy(r->host, "example.com");
+    from_client(r, d, n);
+    CHECK(!r->rqs && r->up == n && r->dcid_len == 8 && !memcmp(r->dcid, rfc_dcid, 8) && r->version == QUIC_V1);
+    CHECK(!new_connection(r, d, n));
+    static uint8_t got[2048];
+    CHECK(recv(sp[1], got, sizeof got, MSG_DONTWAIT) == (ssize_t)n && recv(sp[1], got, sizeof got, MSG_DONTWAIT) < 0);
+    /* a v1 hello under the Retry's connection ID, and before it an Initial under the same ID in
+     * v2 (with a hello of its own) that the v1 reader skips and holds: at the decision the v2 one
+     * is another connection, dropped; the v1 one goes on */
+    static uint8_t d2[2048];
+    fp = fopen("tests/golden/quic-v2-rfc9369.bin", "rb");
+    CHECK(fp != NULL);
+    size_t n2 = fp ? fread(d2, 1, sizeof d2, fp) : 0;
+    if (fp)
+        fclose(fp);
+    CHECK(n2 >= QUIC_MIN_DGRAM && d2[5] == 8 && !memcmp(d2 + 6, rfc_dcid, 8));
+    memset(r, 0, sizeof *r);
+    r->sfd = sp[0];
+    r->state = F_RELAY;
+    r->peer = v4("10.1.0.2", 5000);
+    r->held_tail = &r->held;
+    r->dcid_len = 8;
+    memset(r->dcid, 0x11, 8);
+    r->version = QUIC_V1;
+    r->rqs = malloc(sizeof *r->rqs);
+    quic_hello_init(r->rqs);
+    quic_initial_keys(r->rqs, QUIC_V1, rfc_dcid, 8);   /* a v1 Initial under that ID was read before */
+    r->rqs->version = QUIC_V1;
+    r->rdcid_len = 8;
+    memcpy(r->rdcid, rfc_dcid, 8);
+    str_copy(r->host, "example.com");
+    from_client(r, d2, n2);
+    CHECK(r->rqs && r->n_held == 1);                   /* skipped by the v1 reader, held */
+    memcpy(bad, d, n);
+    memcpy(bad + 1, odd[0], 4);                        /* the same in draft-29: unread, held, */
+    from_client(r, bad, n);                            /* then another connection, dropped */
+    CHECK(r->rqs && r->n_held == 2);
+    from_client(r, d, n);
+    CHECK(!r->rqs && r->up == 2 * n + n2 && r->version == QUIC_V1);
+    ssize_t g1 = recv(sp[1], got, sizeof got, MSG_DONTWAIT), g2 = recv(sp[1], got, sizeof got, MSG_DONTWAIT);
+    CHECK(g1 == (ssize_t)n && g2 < 0);                 /* the v1 hello alone reached the server */
+    close(sp[0]);
+    close(sp[1]);
+    free(r);
 }
 
 /* a long header up to the DCID: v1, the DCID of n bytes */
@@ -341,6 +487,125 @@ static void holds(void)
     free(f);
 }
 
+/* The datagrams held until a flow is decided go to the server as they would after the decision:
+ * a client Initial of another connection among them (sent while the hello was read, or during a
+ * lookup) is dropped, the rest is sent in order. */
+
+/* a datagram of the non-blocking socket fd, waited for up to ms: FreeBSD and OpenBSD deliver loopback UDP through a
+ * queue of the kernel (netisr), not within the sender's call as Linux does; -1 when none came */
+static ssize_t recv_wait(int fd, void *b, size_t n, int ms)
+{
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    return poll(&pf, 1, ms) == 1 ? recv(fd, b, n, 0) : -1;
+}
+static void decision(void)
+{
+    /* proves: F-QUIC-RELAY */
+    static uint8_t other[2048];
+    FILE *fp = fopen("tests/golden/quic-v1-rfc9001.bin", "rb");
+    CHECK(fp != NULL);
+    if (!fp)
+        return;
+    size_t on = fread(other, 1, sizeof other, fp);     /* an Initial under its own DCID 8394c8f0.. */
+    fclose(fp);
+    static const uint8_t cid[8] = { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11 };
+    uint8_t same[64] = { 0 }, shorth[40] = { 0x40 };
+    long_head(same, 0xe0, cid, 8);                      /* a packet of the connection decided on */
+    listener_cfg l1 = cfg.listeners[1];
+    cfg.listeners[1].addr = v4("127.0.0.1", 4433);
+    g_nls = 1;
+    g_ls[0] = (lsock){ .kind = K_LISTEN, .fd = -1, .li = 1 };
+    g_ep = evq_open();                                  /* epoll on Linux, kqueue on the BSDs */
+    int srv = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_storage sa = v4("127.0.0.1", 0), p = v4("127.0.0.1", 5000), o = v4("127.0.0.1", 4433);
+    socklen_t sl = sizeof sa;
+    CHECK(g_ep >= 0 && srv >= 0 && bind(srv, (struct sockaddr *)&sa, sizeof(struct sockaddr_in)) == 0 &&
+          getsockname(srv, (struct sockaddr *)&sa, &sl) == 0);
+    flow *f = flow_new(1, &p, &o, &o);                      /* sent to titer's own address: no TPROXY socket */
+    CHECK(f != NULL);
+    if (f) {
+        f->qs->version = QUIC_V1;
+        f->qs->dcid_len = 8;
+        memcpy(f->qs->dcid, cid, 8);
+        f->proto = P_QUIC;
+        f->dst = sa;
+        f->state = F_RESOLVE;                           /* waiting for a lookup: held unread */
+        from_client(f, same, sizeof same);
+        from_client(f, other, on);
+        from_client(f, shorth, sizeof shorth);
+        CHECK(f->n_held == 3 && f->up == 0);
+        decided(f, NULL);
+        uint8_t got[2048];
+        ssize_t n1 = recv_wait(srv, got, sizeof got, 1000), n2 = recv_wait(srv, got, sizeof got, 1000),
+                n3 = recv_wait(srv, got, sizeof got, 100);
+        CHECK(n1 == (ssize_t)sizeof same && n2 == (ssize_t)sizeof shorth && n3 < 0);
+        CHECK(f->state == F_RELAY && f->up == sizeof same + on + sizeof shorth && !f->n_held);
+        flow_free(f, NULL);
+        free_dead();
+    }
+    /* a held Initial that authenticates under the DCID and version decided on is the same connection: sent */
+    static const uint8_t ocid[8] = { 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    f = flow_new(1, &p, &o, &o);
+    CHECK(f != NULL);
+    if (f) {
+        f->qs->version = QUIC_V1;
+        f->qs->dcid_len = 8;
+        memcpy(f->qs->dcid, ocid, 8);
+        f->proto = P_QUIC;
+        f->dst = sa;
+        f->state = F_RESOLVE;
+        from_client(f, other, on);
+        decided(f, NULL);
+        uint8_t got[2048];
+        ssize_t n1 = recv_wait(srv, got, sizeof got, 1000);
+        CHECK(n1 == (ssize_t)on && memcmp(got, other, on) == 0 && f->state == F_RELAY && f->up == on);
+        flow_free(f, NULL);
+        free_dead();
+    }
+    /* held before the decision: the Initial in draft-29 and in gQUIC Q050, under the DCID decided
+     * on and under another one, is another connection (unread), dropped; the v1 one goes on */
+    f = flow_new(1, &p, &o, &o);
+    CHECK(f != NULL);
+    if (f) {
+        static uint8_t odd[4][2048];
+        for (int i = 0; i < 4; i++) {
+            memcpy(odd[i], other, on);
+            memcpy(odd[i] + 1, i & 1 ? "Q050" : "\xff\x00\x00\x1d", 4);
+            if (i >= 2)
+                odd[i][6] ^= 0x55;                      /* another DCID */
+        }
+        f->qs->version = QUIC_V1;
+        f->qs->dcid_len = 8;
+        memcpy(f->qs->dcid, ocid, 8);
+        f->proto = P_QUIC;
+        f->dst = sa;
+        f->state = F_RESOLVE;
+        static const uint8_t scid[8] = { 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58 };
+        uint8_t sm[128];
+        size_t sn = small_initial(sm, scid);            /* another connection, below 1200 bytes */
+        for (int i = 0; i < 4; i++)
+            from_client(f, odd[i], on);
+        from_client(f, sm, sn);
+        from_client(f, other, on);
+        CHECK(f->n_held == 6 && f->up == 0);
+        decided(f, NULL);
+        uint8_t got[2048];
+        ssize_t n1 = recv_wait(srv, got, sizeof got, 1000), n2 = recv_wait(srv, got + 1, sizeof got - 1, 100);
+        CHECK(n1 == (ssize_t)on && memcmp(got, other, on) == 0 && n2 < 0);
+        CHECK(f->state == F_RELAY && f->up == 5 * on + sn && !f->n_held);
+        from_client(f, sm, sn);                         /* after the decision: dropped as well */
+        CHECK(recv_wait(srv, got, sizeof got, 100) < 0 && f->up == 5 * on + 2 * sn);
+        flow_free(f, NULL);
+        free_dead();
+    }
+    close(srv);
+    close(g_ep);
+    g_ep = -1;
+    memset(g_ls, 0, sizeof g_ls);
+    g_nls = 0;
+    cfg.listeners[1] = l1;
+}
+
 static void facts(void)
 {
     /* proves: F-QUIC-RELAY */
@@ -405,7 +670,7 @@ static void listeners(void)
     g_nls = 2;
     g_ls[1] = (lsock){ .kind = K_LISTEN, .fd = 8, .li = 0 };
     int ep = g_ep;
-    g_ep = -1;                                          /* epoll_ctl fails: the flow is not watched */
+    g_ep = -1;                                          /* evq_add fails: the flow is not watched */
     CHECK(!ep_add(0, &g_ls[0]) && !strncmp(g_ep_why, "cannot watch the flow's sockets: ", 33));
     g_ep = ep;
     int *one = malloc(sizeof *one);
@@ -469,7 +734,7 @@ static void reload_limits(void)
     flow *f[6] = { 0 };
     for (int i = 0; i < 4; i++) {
         struct sockaddr_storage p = v4("10.1.0.7", (uint16_t)(1000 + i));
-        f[i] = flow_new(0, &p, &o);
+        f[i] = flow_new(0, &p, &o, &o);
     }
     CHECK(f[0] && f[1] && f[2] && !f[3]);               /* the third from one address: the new limit */
     for (int i = 0; i < 4; i++)
@@ -482,7 +747,7 @@ static void reload_limits(void)
     for (int i = 0; i < 5; i++) {
         snprintf(ip, sizeof ip, "10.1.0.%d", 20 + i);
         struct sockaddr_storage p = v4(ip, 1000);
-        f[i] = flow_new(0, &p, &o);
+        f[i] = flow_new(0, &p, &o, &o);
     }
     CHECK(f[0] && f[1] && f[2] && f[3] && f[4]);        /* 5 clients at once: more than the 4 before */
     CHECK_EQ(g_climit_cap, 6);                          /* the table sized for the new max_connections */
@@ -512,7 +777,7 @@ static void timeouts(void)
     char err[256];
     live_publish(live_new(&cfg, err, sizeof err));
     struct sockaddr_storage p = v4("10.1.0.8", 1000), o = v4("10.2.0.2", 443);
-    flow *f = flow_new(0, &p, &o);
+    flow *f = flow_new(0, &p, &o, &o);
     res_job *j = calloc(1, sizeof *j);
     CHECK(f && j);
     if (f && j) {
@@ -531,7 +796,7 @@ static void timeouts(void)
     char path[] = "/tmp/titer-quic-alog-XXXXXX";
     int fd = mkstemp(path);
     CHECK(fd >= 0 && access_log_open(path, err, sizeof err));
-    f = flow_new(0, &p, &o);
+    f = flow_new(0, &p, &o, &o);
     if (f)
         flow_free(f, "denied");
     free_dead();
@@ -582,16 +847,16 @@ static void answer(bool found)
 static void thread_end(void)
 {
     /* proves: F-QUIC-RELAY F-CTL */
-    g_ep = epoll_create1(EPOLL_CLOEXEC);
-    g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    g_ep = evq_open();
+    CHECK(evq_wake_open(g_wake) == 0);
     atomic_store(&g_stop, true);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, quic_main, NULL) == 0 && pthread_join(th, NULL) == 0);
     CHECK(atomic_load(&g_exited));                      /* the loop has ended: requests are refused */
     CHECK(!quic_kill(42));
     close(g_ep);
-    close(g_wake);
-    g_ep = g_wake = -1;
+    evq_wake_close(g_wake);
+    g_ep = -1;
     atomic_store(&g_stop, false);
     atomic_store(&g_exited, false);
     atomic_store(&g_alive, true);
@@ -618,6 +883,38 @@ static void thread_end(void)
     atomic_store(&g_exited, false);
 }
 
+/* a flow's socket, bound before it is connected to its client: a datagram of another client queued on it in
+ * between is not this client's and is dropped; the client's own is taken (security review C-1) */
+static void stray_datagram(void)
+{
+    int cs = socket(AF_INET, SOCK_DGRAM, 0), a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in lo = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t l = sizeof lo;
+    CHECK(cs >= 0 && a >= 0 && b >= 0);
+    CHECK(bind(cs, (struct sockaddr *)&lo, sizeof lo) == 0 && bind(a, (struct sockaddr *)&lo, sizeof lo) == 0 &&
+          bind(b, (struct sockaddr *)&lo, sizeof lo) == 0);
+    struct sockaddr_in to, pa;
+    CHECK(getsockname(cs, (struct sockaddr *)&to, &l) == 0);
+    l = sizeof pa;
+    CHECK(getsockname(a, (struct sockaddr *)&pa, &l) == 0);
+    flow f;
+    memset(&f, 0, sizeof f);
+    f.cfd = cs;
+    f.state = F_DROP;                       /* what the client sends is counted in up, nothing else */
+    memcpy(&f.peer, &pa, sizeof pa);
+    CHECK(sendto(b, "bbbbbbb", 7, 0, (struct sockaddr *)&to, sizeof to) == 7);
+    CHECK(sendto(a, "aaaa", 4, 0, (struct sockaddr *)&to, sizeof to) == 4);
+    struct pollfd pf = { cs, POLLIN, 0 };
+    CHECK(poll(&pf, 1, 1000) == 1);
+    usleep(50000);                          /* both queued */
+    fcntl(cs, F_SETFL, O_NONBLOCK);
+    client_read(&f);
+    CHECK(f.up == 4);                       /* the 7 bytes of the other source dropped */
+    close(cs);
+    close(a);
+    close(b);
+}
+
 int main(void)
 {
     config_defaults(&cfg);
@@ -631,6 +928,7 @@ int main(void)
     other_connection();
     retries();
     holds();
+    decision();
     facts();
     per_client();
     listeners();
@@ -638,5 +936,6 @@ int main(void)
     reload_limits();
     timeouts();
     thread_end();
+    stray_datagram();
     return T_DONE();
 }

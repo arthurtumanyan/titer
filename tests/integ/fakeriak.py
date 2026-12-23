@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
-"""A small Riak HTTP API for titer's tests: GET and PUT of objects at /buckets/B/keys/K and
+"""A small Riak HTTP API for titer's tests: GET, PUT and DELETE of objects at /buckets/B/keys/K and
 /types/T/buckets/B/keys/K, written from Riak KV's HTTP API documentation, independently of
 titer. GET answers 200 with an ETag and Content-Length, 304 Not Modified when If-None-Match
 equals the object's ETag, 404 for a missing object, and 300 Multiple Choices for an object
@@ -56,6 +56,11 @@ class H(http.server.BaseHTTPRequestHandler):
         with lock:
             objects[self.path] = (body, etag, self.headers.get("X-Test-Siblings") == "1")
         self.reply(204)
+
+    def do_DELETE(self):
+        with lock:
+            gone = objects.pop(self.path, None)
+        self.reply(204 if gone else 404, b"" if gone else b"not found\n")
 
 
 class S(socketserver.ThreadingMixIn, http.server.HTTPServer):

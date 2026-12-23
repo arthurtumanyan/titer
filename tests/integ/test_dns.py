@@ -38,7 +38,8 @@ if not shutil.which("dig"):
     sys.exit(77)
 work = tempfile.mkdtemp(prefix="titer-integ-", dir=os.environ.get("TITER_TEST_TMP") or None)
 atexit.register(shutil.rmtree, work, ignore_errors=True)
-ctypes.CDLL(None).prctl(36, 1)                  # PR_SET_CHILD_SUBREAPER: the titer of an upgrade comes back here
+if netlab.LINUX:
+    ctypes.CDLL(None).prctl(36, 1)              # PR_SET_CHILD_SUBREAPER: the titer of an upgrade comes back here
 passed = failed = 0
 _t_last = [time.monotonic()]
 
@@ -60,15 +61,7 @@ def check(name, ok, detail=""):
 
 def stray_titers():
     """titers whose parent is this test (left by an upgrade), as pids"""
-    me, out = os.getpid(), []
-    for d in os.listdir("/proc"):
-        try:
-            st = open(f"/proc/{d}/stat").read()
-        except (OSError, ValueError):
-            continue
-        if d.isdigit() and st.split(") ", 1)[1].split()[1] == str(me) and "(titer)" in st:
-            out.append(int(d))
-    return out
+    return netlab.children(os.getpid(), "titer")
 
 
 def kill_strays():
@@ -85,13 +78,13 @@ atexit.register(kill_strays)
 # first of which is titer (as on a machine that uses titer for DNS); titer forwards to the others
 hosts = os.path.join(work, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n10.2.0.2 web.test\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 nss = os.path.join(work, "nsswitch.conf")
 open(nss, "w").write("hosts: files dns\n")
-netlab.sh("mount", "--bind", nss, "/etc/nsswitch.conf")
+netlab.etc_file(nss, "/etc/nsswitch.conf")
 rconf = os.path.join(work, "resolv.conf")
 open(rconf, "w").write("nameserver 10.1.0.1\nnameserver 10.2.0.2\noptions timeout:2 attempts:1\n")
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -135,7 +128,7 @@ REST = (f"open_proxy yes\nlisten 10.1.0.1:443 sni name=edge\nlisten 10.1.0.1:80 
         f"hello_timeout 3s\naccess_log {ALOG}\n" + (f"admin_socket {CTL}\n" if "admin" in FEATURES else ""))
 BASE = "\n".join(DNS_LISTEN) + "\n" + REST
 open(CONF, "w").write(BASE)
-t = lab.start(None, TITER, "-c", CONF, stderr=open(ERR, "w"))
+t = lab.start(None, *netlab.supervisor(TITER, work), "-c", CONF, stderr=open(ERR, "w"))
 try:
     netlab.wait_port(None, "10.1.0.1", 53)
 except RuntimeError:
@@ -286,6 +279,22 @@ def hold(host, port):
     return p
 
 
+# a TCP client that connects and sends its whole query only when told to ("go" on stdin): what it got
+LATE = r"""
+import socket, struct, sys
+q = struct.pack(">HHHHHH", 8, 0x0100, 1, 0, 0, 0) + b"\x03web\x04test\x00" + struct.pack(">HH", 1, 1)
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+print("up", flush=True)
+sys.stdin.readline()
+s.settimeout(5)
+try:
+    s.sendall(struct.pack(">H", len(q)) + q)
+    a = s.recv(4096)
+    print("ok" if a[2:4] == q[:2] and a.endswith(bytes([10, 1, 0, 1])) else "bad:" + a.hex(), flush=True)
+except OSError as e:
+    print(type(e).__name__, flush=True)
+"""
+
 # a TCP client that sends half a query, then the rest when told to ("go" on stdin): what it got
 PART = r"""
 import socket, struct, sys
@@ -312,15 +321,9 @@ except OSError as e:
 
 def unread(pid, cport):
     """bytes the titer pid has not read yet on its TCP connection from client port cport (None: no such)"""
-    for f in ("tcp", "tcp6"):
-        try:
-            lines = open(f"/proc/{pid}/net/{f}").read().splitlines()[1:]
-        except OSError:
-            continue
-        for l in lines:
-            x = l.split()
-            if x[1].endswith(":0035") and x[2].endswith(f":{cport:04X}") and x[3] == "01":
-                return int(x[4].split(":")[1], 16)
+    for s in netlab.tcp_sockets():          # the router's sockets: titer's (the client runs in its own namespace)
+        if s["lport"] == 53 and s["fport"] == cport and s["state"] == "ESTAB":
+            return s["recvq"]
     return None
 
 
@@ -653,10 +656,13 @@ import json, socket, struct, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
 w = b"\x06silent\x04test\x00"
+t0 = time.monotonic()
 for i in range(int(sys.argv[1])):
     s.sendto(struct.pack(">HHHHHH", i, 0x0100, 1, 0, 0, 0) + w + struct.pack(">HH", 1, 1), ("10.1.0.1", 53))
-    if i % 10 == 9:                             # paced: titer's socket buffer takes about 200 at once
-        time.sleep(0.01)
+    if i % 10 == 9:                             # paced by the clock, one a millisecond: titer's socket buffer takes
+        late = t0 + (i + 1) / 1000 - time.monotonic()   # about 200 at once, and a sleep of 10 ms lasts 20 where the
+        if late > 0:                                    # clock ticks at 100 Hz (OpenBSD)
+            time.sleep(late)
 s.settimeout(0.5)                               # all within 2 s: before the first queries are asked again
 codes = []
 try:
@@ -784,7 +790,10 @@ UNREAD = r"""
 import json, socket, struct, time
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 88)
+try:
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 88)
+except OSError:                                   # FreeBSD: no less than net.inet.tcp.minmss (216)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 216)
 s.connect(("10.1.0.1", 53))
 q = struct.pack(">HHHHHH", 7, 0x0100, 1, 0, 0, 0) + b"\x04huge\x04test\x00" + struct.pack(">HH", 1, 1)
 s.sendall(struct.pack(">H", len(q)) + q)
@@ -863,7 +872,7 @@ def stop_pid(pid):
 
 
 if "upgrade" in FEATURES:
-    old = t.pid
+    old = t.pid if netlab.LINUX else netlab.supervised(t, TITER)[0]
     # the new titer reads its configuration with the dns listeners in another order: each takes its own sockets
     BASE = "\n".join(reversed(DNS_LISTEN)) + "\n" + REST
     open(CONF, "w").write(BASE + "dns_upstream 10.2.0.2\n")
@@ -940,10 +949,17 @@ print(json.dumps(got), flush=True)
         lambda: sum(l["name"] == "slow.test" for l in dnslog_lines()) >= n_slow + 2, 3)
     t_sig = time.monotonic()
     t.send_signal(signal.SIGUSR2)
-    try:
-        t.wait(20)
-    except subprocess.TimeoutExpired:
-        pass
+    if netlab.LINUX:
+        try:
+            t.wait(20)
+        except subprocess.TimeoutExpired:
+            pass
+        old_rc = t.poll()
+    else:                                   # the old titer is titer-supervise's child: its status in its log
+        wait_for(lambda: old not in netlab.supervised(t, TITER), 20)
+        m = re.search(r"titer-supervise: titer \(pid %d\) before the upgrade has ended (with status|by signal) (\d+)"
+                      % old, err_text())
+        old_rc = (int(m[2]) if m[1] == "with status" else -int(m[2])) if m else None
     t_end, n_end = time.monotonic(), len(streamed())
     wait_for(lambda: len(streamed()) >= n_end + 4, 10)      # and a few more with only the new titer
     open(stop_file, "w").close()
@@ -960,21 +976,23 @@ print(json.dumps(got), flush=True)
           slow_sent and slow_got == [True, True], (slow_sent, slow_got))
     lines = streamed()
     during = [l for l in lines if float(l[1]) > t_sig and float(l[0]) < t_end]   # under way while both ran
-    new = stray_titers()
+    new = stray_titers() if netlab.LINUX else netlab.supervised(t, TITER)
     check("a binary upgrade: the new titer answers on the same sockets, no UDP or TCP query of a client that asks "
           "without a pause is lost meanwhile",
-          t.poll() == 0 and len(new) == 1 and new[0] != old and len(lines) >= n_end + 4
+          old_rc == 0 and len(new) == 1 and new[0] != old and len(lines) >= n_end + 4
           and {l[2] for l in during} == {"udp", "tcp"} and all(l[3] == "ok" for l in lines)
           and addrs(dig("fwd-after.test")) == ["10.2.0.2"],
-          (t.poll(), new, len(lines), len(during), [l for l in lines if l[3] != "ok"][:5], err_text()[-600:]))
+          (old_rc, new, len(lines), len(during), [l for l in lines if l[3] != "ok"][:5], err_text()[-600:]))
     got = [addrs(dig("web.test", "A", port=5353)), addrs(dig("web.test", "A", port=5358)),
            addrs(dig("web.test", "A", "10.2.0.1", 5359)), addrs(dig("web.test", "AAAA", "fd01::1", 5356)),
            addrs(dig("web.test", "A", "10.1.0.1", 5355, "+tcp")), addrs(dig("web.test", "AAAA", "fd01::1")),
            addrs(dig("x.test", port=5354))]
     taken = re.findall(r"listen (\S+) dns: the UDP and TCP sockets from the previous titer", err_text())
+    # on the BSDs "*:PORT" has IPv4 sockets of its own (config.h listener_v4_split), taken as well
+    n_split = 0 if netlab.LINUX else sum(" *:" in " " + l for l in DNS_LISTEN)
     check("... with the listeners in another order, each listener has its own sockets again",
           got == [["10.9.9.8", "10.9.9.9"], ["10.9.9.7"], ["10.2.0.1"], ["fd01::1"], ["10.1.0.1"], ["fd01::1"],
-                  ["10.2.0.2"]] and len(set(taken)) == len(DNS_LISTEN), (got, taken))
+                  ["10.2.0.2"]] and len(set(taken)) == len(DNS_LISTEN) + n_split, (got, taken))
     if "admin" in FEATURES and len(new) == 1:
         ctl = os.path.join(work, "titerctl")
         os.symlink(TITER, ctl)
@@ -983,7 +1001,19 @@ print(json.dumps(got), flush=True)
                                 stdout=subprocess.PIPE, text=True)
         pport = int(part.stdout.readline())
         part_read = wait_for(lambda: unread(new[0], pport) == 0, 5)          # titer has read the half
+        late = lab.client.popen(sys.executable, "-I", "-c", LATE, "10.1.0.1", "53", stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        late_up = late.stdout.readline().strip() == "up"
+        t_late = time.monotonic()
         r = subprocess.run([ctl, "-s", CTL, "drain"], capture_output=True, text=True, timeout=10)
+        try:                                # its query right after the drain began: under way, not idle
+            late.stdin.write("go\n")
+            late.stdin.flush()
+            t_late = time.monotonic() - t_late
+            lres = late.communicate(timeout=10)[0].strip()
+        except (OSError, subprocess.TimeoutExpired):
+            late.kill()
+            lres = None
         r1 = dig("web.test", timeout=1)
         t_dns = held_for(dconn, 5)
         check("a drain: no more queries are taken; a TCP client without a query under way is closed at once",
@@ -997,16 +1027,28 @@ print(json.dumps(got), flush=True)
             pres = None
         check("... a TCP query partly read when the drain starts is still answered",
               part_read and pres == "ok", (part_read, pres))
+        check("... a TCP client accepted just before the drain, whose query comes right after it, is answered "
+              "(not reset)", late_up and lres == "ok" and t_late < 0.4, (late_up, lres, round(t_late, 3)))
         p, st = 0, 0
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not p:
-            p, st = os.waitpid(new[0], os.WNOHANG)
-            time.sleep(0.05)
-        rcs = [os.waitstatus_to_exitcode(st) if p else None]
+        if netlab.LINUX:
+            while time.monotonic() < deadline and not p:
+                p, st = os.waitpid(new[0], os.WNOHANG)
+                time.sleep(0.05)
+            rcs = [os.waitstatus_to_exitcode(st) if p else None]
+        else:                               # titer-supervise ends with the titer it keeps, with its status
+            try:
+                rcs = [t.wait(10)]
+            except subprocess.TimeoutExpired:
+                rcs = [None]
+            p = rcs[0] is not None
         check("... titer ends when the connection that held it ends (hello_timeout)", p and held_for(conn, 5) is not None,
               rcs)
-    else:
+    elif netlab.LINUX:
         rcs = [stop_pid(p) for p in new]
+    else:
+        t.terminate()                       # titer-supervise passes it on, and ends with the titer's status
+        rcs = [t.wait(timeout=10)]
 else:
     print("SKIP upgrade: titer was built without upgrade")
     t.terminate()

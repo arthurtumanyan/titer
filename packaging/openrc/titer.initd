@@ -43,13 +43,21 @@ depend() {
 
 # the check of the configuration as TITER_USER, whom titer runs as: the files titer.conf names (keys, the rules, the
 # lists) are checked for the owner titer has at run time, as the ExecStartPre= of titer.service does; as root, titer
-# refused a key of titer's user that the service itself accepts
+# refused a key of titer's user that the service itself accepts. The check runs through titer system run-as with
+# env -i: in a session of its own, without root's terminal or environment, its messages through a file of root's (at most
+# 64 KiB, ulimit -f of the user's shell) shown in printable ASCII
 check_conf() {
-	if [ "$TITER_USER" = root ]; then
+	local e rc
+	if [ "$TITER_USER" = root ] || [ "$(id -u)" != 0 ]; then
 		"$command" -t -c "$TITER_CONF"
-	else
-		su -s /bin/sh "$TITER_USER" -c 'exec "$0" -t -c "$1"' "$command" "$TITER_CONF"
+		return
 	fi
+	e=$(mktemp) || return 1
+	env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin "$command" system run-as -t 300 "$(id -u "$TITER_USER")" -- \
+		/bin/sh -c 'ulimit -f 128 && exec "$@"' sh "$command" -t -c "$TITER_CONF" < /dev/null 2> "$e"; rc=$?
+	LC_ALL=C tr -cd '\11\12\40-\176' < "$e" | head -c 65536 >&2
+	rm -f "$e"
+	return $rc
 }
 
 checkconfig() {
@@ -67,21 +75,29 @@ start_pre() {
 	fi
 	check_conf > /dev/null || return 1
 	# the firewall, policy routing and forwarding of the directives firewall and forwarding, made as root and
-	# recorded in /var/lib/titer/changes.json (titer(8) "SYSTEM CHANGES"); taken back by stop_post
+	# recorded in /var/lib/titer-system/changes.json (titer(8) "SYSTEM CHANGES"); taken back by stop_post
 	"$command" system apply -c "$TITER_CONF" || return 1
 }
 
-# a titer of $TITER_CONF runs: the pid file names a live titer, or a process started as "$command -c $TITER_CONF"
+# process $1 is a titer: it runs $command (/proc/PID/exe, which root reads of every process; "$command (deleted)"
+# once a package upgrade replaced the file) with the real uid of root or of $TITER_USER. A command line alone is
+# anyone's to write, and any user may run $command
+titer_proc() {
+	local u
+	case $(readlink "/proc/$1/exe" 2> /dev/null) in "$command" | "$command (deleted)") ;; *) return 1 ;; esac
+	u=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "/proc/$1/status" 2> /dev/null)
+	[ -n "$u" ] && { [ "$u" = 0 ] || [ "$u" = "$(id -u "$TITER_USER" 2> /dev/null)" ]; }
+}
+
+# a titer of $TITER_CONF runs: the pid file names a live titer, or a titer started as "$command -c $TITER_CONF"
 # (one still starting, which has not written the pid file yet) is there
 conf_running() {
 	local p c
 	p=$(cat "$pidfile" 2> /dev/null)
-	if [ -n "$p" ] && kill -0 "$p" 2> /dev/null; then
-		case $(readlink "/proc/$p/exe" 2> /dev/null) in "$command"*) return 0 ;; esac
-	fi
+	[ -n "$p" ] && kill -0 "$p" 2> /dev/null && titer_proc "$p" && return 0
 	for p in /proc/[0-9]*; do
 		c=$(tr '\0' ' ' < "$p/cmdline" 2> /dev/null) || continue
-		[ "$c" = "$command -c $TITER_CONF " ] && return 0
+		[ "$c" = "$command -c $TITER_CONF " ] && titer_proc "${p#/proc/}" && return 0
 	done
 	return 1
 }

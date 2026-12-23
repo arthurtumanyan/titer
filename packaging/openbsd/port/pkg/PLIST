@@ -1,15 +1,39 @@
-@comment the user and group need an id from ports/infrastructure/db/user.list:
-@comment @newgroup _titer:ID
-@comment @newuser _titer:ID:_titer::titer:/var/empty:/sbin/nologin
+@newgroup _titer:1001
+@newuser _titer:1001:_titer::titer:/var/empty:/sbin/nologin
+@comment the id 1001 of _titer is provisional (no id of ports/infrastructure/db/user.list yet); a host with
+@comment _titer of another id is refused by pkg_add
 @rcscript ${RCDIR}/titer
-@bin sbin/titer
-sbin/titerctl
+@rcscript ${RCDIR}/titeropener
+@comment the removal (not an update) takes back the system changes titer system recorded: the pf anchor and the
+@comment forwarding sysctls (titer(8), SYSTEM CHANGES), run before the binary is deleted; %D and the path apart, so
+@comment that make update-plist does not take the command for the binary's entry
+@unexec-delete cd %D && sbin/titer system undo || true
 @man man/man5/titer.conf.5
+@man man/man8/titer-opener.8
 @man man/man8/titer.8
 @man man/man8/titerctl.8
+@bin sbin/titer
+@bin sbin/titer-supervise
+libexec/titer/
+@bin libexec/titer/titer-opener
+sbin/titerctl
 share/examples/titer/
+share/examples/titer/newsyslog.conf
 share/examples/titer/rules.conf
+@owner _titer
+@group _titer
 @sample ${SYSCONFDIR}/titer/
+@mode 640
 @sample ${SYSCONFDIR}/titer/rules.conf
+@mode
+@owner
+@group
 share/examples/titer/titer.conf
+@mode 640
+@owner _titer
+@group _titer
 @sample ${SYSCONFDIR}/titer/titer.conf
+@comment an update (pkg_add -u) hands each titer that runs under an rc.d script of titer over to the new binary
+@comment (/etc/rc.d/titer upgrade: titerctl upgrade through titer-supervise, no connection dropped); last in the
+@comment list, so that every file of the new version is in place first
+@exec-update for s in /etc/rc.d/titer /etc/rc.d/titer_*; do [ -f "$s" ] || continue; [ "$s" = /etc/rc.d/titer ] || { [ -L "$s" ] && [ "$s" -ef /etc/rc.d/titer ]; } || continue; TITER_PKG_UPGRADE=1 /bin/ksh "$s" upgrade || echo "titer: ${s##*/} keeps the binary before this update; rcctl restart ${s##*/} starts the new one" >&2; done; true

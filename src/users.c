@@ -27,13 +27,14 @@ typedef struct {
 struct px_users {
     atomic_uint refs;             /* px_users_ref, px_users_free */
     uint32_t  n;
-    /* buckets by a seeded hash of the name: a check compares maxb entries of one bucket (a dummy entry
-     * in place of the ones it has fewer of), so its time depends on neither the user nor the table's size */
+    /* buckets by a seeded hash of the name: a check compares maxb entries of one bucket (other entries of
+     * the table in place of the ones it has fewer of), so its time depends on neither the user nor the
+     * table's size */
     uint32_t  nb, maxb;           /* buckets (a power of 2), the most entries in one */
     uint64_t  seed;
     uint32_t *bstart;             /* nb + 1: the entries of bucket b are bent[bstart[b] .. bstart[b+1]) */
     uint32_t *bent;
-    px_entry  dummy;              /* compared in place of a missing entry: random, of the longest lengths */
+    px_entry  dummy;              /* compared by a table without users: random, of the longest lengths */
     px_entry  u[];
 };
 
@@ -58,7 +59,7 @@ static bool make_buckets(px_users *us)
     if (!random_bytes(&us->seed, sizeof us->seed))
         us->seed = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(uintptr_t)us;     /* the bound holds without it */
     us->bstart = calloc(us->nb + 1, sizeof *us->bstart);
-    us->bent = malloc((us->n ? us->n : 1) * sizeof *us->bent);
+    us->bent = calloc(us->n ? us->n : 1, sizeof *us->bent);   /* px_users_check reads a clamped place */
     uint32_t *fill = calloc(us->nb, sizeof *fill);
     if (!us->bstart || !us->bent || !fill) {
         free(fill);
@@ -336,37 +337,62 @@ void px_users_free(px_users *u)
     free(u);
 }
 
+/* an empty instruction that the compiler must assume reads and changes v: a mask or a sum passed through it
+ * cannot be turned back into a branch on the value it came from */
+#if defined(__GNUC__) || defined(__clang__)
+#define CT_BARRIER(v) __asm__("" : "+r"(v))
+#else
+#define CT_BARRIER(v) ((void)0)
+#endif
+
 bool px_users_check(const px_users *u, const char *user, const char *pass)
 {
     bool ok = false;
     if (!u)
         return false;
-    /* maxb entries of the name's bucket (the dummy for the rest), the user name and the password compared
-     * in constant time over their whole fields: the time tells neither whether a user exists nor how much
-     * of a password is right, and does not grow with the number of users */
+    /* maxb entries of the name's bucket (other entries of the table for the rest), the user name and the
+     * password compared in constant time over their whole fields: the time tells neither whether a user exists,
+     * nor how long a stored name or password is, nor how much of a password is right, and does not grow with
+     * the number of users. The caller's strings are copied into zeroed buffers of the fields' sizes (the copy
+     * takes the time of their own lengths), and a stored field is zero past its length: both sides are read
+     * whole, with no index and no branch that depends on a length or on the bucket */
+    char ub[PX_USER_MAX] = { 0 }, pb[PX_PASS_MAX] = { 0 };
     size_t lu = strnlen(user, PX_USER_MAX), lb = strnlen(pass, PX_PASS_MAX);
-    uint64_t h = name_hash(u->seed, user, lu);
+    memcpy(ub, user, lu);
+    memcpy(pb, pass, lb);
+    uint64_t h = name_hash(u->seed, ub, PX_USER_MAX);
     uint32_t b = (uint32_t)(h & (u->nb - 1));
-    uint32_t have = u->bstart[b + 1] - u->bstart[b];
+    uint32_t first = u->bstart[b], have = u->bstart[b + 1] - first;
+    /* a table without users compares its dummy (never a match: have is 0); the table's size is no secret */
+    const px_entry *base = u->n ? u->u : &u->dummy;
+    uint32_t n1 = u->n ? u->n : 1, last = n1 - 1;
     for (uint32_t j = 0; j < u->maxb; j++) {
-        bool real = j < have;
-        /* a missing place compares a table entry chosen by the hash (never a match: real is false), so that
-         * the memory read is the table's for every name; the dummy only for a table without users */
-        const px_entry *en = real ? &u->u[u->bent[u->bstart[b] + j]]
-                           : u->n ? &u->u[(uint32_t)(((h >> 32) + j) % u->n)] : &u->dummy;
-        const char *n = en->user, *a = en->pass;
-        size_t ln = en->ln, la = en->la;
-        unsigned du = (unsigned)(ln ^ lu), diff = (unsigned)(la ^ lb);
+        /* both places computed every time: the bucket's j-th entry (its index clamped into the table) and an
+         * entry chosen by the hash for a place the bucket does not have; a mask selects one */
+        uint32_t real = 0u - (uint32_t)(j < have);
+        CT_BARRIER(real);
+        uint32_t pos = first + j, over = 0u - (uint32_t)(pos > last);
+        CT_BARRIER(over);
+        pos = (pos & ~over) | (last & over);
+        /* the other place by a multiplication, not a division: a divider's time depends on its operands */
+        uint32_t other = (uint32_t)(((uint64_t)((uint32_t)(h >> 32) + j * 0x9e3779b1u) * n1) >> 32);
+        uint32_t idx = (u->bent[pos] & real) | (other & ~real);
+        const px_entry *en = &base[idx];
+        unsigned du = (unsigned)(en->ln ^ lu), diff = (unsigned)(en->la ^ lb);
         for (size_t k = 0; k < PX_USER_MAX; k++) {
             PX_CT_TOUCH();
-            du |= (unsigned)((uint8_t)(k < ln ? n[k] : 0) ^ (uint8_t)(k < lu ? user[k] : 0));
+            du |= (unsigned)((uint8_t)en->user[k] ^ (uint8_t)ub[k]);
         }
         for (size_t k = 0; k < PX_PASS_MAX; k++) {
             PX_CT_TOUCH();
-            diff |= (unsigned)((uint8_t)(k < la ? a[k] : 0) ^ (uint8_t)(k < lb ? pass[k] : 0));
+            diff |= (unsigned)((uint8_t)en->pass[k] ^ (uint8_t)pb[k]);
         }
-        ok |= real & ((du | diff) == 0);         /* the dummy never matches */
+        unsigned acc = du | diff;
+        CT_BARRIER(acc);
+        ok |= (bool)(real & 1u & (unsigned)(acc == 0));
     }
+    explicit_bzero(ub, sizeof ub);              /* the caller's password */
+    explicit_bzero(pb, sizeof pb);
     return ok;
 }
 

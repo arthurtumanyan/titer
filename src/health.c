@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -103,7 +104,8 @@ typedef struct {
     int           fd;
     uint8_t       phase;            /* 0 connecting, 1 waiting for the TLS answer, 2 done */
     bool          ok;
-    const char   *why;
+    char          why[96];          /* a copy: strerror(3) may answer from one buffer of its own (FreeBSD), which the
+                                     * next target's error would overwrite before this one is reported */
 } target;
 
 static const char *first_exact_host(const rule_t *r)
@@ -124,7 +126,7 @@ static void finish(target *t, bool ok, const char *why)
     }
     t->phase = 2;
     t->ok = ok;
-    t->why = why;
+    snprintf(t->why, sizeof t->why, "%s", why ? why : "");
 }
 
 static void start(target *t)
@@ -136,7 +138,7 @@ static void start(target *t)
         finish(t, false, "cannot create a socket");
         return;
     }
-    const char *why = egress_apply(t->fd, t->r, fam);
+    const char *why = egress_apply(t->fd, t->r, fam, &t->b->addr);
     if (why) {
         finish(t, false, why);
         return;

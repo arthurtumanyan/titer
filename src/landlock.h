@@ -48,6 +48,12 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
  * could not read titer.conf. */
 size_t landlock_merge(ll_rule *r, size_t n);
 
+/* After landlock_merge: each rule takes the access of every rule of a directory above it as well. Landlock grants a
+ * path the rights of all the rules above it; unveil(2) only those of the closest unveiled path, so that a directory
+ * unveiled for reading beneath one unveiled for writing (a list directory beneath titer.conf's) would lose the
+ * writing. */
+void landlock_inherit(ll_rule *r, size_t n);
+
 /* The files name resolution reads in /etc (NULL-terminated). One that is a link out of /etc
  * (Ubuntu: /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf) gets the directory it
  * links to, read only. Replaced by the unit test. */
@@ -61,6 +67,22 @@ uint64_t landlock_scoped(int abi);
 /* A file titer may not read under its rules: err (a failed reload) gets a note that says why; not when the
  * permissions of the file or a directory on its way refuse it (then the EACCES is theirs). */
 void landlock_explain(char *err, size_t errlen);
+
+/* The lists directory of titer's state directory, where fetched host lists are kept one directory per category
+ * (titer.conf(5) list): TITER_LISTS_DIR (/var/lib/titer/lists; /var/titer/lists on OpenBSD) and, under systemd,
+ * the first directory of STATE_DIRECTORY with /lists. Those that are directories now are put into out (at most 2,
+ * no duplicate, resolved), their count returned. Landlock and unveil give read access beneath each at the start,
+ * so that a list line added later that names a directory made there since the start is read by a reload. */
+#ifndef TITER_LISTS_DIR
+#ifdef __OpenBSD__
+#define TITER_LISTS_DIR "/var/titer/lists"
+#elif defined(__FreeBSD__)
+#define TITER_LISTS_DIR "/var/db/titer/lists"        /* hier(7): a program's state in /var/db */
+#else
+#define TITER_LISTS_DIR "/var/lib/titer/lists"
+#endif
+#endif
+size_t landlock_lists_dirs(char out[2][CFG_PATH_MAX]);
 
 /* Restricts titer when on; inherited: titer started from a binary upgrade. */
 bool landlock_apply(bool on, const config *c, const char *conf_path, bool inherited, char *err, size_t errlen);

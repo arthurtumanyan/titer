@@ -230,13 +230,17 @@ except OSError as e:
 '''
 # ---- a client that waits silently: prints what arrives after the headers within 3 s ----------------------------
 QUIET = r'''
-import socket, sys
+import os, socket, sys, time
 s = socket.create_connection((sys.argv[1], 80), timeout=10)
 s.sendall(b"GET /quiet HTTP/1.1\r\nHost: download.test\r\n\r\n")
 h = b""
 while b"\r\n\r\n" not in h:
     h += s.recv(4096)
 print("waiting", flush=True)
+for _ in range(3000):                   # the 3 s count from the server's late write: the apply may take longer
+    if os.path.exists(sys.argv[2] + ".go"):
+        break
+    time.sleep(0.02)
 s.settimeout(3)
 try:
     d = s.recv(4096)
@@ -323,7 +327,7 @@ own = lab.start(None, sys.executable, "-I", "-c", STREAM, "10.2.0.2", stdout=sub
 check("the router's own download flows", own.stdout.readline().strip() == "flowing")
 # a forwarded connection where both sides are silent when the apply comes: its first packet afterwards is the
 # server's, so connection tracking takes it up with the server's side as the original direction
-quiet = lab.start(lab.client, sys.executable, "-I", "-c", QUIET, "10.2.0.2", stdout=subprocess.PIPE, text=True)
+quiet = lab.start(lab.client, sys.executable, "-I", "-c", QUIET, "10.2.0.2", slog, stdout=subprocess.PIPE, text=True)
 check("a silent forwarded connection is open", quiet.stdout.readline().strip() == "waiting")
 # a connection the other way, from the server's network (s0, not one of firewall_interfaces) to port 80 of a host on
 # the client's side: the guard is not for it, it stays tracked

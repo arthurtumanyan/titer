@@ -108,6 +108,31 @@ void events_stats(events_stats_t *s)
     s->account_failures = atomic_load(&st_push_fail);
 }
 
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* A delivery (connecting, sending and the whole answer) ends by this deadline, as a fetch of a source
+ * does: a destination that sends a byte now and then cannot hold the thread, nor titer's stop. */
+static uint64_t delivery_deadline(uint64_t to) { return mono_ms() + FETCH_DEADLINE_STEPS * to; }
+
+/* Wait for fd to become readable within to and by deadline; false with a message otherwise. */
+static bool wait_answer(int fd, uint64_t to, uint64_t deadline, char *err, size_t errlen)
+{
+    uint64_t now = mono_ms();
+    int w = now >= deadline ? 0 : (int)(deadline - now < to ? deadline - now : to);
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    if (w > 0 && poll(&pf, 1, w) == 1)
+        return true;
+    if (mono_ms() >= deadline)
+        return fail(err, errlen, "not complete within %u times source_timeout (the deadline of a whole delivery)",
+                    FETCH_DEADLINE_STEPS);
+    return fail(err, errlen, "no answer within %llu ms", (unsigned long long)to);
+}
+
 /* ---- Redis: a kept connection, pipelined commands, every reply read ------------- */
 static void sink_close(sink *k)
 {
@@ -117,7 +142,7 @@ static void sink_close(sink *k)
 }
 
 /* Read count replies; false at the first error reply (its text in err) or a broken stream. */
-static bool read_replies(int fd, long count, uint64_t to, char *err, size_t errlen)
+static bool read_replies(int fd, long count, uint64_t to, uint64_t deadline, char *err, size_t errlen)
 {
     uint8_t buf[8192];
     size_t len = 0;
@@ -126,9 +151,8 @@ static bool read_replies(int fd, long count, uint64_t to, char *err, size_t errl
         if (rl == RESP_MORE) {
             if (len == sizeof buf)
                 return fail(err, errlen, "reply too long");
-            struct pollfd pf = { .fd = fd, .events = POLLIN };
-            if (poll(&pf, 1, (int)to) != 1)
-                return fail(err, errlen, "no answer within %llu ms", (unsigned long long)to);
+            if (!wait_answer(fd, to, deadline, err, errlen))
+                return false;
             ssize_t k = recv(fd, buf + len, sizeof buf - len, 0);
             if (k == 0)
                 return fail(err, errlen, "the server closed the connection");
@@ -159,12 +183,12 @@ static bool read_replies(int fd, long count, uint64_t to, char *err, size_t errl
 /* Send cmds (ncmd commands) on k's connection, opening it (with AUTH and SELECT) if needed. */
 static bool redis_send(sink *k, const char *cmds, size_t n, long ncmd, char *err, size_t errlen)
 {
-    uint64_t to = source_timeout();
+    uint64_t to = source_timeout(), deadline = delivery_deadline(to);
     char head[1024], dbs[16];
     size_t hl = 0;
     long hn = 0;
     if (k->fd < 0) {
-        if ((k->fd = fetch_dial(&k->u, to, 0, err, errlen)) < 0)
+        if ((k->fd = fetch_dial(&k->u, to, deadline, err, errlen)) < 0)
             return false;
         if ((hl = resp_auth(head, sizeof head, &k->u)))
             hn++;
@@ -175,8 +199,8 @@ static bool redis_send(sink *k, const char *cmds, size_t n, long ncmd, char *err
             hn++;
         }
     }
-    if ((hl && !send_all(k->fd, head, hl, to, 0, err, errlen)) || !send_all(k->fd, cmds, n, to, 0, err, errlen) ||
-        !read_replies(k->fd, hn + ncmd, to, err, errlen)) {
+    if ((hl && !send_all(k->fd, head, hl, to, deadline, err, errlen)) ||
+        !send_all(k->fd, cmds, n, to, deadline, err, errlen) || !read_replies(k->fd, hn + ncmd, to, deadline, err, errlen)) {
         sink_close(k);
         return false;
     }
@@ -205,7 +229,9 @@ static bool deliver_redis(sink *k, ev_t *const *b, size_t n, char *err, size_t e
 }
 
 /* A connected datagram socket: when the receiver's queue is full, poll() waits until it has
- * room (at most source_timeout per event), so a burst is not lost to a receiver that keeps up. */
+ * room (at most source_timeout per event), so a burst is not lost to a receiver that keeps up. Linux says the queue
+ * is full with EAGAIN; FreeBSD and OpenBSD with ENOBUFS, and poll() may report room meanwhile: then a short pause
+ * between the tries, within the same bound. */
 static bool deliver_unix(sink *k, ev_t *const *b, size_t n, size_t *sent, char *err, size_t errlen)
 {
     *sent = 0;
@@ -219,12 +245,23 @@ static bool deliver_unix(sink *k, ev_t *const *b, size_t n, size_t *sent, char *
         }
     }
     for (size_t i = 0; i < n; i++) {
+        uint64_t end = mono_ms() + source_timeout();
         while (send(k->fd, b[i]->s, b[i]->len, MSG_NOSIGNAL) < 0) {
+            int e = errno;
+            bool full = e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS;
+            uint64_t now = mono_ms();
             struct pollfd pf = { .fd = k->fd, .events = POLLOUT };
-            if (errno == EAGAIN && poll(&pf, 1, (int)source_timeout()) == 1)
+            if (full && now < end && poll(&pf, 1, (int)(end - now)) == 1) {
+                if (e == ENOBUFS) {
+                    struct timespec ms = { 0, 1000000 };
+                    nanosleep(&ms, NULL);
+                }
                 continue;
-            fail(err, errlen, "%s", errno == EAGAIN ? "the receiver reads too slowly" : strerror(errno));
-            if (errno != EAGAIN)
+            }
+            if (e == EINTR)
+                continue;
+            fail(err, errlen, "%s", full ? "the receiver reads too slowly" : strerror(e));
+            if (!full)
                 sink_close(k);              /* the receiver went away: connect again next time */
             return false;
         }
@@ -235,7 +272,7 @@ static bool deliver_unix(sink *k, ev_t *const *b, size_t n, size_t *sent, char *
 
 static bool deliver_http(sink *k, ev_t *const *b, size_t n, char *err, size_t errlen)
 {
-    uint64_t to = source_timeout();
+    uint64_t to = source_timeout(), deadline = delivery_deadline(to);
     sbuf body, req;
     sbuf_init(&body, (size_t)EVENTS_BATCH * (EVENTS_LINE + 1) + 2);
     sbuf_init(&req, (size_t)EVENTS_BATCH * (EVENTS_LINE + 1) + 2048);
@@ -256,18 +293,15 @@ static bool deliver_http(sink *k, ev_t *const *b, size_t n, char *err, size_t er
         fail(err, errlen, "out of memory");
         goto out;
     }
-    if ((fd = fetch_dial(&k->u, to, 0, err, errlen)) < 0 || !send_all(fd, req.p, req.len, to, 0, err, errlen))
+    if ((fd = fetch_dial(&k->u, to, deadline, err, errlen)) < 0 || !send_all(fd, req.p, req.len, to, deadline, err, errlen))
         goto out;
     uint8_t head[4096];
     size_t len = 0;
     http_resp r;
     int h;
     while ((h = http_resp_head(head, len, &r)) == 0) {
-        struct pollfd pf = { .fd = fd, .events = POLLIN };
-        if (poll(&pf, 1, (int)to) != 1) {
-            fail(err, errlen, "no answer within %llu ms", (unsigned long long)to);
+        if (!wait_answer(fd, to, deadline, err, errlen))
             goto out;
-        }
         ssize_t got = recv(fd, head + len, sizeof head - len, 0);
         if (got <= 0) {
             fail(err, errlen, got == 0 ? "the server closed the connection before the end of the head"
@@ -386,13 +420,6 @@ static void account_push(void)
 }
 
 /* ---- the thread ------------------------------------------------------------------ */
-static uint64_t mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
-
 static void *events_main(void *arg)
 {
     (void)arg;

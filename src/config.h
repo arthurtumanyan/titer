@@ -88,6 +88,9 @@ typedef struct {
     uint32_t  hello_max;            /* bytes buffered while waiting for the hello */
     char      deny_page[CFG_PATH_MAX]; /* the template of the page denied HTTP requests get ("" the built-in) */
     char      error_page[CFG_PATH_MAX];   /* the template of the page of failed HTTP requests ("" the built-in) */
+    char      auth_page[CFG_PATH_MAX];    /* the template of the 407 of a proxy login asked for ("" the built-in) */
+    char      limit_page[CFG_PATH_MAX];   /* the template of the 429/503 of a connection over a limit ("" built-in) */
+    char      pages_host[254];      /* pages_host NAME: the router's own pages (src/pages.c) under this name ("" none) */
     listener_cfg listeners[CFG_MAX_LISTENERS];
     uint32_t  n_listeners;
     bool      has_admin;
@@ -209,7 +212,23 @@ bool config_dns_upstreams(config *c, const char *origin, const char *resolv_conf
 /* A "*:PORT" listener on a system whose IPv6 sockets never take IPv4 (OpenBSD has no IPv4-mapped
  * addresses): true, with the listener for its second socket, 0.0.0.0:PORT, in *v4. Elsewhere false: one
  * socket takes both. */
-bool listener_v4_twin(const listener_cfg *l, listener_cfg *v4);
+bool listener_v4_twin(const listener_cfg *l, listener_cfg *twin);
+
+/* The same on FreeBSD too, for the dns listeners: their answers go to the client's address unmapped, and FreeBSD
+ * sends to no AF_INET address from an IPv6 socket (EAFNOSUPPORT), so an IPv4 client of a dual-stack socket got no
+ * answer. The IPv6 socket is then IPv6-only (dns.c). */
+bool listener_v4_split(const listener_cfg *l, listener_cfg *twin);
+/* OpenBSD: a transparent or tproxy listener on any address (0.0.0.0, ::, *:PORT), which pf's divert-to never
+ * reaches; true with the warning in out. False elsewhere. */
+bool config_divert_warning(const config *c, uint32_t i, char *out, size_t outlen);
+/* firewall yes: a transparent, tproxy or quic listener on a port of 1024 or above, which any local user may bind
+ * while titer is down and so receive the connections the firewall redirects; true with the warning in out. */
+bool config_lowport_warning(const config *c, uint32_t i, char *out, size_t outlen);
+/* The warnings of the router's own names (titer -t and the start), the k-th of them into out (false: no k-th): a
+ * name of the router's own hosts under a suffix reserved by nothing (src/inthost.c), a dns listener bound to a loopback
+ * or link-local address without answer= (its answers for those names are empty), and no sni, transparent or tproxy
+ * listener on port 80 while a dns listener answers those names (they would lead nowhere). */
+bool config_inthost_warning(const config *c, unsigned k, char *out, size_t outlen);
 
 /* Read a whole text file, at most max bytes; NUL bytes are an error. Caller frees. */
 char *read_text_file(const char *path, size_t max, char *err, size_t errlen);

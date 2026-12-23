@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
 """The password of a redis:// URL read from a file (?password_file=PATH, titer.conf(5) SOURCES) against a real
-Redis 7.4 (redis:7.4.12-alpine) in a Docker container with its port on the loopback address: the default user
+Redis (redis:7.4.12-alpine in a Docker container on Linux, the system's redis-server on FreeBSD and OpenBSD:
+tests/integ/redisrun.py) with its port on the loopback address: the default user
 off, an ACL user titer whose password is only in a file of mode 0600 that titer reads.
 
 Every Redis use with USER@ and password_file: rules (GET), a list (SMEMBERS), proxy_users (HGETALL), redis_channel
@@ -17,6 +18,8 @@ usage: tests/integ/test_redis_pwfile.py [path/to/titer]     (exit 77 = skipped)
 proves: F-REDIS-PWFILE
 """
 import atexit, base64, http.client, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+from ports import free_port                     # tests/integ/ports.py
+import redisrun                                 # tests/integ/redisrun.py: the container, or redis-server on the BSDs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -26,9 +29,9 @@ FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.
 if not {"netsrc", "lists", "events", "account", "httpproxy"} <= set(FEATURES):
     print("SKIP: titer was built without netsrc, lists, events, account or httpproxy")
     sys.exit(77)
-if subprocess.run(["docker", "info"], capture_output=True).returncode or \
-        subprocess.run(["docker", "image", "inspect", REDIS_IMAGE], capture_output=True).returncode:
-    print(f"SKIP: docker or {REDIS_IMAGE} missing (make servers-images)")
+_ok, _why = redisrun.available(REDIS_IMAGE)
+if not _ok:
+    print(f"SKIP: {_why}")
     sys.exit(77)
 
 work = tempfile.mkdtemp(prefix="titer-pwfile-", dir=os.environ.get("TITER_TEST_TMP") or None)
@@ -62,20 +65,12 @@ def wait_for(cond, timeout, step=0.1):
     return cond()
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
 def cleanup():
     for p in procs:
         if p.poll() is None:
             p.kill()
     for c in containers:
-        subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        c.stop()
     shutil.rmtree(work, ignore_errors=True)
 
 
@@ -85,13 +80,13 @@ atexit.register(cleanup)
 PW1, PW2, ADMIN = "first-Pw-0f-titer", "second-Pw-0f-titer", "redis-admin-pw"
 RP = free_port()
 NAME = f"{TAG}-redis"
-TLS_ARGS, TLS_RUN = [], []
+TLS_ARGS, TLS_RUN = [], {}
 NSUB = 1                                        # the subscriptions to redis_channel: one per Redis server named
-subprocess.run(["docker", "run", "-d", "--memory=256m", "--label", "titer-test", "--name", NAME, *TLS_RUN,
-                "-p", f"127.0.0.1:{RP}:6379", REDIS_IMAGE, "redis-server", "--save", "", "--appendonly", "no",
-                *TLS_ARGS, "--user", "default", "off", "--user", "admin", "on", f">{ADMIN}", "~*", "&*", "+@all",
-                "--user", "titer", "on", f">{PW1}", "~*", "&*", "+@all"], check=True, capture_output=True)
-containers.append(NAME)
+containers.append(redisrun.Redis(NAME, REDIS_IMAGE, {6379: RP, **TLS_RUN},
+                                 ["--save", "", "--appendonly", "no", *TLS_ARGS, "--user", "default", "off",
+                                  "--user", "admin", "on", f">{ADMIN}", "~*", "&*", "+@all",
+                                  "--user", "titer", "on", f">{PW1}", "~*", "&*", "+@all"],
+                                 mounts={TLS: "/tls"} if TLS_RUN else None))
 
 
 class Resp:
@@ -138,7 +133,7 @@ def up():
         return False
 
 
-check("Redis 7.4 with the default user off and an ACL user titer is up", wait_for(up, 30, 0.25))
+check("Redis with the default user off and an ACL user titer is up", wait_for(up, 30, 0.25))
 r = Resp()
 r.cmd("SET", "titer:rules", "host blocked.example -> deny\nhostlist ads -> deny\n")
 r.cmd("SADD", "titer:ads", "ads.example")
@@ -210,9 +205,16 @@ check("titer -t: a password file of two lines refused", rc == 1 and "expected on
 # a file of another user: titer as root without 'user' trusts only root's files (a user namespace maps uid 1)
 OTHER = os.path.join(work, "other.pw")
 put(OTHER, PW1 + "\n")
-p = subprocess.run(["unshare", "--user", "--map-root-user", "--map-users=auto", "--map-groups=auto", "sh", "-c",
-                    'chown 1 "$1" && exec "$2" -t -c "$3"', "sh", OTHER, TITER,
-                    conf("other.conf", BASE.replace(PWF, OTHER))], capture_output=True, text=True, timeout=30)
+if shutil.which("unshare"):
+    p = subprocess.run(["unshare", "--user", "--map-root-user", "--map-users=auto", "--map-groups=auto", "sh", "-c",
+                        'chown 1 "$1" && exec "$2" -t -c "$3"', "sh", OTHER, TITER,
+                        conf("other.conf", BASE.replace(PWF, OTHER))], capture_output=True, text=True, timeout=30)
+elif os.geteuid() == 0:                         # the BSDs, run as root: uid 1 (daemon) owns the file
+    os.chown(OTHER, 1, -1)
+    p = subprocess.run([TITER, "-t", "-c", conf("other.conf", BASE.replace(PWF, OTHER))], capture_output=True, text=True,
+                       timeout=30)
+else:
+    p = subprocess.CompletedProcess([], 1, "", "unshare: none here (the BSDs: run the test as root for this check)")
 outputs.append(p.stdout + p.stderr)
 if "chown" in p.stderr and "invalid" in p.stderr.lower() or "unshare:" in p.stderr:
     print(f"skip a file of another user: no subordinate uids here ({p.stderr.strip()[:200]})")

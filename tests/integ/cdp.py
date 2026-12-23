@@ -88,6 +88,9 @@ class Browser:
         self.events, self.pending = [], collections.deque()
         self.page("Page.enable")
         self.page("Security.enable")
+        # the state Security.enable reports (before its answer) is the one of the blank tab: only the states that
+        # follow the navigation are the page's
+        first = len(self.events)
         nav = self.page("Page.navigate", {"url": url})
         deadline = time.time() + bound
         loaded = bool(nav.get("errorText"))
@@ -105,7 +108,7 @@ class Browser:
         end = time.time() + 2
         state = cert = None
         while True:
-            for m in self.events:
+            for m in self.events[first:]:
                 if m.get("method") == "Security.visibleSecurityStateChanged":
                     v = m["params"]["visibleSecurityState"]
                     state, cert = v.get("securityState"), v.get("certificateSecurityState") or {}

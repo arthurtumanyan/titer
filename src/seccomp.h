@@ -35,6 +35,20 @@ uint32_t seccomp_arch(void);
 
 #endif
 
+/* OpenBSD: whether the pledge keeps "wroute", which setsockopt SO_RTABLE (the rule word mark: the routing table of
+ * the connection) needs: when the rules titer starts with use a mark; set before seccomp_apply. seccomp_route_ok:
+ * whether a mark can be applied now (no pledge yet, or one that kept "wroute"); true on the other systems. */
+void seccomp_route(bool on);
+bool seccomp_route_ok(void);
+/* OpenBSD: whether the pledge keeps "route" and "wroute" for a dev (the interface's routing table, and the route to the
+ * destination read, src/egress.c): when the rules titer starts with use a dev. seccomp_route_dev_ok: whether a dev
+ * can be applied now; true on the other systems. */
+void seccomp_route_dev(bool on);
+/* OpenBSD: the pledge keeps "recvfd" (without the feature upgrade too) for the sockets of titer-opener: a quic
+ * listener; a no-op on the other systems */
+void seccomp_recvfd(bool on);
+bool seccomp_route_dev_ok(void);
+
 /* Installs the filter for mode; inherited: titer started from a binary upgrade. OpenBSD: pledge(2) (pledge.c). */
 bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen);
 

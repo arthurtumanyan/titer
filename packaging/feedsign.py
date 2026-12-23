@@ -26,7 +26,7 @@ one link (fstat of the open descriptor), an output is created new (O_EXCL), so a
 index is read or written (by the SDK image, which writes the unsigned apk index) is refused instead of followed.
 Exit 0: done; 1: a refused input (named) or a failed openssl; 2: usage.
 """
-import base64, hashlib, io, os, re, stat, struct, subprocess, sys, tarfile, tempfile
+import base64, errno, hashlib, io, os, re, stat, struct, subprocess, sys, tarfile, tempfile
 
 ED_PRIV_DER = bytes.fromhex("302e020100300506032b657004220420")   # PKCS#8 of an Ed25519 seed
 ED_PUB_DER = bytes.fromhex("302a300506032b6570032100")              # SubjectPublicKeyInfo of an Ed25519 key
@@ -39,12 +39,16 @@ def die(msg):
 MAX_INPUT = 256 << 20
 
 
+# open(2) with O_NOFOLLOW on a symbolic link: ELOOP on Linux and OpenBSD, EMLINK on FreeBSD
+SYMLINK_ERRNOS = (errno.ELOOP, errno.EMLINK)
+
+
 def read_file(path):
     """the bytes of the regular file path: no symbolic link (O_NOFOLLOW), one link, at most MAX_INPUT bytes"""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as e:
-        die(f"{path}: {e.strerror}" + (" (a symbolic link)" if e.errno == 40 else ""))
+        die(f"{path}: {e.strerror}" + (" (a symbolic link)" if e.errno in SYMLINK_ERRNOS else ""))
     with os.fdopen(fd, "rb") as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:

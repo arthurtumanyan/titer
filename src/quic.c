@@ -178,6 +178,7 @@ void quic_hello_init(quic_hello_state *s)
     s->dcid_len = 0;
     s->need = 0;
     s->pns = 0;
+    s->small = false;
     memset(s->seen, 0, sizeof s->seen);
 }
 
@@ -192,6 +193,7 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
     if (s->result != QUIC_MORE)
         return s->result;
     bool first = s->version == 0, used = false, small = false;
+    s->small = false;
     const uint8_t *fdcid = NULL;     /* the connection ID of the datagram's first packet */
     size_t fdcid_len = 0;
     rd_t r = rd_init(dgram, len);
@@ -244,15 +246,19 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
          * ClientHellos: Initials in datagrams below 1200 bytes, a packet number used before
          * (numbers from 64 on are not expected before the hello is complete: refused below) */
         if (len < QUIC_MIN_DGRAM) {
-            small = true;
+            small = s->small = true;
             continue;
         }
         if (!s->version)
             s->version = ver;
         /* an authenticated Initial that titer cannot place is refused, never skipped: a server
          * reads an Initial whatever its packet number, and one behind a packet of another
-         * connection ID is read by a server that does not ignore it (RFC 9000 section 12.2) */
-        if (pn >= 64 || dcid.len != fdcid_len || memcmp(rd_ptr(&dcid), fdcid, fdcid_len) != 0)
+         * connection ID is read by a server that does not ignore it (RFC 9000 section 12.2).
+         * So is one whose fixed bit is 0 or whose reserved bits (unprotected in scratch[0]) are
+         * not: most servers drop it or close the connection (RFC 9000 section 17.2), one that
+         * advertised grease_quic_bit (RFC 9287) reads it, and titer cannot tell which */
+        if (pn >= 64 || !(b0 & 0x40) || (scratch[0] & 0x0c) || dcid.len != fdcid_len ||
+            memcmp(rd_ptr(&dcid), fdcid, fdcid_len) != 0)
             return finish(s, QUIC_MALFORMED);
         if (s->pns >> pn & 1)
             continue;

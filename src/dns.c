@@ -12,9 +12,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "priv.h"
 #include "account.h"
 #include "clientaddr.h"
 #include "dns.h"
+#include "inthost.h"
 #include "evq.h"
 #include "live.h"
 #include "log.h"
@@ -179,6 +181,7 @@ typedef struct client {                 /* a client's TCP connection: one query 
     size_t   olen, opos;
     struct pend *busy;                  /* the query forwarded for it */
     uint64_t idle_at;                   /* closed then: no query since the last answer, or the answer not taken */
+    uint64_t first_by;                  /* no byte read yet: a drain waits for its first query until then (0: read) */
     struct client *prev, *next;
 } client;
 
@@ -206,7 +209,7 @@ typedef struct pend {                   /* a forwarded query */
 } pend;
 
 static const config *g_c;               /* the configuration started with: the listeners */
-static lsock g_ls[4 * CFG_MAX_LISTENERS];   /* UDP and TCP; twice for "*:PORT" on OpenBSD */
+static lsock g_ls[4 * CFG_MAX_LISTENERS];   /* UDP and TCP; twice for "*:PORT" on the BSDs */
 static size_t g_nls;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     /* g_ls against dns_fds */
 static int g_ep = -1, g_wake = -1, g_wake_r = -1;   /* its evq; its wake-up (written, waited on) */
@@ -276,7 +279,8 @@ static int open_sock(const listener_cfg *l, int type, char *err, size_t errlen)
     bool v6 = l->addr.ss_family == AF_INET6;
     if (v6) {
         const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)&l->addr;
-        bool any = IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr) && l->dual_stack;
+        listener_cfg twin;
+        bool any = IN6_IS_ADDR_UNSPECIFIED(&a6->sin6_addr) && l->dual_stack && !listener_v4_split(l, &twin);
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, any ? &zero : &one, sizeof one);
     }
     /* the address each query came to: the answer's address, and the reply's source */
@@ -292,13 +296,35 @@ static int open_sock(const listener_cfg *l, int type, char *err, size_t errlen)
         close(fd);
         return -1;
     }
-    if (bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0 ||
+    if (priv_bind(fd, (const struct sockaddr *)&l->addr, l->addr_len) != 0 ||
         (type == SOCK_STREAM && listen(fd, (int)l->backlog) != 0)) {
         snprintf(err, errlen, "listen %s dns (%s): %s", a, what, strerror(errno));
         close(fd);
         return -1;
     }
     return fd;
+}
+
+/* The UDP and TCP sockets of listener i at the address of l (its own, or the IPv4 one of "*:PORT" on the BSDs): the
+ * previous titer's in a binary upgrade, else new */
+static bool add_socks(const listener_cfg *l, uint32_t i, char *err, size_t errlen)
+{
+    int u = upgrade_take(udp_at, &l->addr), t = upgrade_take(sysd_listens_at, &l->addr);
+    if (u >= 0 || t >= 0) {
+        char a[64];
+        sockaddr_format(&l->addr, a, sizeof a);
+        log_info("listen %s dns: the %s from the previous titer", a,
+                 u >= 0 && t >= 0 ? "UDP and TCP sockets" : u >= 0 ? "UDP socket" : "TCP socket");
+    }
+    if (u < 0)
+        u = open_sock(l, SOCK_DGRAM, err, errlen);
+    if (u >= 0 && t < 0)
+        t = open_sock(l, SOCK_STREAM, err, errlen);
+    if (u >= 0)
+        g_ls[g_nls++] = make_lsock(K_UDP, u, i, l);
+    if (t >= 0)
+        g_ls[g_nls++] = make_lsock(K_TCPL, t, i, l);
+    return u >= 0 && t >= 0;
 }
 
 bool dns_open(const config *c, char *err, size_t errlen)
@@ -308,32 +334,11 @@ bool dns_open(const config *c, char *err, size_t errlen)
         const listener_cfg *l = &c->listeners[i];
         if (l->mode != LM_DNS)
             continue;
-        int u = upgrade_take(udp_at, &l->addr), t = upgrade_take(sysd_listens_at, &l->addr);
-        if (u >= 0 || t >= 0) {
-            char a[64];
-            sockaddr_format(&l->addr, a, sizeof a);
-            log_info("listen %s dns: the %s from the previous titer", a,
-                     u >= 0 && t >= 0 ? "UDP and TCP sockets" : u >= 0 ? "UDP socket" : "TCP socket");
-        }
-        if (u < 0)
-            u = open_sock(l, SOCK_DGRAM, err, errlen);
-        if (u >= 0 && t < 0)
-            t = open_sock(l, SOCK_STREAM, err, errlen);
-        if (u >= 0)
-            g_ls[g_nls++] = make_lsock(K_UDP, u, i, l);
-        if (t >= 0)
-            g_ls[g_nls++] = make_lsock(K_TCPL, t, i, l);
-        if (u < 0 || t < 0)
+        if (!add_socks(l, i, err, errlen))
             return false;
-        listener_cfg v4;
-        if (listener_v4_twin(l, &v4)) {             /* "*:PORT" where IPv6 sockets take no IPv4 */
-            if ((u = open_sock(&v4, SOCK_DGRAM, err, errlen)) < 0)
-                return false;
-            g_ls[g_nls++] = make_lsock(K_UDP, u, i, &v4);
-            if ((t = open_sock(&v4, SOCK_STREAM, err, errlen)) < 0)
-                return false;
-            g_ls[g_nls++] = make_lsock(K_TCPL, t, i, &v4);
-        }
+        listener_cfg v4;                            /* "*:PORT" on the BSDs: IPv4 on sockets of its own */
+        if (listener_v4_split(l, &v4) && !add_socks(&v4, i, err, errlen))
+            return false;
     }
     return true;
 }
@@ -507,8 +512,9 @@ static const char *qtype_name(uint16_t t, char *buf, size_t n);
 /* ---------------------------------------------------------------------------
  * The access log and the counters: one line and one count per query that gets an answer
  * ------------------------------------------------------------------------- */
-enum { DA_ANSWERED, DA_BLOCKED, DA_NODATA, DA_FORWARDED, DA_SERVFAIL, DA_REFUSED, DA_KINDS };
-static const char *const DA_NAME[DA_KINDS] = { "answered", "blocked", "nodata", "forwarded", "servfail", "refused" };
+enum { DA_ANSWERED, DA_BLOCKED, DA_NODATA, DA_FORWARDED, DA_SERVFAIL, DA_REFUSED, DA_INTERNAL, DA_KINDS };
+static const char *const DA_NAME[DA_KINDS] = { "answered", "blocked", "nodata", "forwarded", "servfail", "refused",
+                                               "internal" };
 static atomic_uint_fast64_t g_queries[CFG_MAX_LISTENERS][DA_KINDS];
 static atomic_uint_fast64_t g_fwd_failures;     /* tries that got no usable reply */
 
@@ -630,12 +636,15 @@ static void pend_fail(pend *p)
     char a[64];
     sockaddr_format(&p->to, a, sizeof a);
     log_debug("dns: no answer from the servers (last %s): SERVFAIL", a);
-    dns_question q = { .id = p->cid, .rd = p->msg[2] & 1, .qend = p->qend };
+    uint8_t *m = p->msg;                            /* the client's query */
+    size_t len = p->len, qend = p->qend;
+    unsigned pos = 0;
+    dns_question q = { .id = p->cid, .rd = m[2] & 1, .qend = qend };
     origin o = { .li = p->li, .cl = p->cl, .peer = &p->peer, .ctl = p->ctl, .ctllen = p->ctllen };
-    put16(p->msg, p->cid);
-    size_t ab = p->cl || !p->tcp ? reply_code(&o, p->msg, &q, DNS_SERVFAIL) : 0;
-    dns_parse_query(p->msg, p->len, &q);           /* the name and type, for the access log */
-    query_done(p->li, &p->peer, &q, DA_SERVFAIL, DNS_SERVFAIL, 0, p->start_ms, p->len + (p->tcp ? 2 : 0), ab, p->tcp);
+    put16(m, p->cid);
+    size_t ab = p->cl || !p->tcp ? reply_code(&o, m, &q, DNS_SERVFAIL) : 0;
+    dns_parse_query(m, len, &q);                    /* the name and type, for the access log */
+    query_done(p->li, &p->peer, &q, DA_SERVFAIL, DNS_SERVFAIL, pos, p->start_ms, len + (p->tcp ? 2 : 0), ab, p->tcp);
     pend_free(p);
 }
 
@@ -660,9 +669,9 @@ static void pend_done(pend *p, uint8_t *r, size_t n)
 {
     if (!dns_reply_matches(p->msg, p->qend, p->id, r, n))
         return;                                     /* not the reply to this query: wait for it */
-    put16(r, p->cid);
     origin o = { .li = p->li, .cl = p->cl, .peer = &p->peer, .ctl = p->ctl, .ctllen = p->ctllen };
     int rcode = r[3] & 0xf;                         /* the server's (an extended RCODE of EDNS left out) */
+    put16(r, p->cid);
     size_t ab = p->cl || !p->tcp ? answer(&o, r, n) : 0;
     dns_question q;
     dns_parse_query(p->msg, p->len, &q);
@@ -676,8 +685,10 @@ static void pend_done(pend *p, uint8_t *r, size_t n)
     pend_free(p);
 }
 
-static void forward(const origin *o, const uint8_t *m, size_t n, const dns_question *q,
-                    const struct sockaddr_storage *peer, uint64_t start_ms)
+/* A pend for the client's query m (its question q), not sent yet; NULL when there is no room (the client got
+ * SERVFAIL). */
+static pend *pend_new(const origin *o, const uint8_t *m, size_t n, const dns_question *q,
+                      const struct sockaddr_storage *peer, uint64_t start_ms)
 {
     pend *p = g_npend < DNS_PENDING ? calloc(1, sizeof *p) : NULL;
     uint8_t *copy = p ? malloc(n) : NULL;
@@ -687,7 +698,7 @@ static void forward(const origin *o, const uint8_t *m, size_t n, const dns_quest
         bool tcp = o->cl != NULL;                   /* before the answer: it may free o->cl */
         size_t ab = reply_code(o, m, q, DNS_SERVFAIL);
         query_done(o->li, peer, q, DA_SERVFAIL, DNS_SERVFAIL, 0, start_ms, n + (tcp ? 2 : 0), ab, tcp);
-        return;
+        return NULL;
     }
     memcpy(copy, m, n);
     *p = (pend){ .kind = K_UP, .fd = -1, .tcp = o->cl != NULL, .cl = o->cl, .li = o->li, .msg = copy, .len = n,
@@ -706,7 +717,15 @@ static void forward(const origin *o, const uint8_t *m, size_t n, const dns_quest
     g_npend++;
     if (o->cl)
         o->cl->busy = p;
-    pend_try(p);
+    return p;
+}
+
+static void forward(const origin *o, const uint8_t *m, size_t n, const dns_question *q,
+                    const struct sockaddr_storage *peer, uint64_t start_ms)
+{
+    pend *p = pend_new(o, m, n, q, peer, start_ms);
+    if (p)
+        pend_try(p);
 }
 
 static void unmap(struct sockaddr_storage *ss)
@@ -731,6 +750,43 @@ static const char *qtype_name(uint16_t t, char *buf, size_t n)
     }
 }
 
+/* A question for an internal host (src/inthost.h), before any rule: A with the IPv4 address the query came to, AAAA
+ * with the IPv6 one, or the addresses of answer=; never a loopback or link-local address (an empty answer then: a
+ * client would find its own machine there); other types an empty answer, so that no HTTPS record leads elsewhere. */
+static void internal_answer(const origin *o, const uint8_t *m, size_t n, const dns_question *q,
+                            const struct sockaddr_storage *peer, uint64_t start_ms, const listener_cfg *l)
+{
+    dns_addrs a = { .ttl = l->ttl };
+    if (l->n_answer4 || l->n_answer6) {
+        a.n4 = l->n_answer4;
+        a.n6 = l->n_answer6;
+        memcpy(a.a4, l->answer4, sizeof a.a4);
+        memcpy(a.a6, l->answer6, sizeof a.a6);
+    } else {
+        struct sockaddr_storage at = o->local;
+        if (!at.ss_family) {
+            at = l->addr;
+            unmap(&at);
+        }
+        if (!inthost_addr_ok(&at)) {
+            char tb[16];
+            log_debug("dns: %s %s: the query came to a loopback or link-local address and the listener has no "
+                      "answer=: an empty answer", q->name, qtype_name(q->qtype, tb, sizeof tb));
+        } else if (at.ss_family == AF_INET) {
+            a.n4 = 1;
+            a.a4[0] = ((const struct sockaddr_in *)&at)->sin_addr;
+        } else if (at.ss_family == AF_INET6) {
+            a.n6 = 1;
+            a.a6[0] = ((const struct sockaddr_in6 *)&at)->sin6_addr;
+        }
+    }
+    uint8_t out[512];
+    bool tcp = o->cl != NULL;
+    size_t k = dns_build(m, q, DNS_NOERROR, &a, out, sizeof out);
+    size_t ab = k ? answer(o, out, k) : 0;              /* may free o->cl: peer is a copy */
+    query_done(o->li, peer, q, DA_INTERNAL, DNS_NOERROR, 0, start_ms, n + (tcp ? 2 : 0), ab, tcp);
+}
+
 /* One query from a client: answered by titer (a rule of its listener matches the name) or forwarded. */
 static void query(const origin *o, const uint8_t *m, size_t n)
 {
@@ -749,6 +805,19 @@ static void query(const origin *o, const uint8_t *m, size_t n)
         return;
     }
     const listener_cfg *l = &g_c->listeners[o->li];
+    /* the router's own names of the configuration in use (a reload changes them; g_c is the start's, for the
+     * listeners only) */
+    bool internal = false, under = false;
+    if (q.name_ok && q.qclass == DNS_IN) {
+        const config *lc = live_acquire();
+        internal = inthost_kind(lc ? lc : g_c, q.name) != 0;
+        under = !internal && inthost_under(lc ? lc : g_c, q.name);
+        live_release(lc);
+    }
+    if (internal) {
+        internal_answer(o, m, n, &q, &peer, start_ms, l);
+        return;
+    }
     const rule_t *rule = NULL;
     ruleset *rs = NULL;
     if (l->name[0] && q.name_ok && q.qclass == DNS_IN) {
@@ -763,6 +832,17 @@ static void query(const origin *o, const uint8_t *m, size_t n)
     }
     char who[64], tb[16];
     sockaddr_ip(&peer, who, sizeof who);
+    if (!rule && under) {
+        /* a name under an internal host that no rule names: the suffix never leaves titer */
+        rules_release(rs);
+        uint8_t out[512];
+        bool tcp = o->cl != NULL;
+        dns_addrs a = { .ttl = l->ttl };
+        size_t k = dns_build(m, &q, DNS_NXDOMAIN, &a, out, sizeof out);
+        size_t ab = k ? answer(o, out, k) : 0;
+        query_done(o->li, &peer, &q, DA_INTERNAL, DNS_NXDOMAIN, 0, start_ms, n + (tcp ? 2 : 0), ab, tcp);
+        return;
+    }
     if (!rule) {
         log_debug("dns: %s %s from %s: forwarded", q.name_ok ? q.name : "(not a host name)",
                   qtype_name(q.qtype, tb, sizeof tb), who);
@@ -919,7 +999,8 @@ static void tcp_accept(lsock *s)
         if (FEAT_account)
             account_tcp_seen(&peer);                /* the handshake proved the address (dns_source_proven) */
         *cl = (client){ .kind = K_CLIENT, .fd = fd, .li = s->li, .peer = peer,
-                        .idle_at = mono_ms() + DNS_TCP_IDLE_MS, .next = g_clients };
+                        .idle_at = mono_ms() + DNS_TCP_IDLE_MS, .first_by = mono_ms() + DNS_DRAIN_FIRST_MS,
+                        .next = g_clients };
         socklen_t ll = sizeof cl->local;
         if (getsockname(fd, (struct sockaddr *)&cl->local, &ll) != 0)
             cl->local.ss_family = 0;
@@ -971,6 +1052,7 @@ static void client_io(client *cl, uint32_t ev)
             return;
         }
         cl->have += (size_t)k;
+        cl->first_by = 0;
         if (!cl->q && cl->have == 2) {
             cl->len = get16(cl->lenb);
             cl->have = 0;
@@ -1115,10 +1197,13 @@ static int expire(void)
             next = p->deadline;
     for (client *c = g_clients, *nx; c; c = nx) {
         nx = c->next;
-        if (!c->busy && (c->idle_at <= now || (g_drained && client_idle(c))))
-            client_free(c);                         /* g_drained: a client with nothing under way */
-        else if (!c->busy && c->idle_at < next)
-            next = c->idle_at;
+        /* g_drained: a client with nothing under way; one accepted just before, whose query is on its way (it
+         * connected, then sends), is waited for a moment: closed before it, the query would meet a reset */
+        bool fresh = g_drained && c->first_by > now;
+        if (!c->busy && (c->idle_at <= now || (g_drained && !fresh && client_idle(c))))
+            client_free(c);
+        else if (!c->busy && (fresh ? c->first_by : c->idle_at) < next)
+            next = fresh ? c->first_by : c->idle_at;
     }
     if (next == UINT64_MAX)
         return -1;

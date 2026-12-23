@@ -3,7 +3,8 @@
  * QUIC Initial parsing and its crypto: FIPS 197 C.1 (AES-128), the GCM spec test cases 1-4
  * (McGrew and Viega, as in NIST SP 800-38D validation), RFC 4231 (HMAC-SHA256), RFC 5869
  * test case 1 (HKDF), the client Initials of RFC 9001 A.2 and RFC 9369 A.2 (golden files),
- * and Initials built here: split, reordered, overlapping and coalesced CRYPTO data.
+ * and Initials built here: split, reordered, overlapping and coalesced CRYPTO data, and Initials a
+ * server drops (the fixed bit 0, a reserved bit set).
  */
 #include <stdlib.h>
 #include "t.h"
@@ -248,6 +249,7 @@ static void rfc_packets(void)
 static const uint8_t DCID[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
 static size_t min_frames = 20;    /* build() pads the frames to this many bytes */
 static size_t scid_len = 3;
+static uint8_t first_flip;        /* build() flips these bits of the first byte before protection */
 
 static size_t put_varint(uint8_t *o, uint64_t v, int n)    /* n = 1, 2, 4 or 8 bytes */
 {
@@ -285,7 +287,7 @@ static size_t build(uint8_t *out, uint32_t ver, const uint8_t *dcid, size_t dlen
     quic_initial_keys(&ks, ver, dcid, dlen);
     size_t k = 0;
     unsigned type = ver == QUIC_V2 ? 1 : 0;
-    out[k++] = (uint8_t)(0xc0 | type << 4 | (unsigned)(pnlen - 1));
+    out[k++] = (uint8_t)((0xc0 | type << 4 | (unsigned)(pnlen - 1)) ^ first_flip);
     out[k++] = (uint8_t)(ver >> 24); out[k++] = (uint8_t)(ver >> 16);
     out[k++] = (uint8_t)(ver >> 8); out[k++] = (uint8_t)ver;
     out[k++] = (uint8_t)dlen;
@@ -399,6 +401,28 @@ static void built_packets(void)
         n2 = build(d + n, ver, NULL, 0, 0, 2, fr, fl);         /* a valid one behind it */
         quic_hello_init(&st);
         CHECK_EQ(feed(&st, d, n + n2), QUIC_MALFORMED);
+        /* the fixed bit 0, or a reserved bit set (under header protection): a server drops the
+         * packet or closes the connection, so the hello is refused, never read; below 1200
+         * bytes it is not read either */
+        static const uint8_t flips[] = { 0x40, 0x08, 0x04, 0x0c };
+        for (size_t i = 0; i < sizeof flips; i++) {
+            first_flip = flips[i];
+            n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+            quic_hello_init(&st);
+            CHECK_EQ(raw_feed(&st, d, n), QUIC_IGNORED);
+            CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);
+            CHECK_EQ(st.version, ver);                         /* authenticated: QUIC, refused */
+        }
+        first_flip = 0;
+        fl = crypto_frame(fr, 0, hello, half);                 /* the rest of the hello in such an Initial */
+        n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+        fl = crypto_frame(fr, half, hello + half, hello_len - half);
+        first_flip = 0x40;
+        n2 = build(d2, ver, NULL, 0, 1, 2, fr, fl);
+        first_flip = 0;
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_MORE);
+        CHECK_EQ(feed(&st, d2, n2), QUIC_MALFORMED);
         /* the 4-byte handshake header alone, then the rest */
         fl = crypto_frame(fr, 0, hello, 2);
         n = build(d, ver, NULL, 0, 0, 1, fr, fl);

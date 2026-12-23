@@ -73,6 +73,7 @@ def http(conn, rec):
     hdr = {l.split(":", 1)[0].lower(): l.split(":", 1)[1].strip() for l in lines[1:] if ":" in l}
     rec["host_header"] = hdr.get("host")
     rec["headers"] = [l.split(":", 1)[0].lower() for l in lines[1:] if ":" in l]
+    rec["youtube_restrict"] = [l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("youtube-restrict:")]
     rec["via"] = [l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("via:")]
     method, path = lines[0].split(" ")[:2]
     if method == "POST" and path == "/sha":
@@ -94,6 +95,22 @@ def http(conn, rec):
         while left:
             conn.sendall(chunk[:min(left, 65536)])
             left -= min(left, 65536)
+        rec["sent"] = n
+        return
+    elif path.startswith("/bytes/") and int(path[7:]) > 1 << 20:
+        # a large body streamed as it is computed (the bytes of pattern(n)): computed whole first, 50 MB took 9 s on a
+        # slower host, longer than a relay's idle timeout of the tests, which then ended the silent connection
+        n = int(path[7:])
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % n)
+        out, i, left = bytearray(), 0, n
+        while left:
+            while len(out) < min(left, 65536):
+                out += hashlib.sha256(i.to_bytes(8, "big")).digest()
+                i += 1
+            k = min(left, 65536)
+            conn.sendall(bytes(out[:k]))
+            del out[:k]
+            left -= k
         rec["sent"] = n
         return
     elif path.startswith("/bytes/"):
@@ -168,6 +185,40 @@ def read_proxy_header(conn):
     return {"version": 1, "src": fmt.format(parts[2], parts[4]), "dst": fmt.format(parts[3], parts[5])}
 
 
+def peek_sni(conn):
+    """The server_name of the ClientHello waiting on conn, read without taking it (MSG_PEEK), or None. A
+    TLS library calls its SNI callback only on some paths (LibreSSL not before a HelloRetryRequest)."""
+    conn.settimeout(5)
+    d, end = b"", time.monotonic() + 5
+    try:
+        while time.monotonic() < end:
+            d = conn.recv(16384, socket.MSG_PEEK)
+            if not d or d[0] != 0x16 or (len(d) >= 5 and len(d) >= 5 + int.from_bytes(d[3:5], "big")):
+                break
+            time.sleep(0.01)
+    except OSError:
+        return None
+    finally:
+        conn.settimeout(None)
+    try:
+        if len(d) < 9 or d[0] != 0x16 or d[5] != 1:
+            return None
+        i = 9 + 2 + 32                                  # record and handshake headers, version, random
+        i += 1 + d[i]                                   # session id
+        i += 2 + int.from_bytes(d[i:i + 2], "big")      # cipher suites
+        i += 1 + d[i]                                   # compression methods
+        stop = i + 2 + int.from_bytes(d[i:i + 2], "big")
+        i += 2
+        while i + 4 <= stop:
+            t, n = int.from_bytes(d[i:i + 2], "big"), int.from_bytes(d[i + 2:i + 4], "big")
+            if t == 0 and d[i + 6] == 0:                # server_name, host_name
+                return d[i + 9:i + 9 + int.from_bytes(d[i + 7:i + 9], "big")].decode("ascii")
+            i += 4 + n
+    except (IndexError, UnicodeDecodeError):
+        pass
+    return None
+
+
 def handle(conn, port, ctx):
     try:
         rec = {"port": port, "peer": conn.getpeername()[0], "local": conn.getsockname()[0]}
@@ -176,11 +227,12 @@ def handle(conn, port, ctx):
         return
     try:
         if port == 443:
+            raw_sni = peek_sni(conn)
             conn = ctx.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
             try:
                 conn.do_handshake()
             finally:                        # the name is known also when the handshake fails
-                rec["sni"] = getattr(conn, "titer_sni", None)
+                rec["sni"] = getattr(conn, "titer_sni", None) or raw_sni
             rec["tls_version"] = conn.version()
             http(conn, rec)
         elif port == 80:
@@ -230,7 +282,12 @@ def handle(conn, port, ctx):
             time.sleep(0.3)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         elif port == 8008:
-            pass
+            # FIN at once; then the ClientHello is read, since a close with unread bytes sends a reset instead
+            # (RFC 1122 4.2.2.13), which is what a slower thread sees when the ClientHello came first
+            conn.shutdown(socket.SHUT_WR)
+            conn.settimeout(5)
+            while conn.recv(65536):
+                pass
         elif port == 8013:
             conn.recv(1)            # after the first bytes (a check's ClientHello), not at accept
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -256,6 +313,16 @@ def handle(conn, port, ctx):
     finally:
         log(rec)
         try:
+            if port in (443, 80):
+                # FIN first, then what the client still sends (TLS: its close_notify) read away: a close with
+                # unread bytes is a reset (RFC 1122 4.2.2.13), and whether they came yet is a matter of timing
+                conn.shutdown(socket.SHUT_WR)
+                conn.settimeout(2)
+                while conn.recv(65536):
+                    pass
+        except OSError:
+            pass
+        try:
             conn.close()
         except OSError:
             pass
@@ -276,7 +343,10 @@ def listening(family, port):
 def serve(family, port, ctx):
     s = listening(family, port)
     while True:
-        c, _ = s.accept()
+        try:
+            c, _ = s.accept()
+        except ConnectionAbortedError:      # reset while queued (FreeBSD, OpenBSD): the port goes on
+            continue
         threading.Thread(target=handle, args=(c, port, ctx), daemon=True).start()
 
 

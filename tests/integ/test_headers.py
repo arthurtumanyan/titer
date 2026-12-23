@@ -69,7 +69,23 @@ def check(name, ok, detail=""):
 # After answering it half-closes and reads on until the end (at most 5 s), then logs the request
 # line, the fields, the body and every byte received.
 ORIGIN = r"""
-import base64, errno, fcntl, hashlib, json, os, socket, struct, sys, termios, threading, time
+import base64, errno, fcntl, hashlib, json, os, socket, struct, subprocess, sys, termios, threading, time
+
+
+def outq(c):
+    # bytes of c sent but not acknowledged yet (or not sent): TIOCOUTQ on Linux, FIONWRITE on FreeBSD; OpenBSD
+    # has no such ioctl for a socket, netstat's Send-Q of the connection says it
+    if sys.platform.startswith("linux"):
+        return struct.unpack("i", fcntl.ioctl(c, termios.TIOCOUTQ, b"\0" * 4))[0]
+    if sys.platform.startswith("freebsd"):
+        return struct.unpack("i", fcntl.ioctl(c, 0x40046677, b"\0" * 4))[0]      # FIONWRITE, sys/filio.h
+    me, peer = c.getsockname(), c.getpeername()
+    out = subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True).stdout
+    for l in out.splitlines():
+        x = l.split()
+        if len(x) >= 5 and x[3] == f"{me[0]}.{me[1]}" and x[4] == f"{peer[0]}.{peer[1]}":
+            return int(x[2])
+    return 0
 logpath = sys.argv[1]
 lock = threading.Lock()
 
@@ -90,7 +106,9 @@ def pattern(n):
 
 class Rd:
     def __init__(self, c):
-        self.c, self.buf, self.raw = c, b"", b""
+        # bytearray: appending to bytes copies the whole, which is quadratic for a large body read in small pieces
+        # (8 MiB in 4 KiB reads: 2 s here, 21 s on OpenBSD, whose malloc returns large blocks to the system)
+        self.c, self.buf, self.raw = c, b"", bytearray()
     def more(self):
         d = self.c.recv(65536)
         if not d:
@@ -166,7 +184,7 @@ def handle(c):
             raise EOFError
         if path == "/continue":
             c.sendall(b"HTTP/1.1 100 Continue\r\nServer: origin/1\r\nSet-Cookie: early=1\r\n\r\n")
-        body = b""
+        body = bytearray()
         if hdr.get("transfer-encoding", "").lower() == "chunked":
             while True:
                 size = int(rd.until(b"\r\n").split(b";")[0].strip(), 16)
@@ -209,7 +227,7 @@ def handle(c):
             open(logpath + ".held", "w").close()
             wait(lambda: os.path.exists(logpath + ".go"))
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
-            if wait(lambda: not struct.unpack("i", fcntl.ioctl(c, termios.TIOCOUTQ, b"\0" * 4))[0]):
+            if wait(lambda: not outq(c)):
                 open(logpath + ".sent", "w").close()       # acknowledged: all in titer's receive queue
             # its end came first (CLOSE-WAIT), so the kernel records a reset as EPIPE
             if wait(lambda: c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in (errno.ECONNRESET, errno.EPIPE)):
@@ -255,7 +273,7 @@ while True:
 
 hosts = os.path.join(work, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n10.2.0.2 px.test\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 lab = netlab.Lab("")
 olog = os.path.join(work, "origin.log")
 org = lab.start(lab.server, sys.executable, "-I", "-c", ORIGIN, olog, stdout=subprocess.PIPE, text=True)
@@ -381,8 +399,7 @@ EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 def cpu():
     """titer's CPU time so far (user + system, seconds): a busy loop shows here, not in the bytes"""
-    f = open(f"/proc/{t.pid}/stat").read().rsplit(")", 1)[1].split()
-    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+    return netlab.cpu_seconds(t.pid)
 
 
 def pattern(n):
@@ -808,13 +825,11 @@ def wait_for(cond, bound):
 
 def close_wait():
     """titer's accepted connections in CLOSE-WAIT (a client sent its end; one that resets is gone)"""
-    r = subprocess.run(["ss", "-tnH", "state", "close-wait", "( sport = :8080 )"], capture_output=True, text=True)
-    return r.stdout.splitlines()
+    return [s for s in netlab.tcp_sockets() if s["state"] == "CLOSE-WAIT" and s["lport"] == 8080]
 
 
 def all_stopped(pid):
-    return all(open(f"/proc/{pid}/task/{k}/stat").read().rsplit(")", 1)[1].split()[0] in "tT"
-               for k in os.listdir(f"/proc/{pid}/task"))
+    return netlab.stopped(pid)
 
 
 # the same reset in the order that reaches titer's write of the head: titer is stopped while the

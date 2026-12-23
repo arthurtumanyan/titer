@@ -4,7 +4,8 @@
  * denied request, 502/504/508 for a connection that failed before anything was relayed; HTML for a client that
  * accepts text/html, else a line of text. A page is the built-in one or a template read from a file with every
  * configuration version; its placeholders {{host}}, {{rule}}, {{client}}, {{time}}, {{id}},
- * {{status}}, {{reason}} and {{detail}} are replaced by the facts of the answer, HTML-escaped.
+ * {{status}}, {{reason}} and {{detail}} are replaced by the facts of the answer, HTML-escaped. The same for
+ * the pages of auth_page (407) and limit_page (429, 503).
  */
 #ifndef TITER_DENYPAGE_H
 #define TITER_DENYPAGE_H
@@ -42,6 +43,10 @@ typedef struct {
     const char *detail;                 /* one sentence of titer's own on the cause */
 } dp_facts;
 
+/* The kinds of page: a denial (deny_page, 403), a failure before anything was relayed (error_page, 502), a proxy
+ * login asked for (auth_page, 407), a connection over a limit (limit_page, 429) */
+enum { DP_DENY, DP_ERROR, DP_AUTH, DP_LIMIT, DP_KINDS };
+
 /* The answer: a 403 head with Content-Type, Content-Length, Cache-Control: no-store and
  * Connection: close, then the body (none when head_only, a HEAD request): the page of p (NULL: the
  * built-in one) when html, else "Forbidden\n". malloc'd, its length in *n; NULL: out of memory. */
@@ -54,6 +59,13 @@ char *dp_answer(const denypage *p, const dp_facts *f, bool html, bool head_only,
  * ": " and f->detail. malloc'd, its length in *n; NULL: out of memory. */
 char *dp_answer_ex(const denypage *p, bool error, const dp_facts *f, const char *extra, bool html, bool head_only,
                    size_t *n);
+
+/* The answer of a kind (DP_*): as dp_answer_ex, with the status line f->status (its default by kind: 403, 502, 407,
+ * 429), the page of p (NULL: the built-in page of the kind) or a line of text: the phrase, and for any kind but a
+ * denial ": " and f->detail.
+ */
+char *dp_answer_kind(const denypage *p, int kind, const dp_facts *f, const char *extra, bool html, bool head_only,
+                     size_t *n);
 
 /* The Proxy-Status field of RFC 9209 with its CRLF: "Proxy-Status: PROXY; error=ERROR; details=\"...\"\r\n", the
  * proxy name as a token when it is one, else as a string ("titer" when empty); error must be a token; details
@@ -74,6 +86,9 @@ void dp_failure_of(const char *result, int err, bool via_loop, dp_failure *f);
 /* The request head b[0..len) (as http_host_parse checked it) accepts text/html: an Accept field
  * names text/html with a q other than 0. Without an Accept field: false. */
 bool dp_wants_html(const uint8_t *b, size_t len);
+
+/* The value of an Accept field v[0..vl) names text/html with a q other than 0. */
+bool dp_accepts_html(const uint8_t *v, size_t vl);
 
 /* The request head starts with the method HEAD. */
 bool dp_head_only(const uint8_t *b, size_t len);

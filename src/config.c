@@ -18,7 +18,9 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "inthost.h"
 #include "denypage.h"
+#include "hostname.h"
 #include "feature.h"
 #include "fetch.h"
 #include "hostset.h"
@@ -334,12 +336,12 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         "access_log", "pid_file", "admin_socket", "health_check", "health_interval", "health_timeout",
         "health_rise", "health_fall", "source_interval", "source_timeout", "redis_channel",
         "classifier", "classifier_timeout", "classifier_ttl", "account_max", "account_redis", "account_interval",
-        "keepalive",
+        "keepalive", "pages_host",
         "proxy_users", "proxy_user_features", "proxy_users_max",
         "open_proxy", "error_log", "proxy_name", "account_clients", "client_address",
         "upgrade_timeout", "drain_timeout", "seccomp", "landlock", "dns_upstream",
         "dns_access_log", "admin_users", "access_log_format", "events_format", "log_user",
-        "deny_page", "error_page", "firewall", "firewall_interfaces", "firewall_ports",
+        "deny_page", "error_page", "auth_page", "limit_page", "firewall", "firewall_interfaces", "firewall_ports",
         "firewall_quic_ports", "firewall_mark", "firewall_table", "forwarding", "firewall_forward",
         "firewall_bypass" };
     _Static_assert(sizeof once / sizeof once[0] <= 128, "the once mask has 128 bits");
@@ -349,6 +351,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         { "list", false, FEAT_lists, "lists" }, { "classifier", true, FEAT_classifier, "classifier" },
         { "health_", true, FEAT_balance, "balance" }, { "account_redis", false, FEAT_events, "events" },
         { "account_", true, FEAT_account, "account" }, { "events", false, FEAT_events, "events" },
+        { "pages_host", false, FEAT_pages, "pages" },
         { "admin", true, FEAT_admin, "admin" }, { "source_", true, FEAT_netsrc, "netsrc" },
         { "redis_channel", false, FEAT_netsrc, "netsrc" }, { "events_format", false, FEAT_events, "events" }, { "proxy_users", false, FEAT_explicit, "httpproxy and socks" },
         { "proxy_user_features", false, FEAT_explicit, "httpproxy and socks" },
@@ -380,6 +383,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
                !strcmp(k, "upgrade_timeout") || !strcmp(k, "drain_timeout") || !strcmp(k, "seccomp") ||
                !strcmp(k, "landlock") || !strcmp(k, "dns_access_log") || !strcmp(k, "admin_users") ||
                !strcmp(k, "log_user") || !strcmp(k, "deny_page") || !strcmp(k, "error_page") ||
+               !strcmp(k, "auth_page") || !strcmp(k, "limit_page") ||
                !strcmp(k, "firewall") || !strcmp(k, "firewall_mark") || !strcmp(k, "firewall_table") ||
                !strcmp(k, "forwarding");
     if (one && n != 2)
@@ -576,14 +580,22 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
             c->drain_timeout_ms = v;
             c->drain_timeout_set = true;
         }
+    } else if (!strcmp(k, "pages_host")) {
+        /* the router's own pages under a name of the network's own (src/pages.c, the owner's rule of names) */
+        if (n != 2 || hostname_normalize((const uint8_t *)val, strlen(val), c->pages_host) < 0 ||
+            !inthost_name_class(c->pages_host))
+            return fail(err, errlen, "pages_host '%.64s': expected a name under home.arpa or internal (or, with a "
+                        "warning, lan, home, corp, intranet, localdomain or test), with a label before it and no "
+                        "localhost label (pages.example.internal)", shown(val));
     } else if (!strcmp(k, "deny_page")) {
         if (strstr(val, "://"))
             return fail(err, errlen, "deny_page '%.64s': expected a local file", shown(val));
         return path_arg(val, c->deny_page, k, err, errlen);
-    } else if (!strcmp(k, "error_page")) {
+    } else if (!strcmp(k, "error_page") || !strcmp(k, "auth_page") || !strcmp(k, "limit_page")) {
         if (strstr(val, "://"))
-            return fail(err, errlen, "error_page '%.64s': expected a local file", shown(val));
-        return path_arg(val, c->error_page, k, err, errlen);
+            return fail(err, errlen, "%s '%.64s': expected a local file", k, shown(val));
+        return path_arg(val, k[0] == 'e' ? c->error_page : k[0] == 'a' ? c->auth_page : c->limit_page, k, err,
+                        errlen);
     } else if (!strcmp(k, "hello_max")) {
         if (!parse_size(val, &v) || v < 1024 || v > 65536)
             return fail(err, errlen, "hello_max: expected a size from 1k to 64k");
@@ -641,8 +653,9 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
     } else if (!strcmp(k, "pid_file")) {
         return path_arg(val, c->pid_file, k, err, errlen);
     } else if (!strcmp(k, "list")) {
-        if (n != 3 && !(n == 5 && !strcmp(a[3], "format")))
-            return fail(err, errlen, "list: expected NAME PATH [format auto|hosts|plain|adblock]");
+        if (n != 3 && !(n == 5 && !strcmp(a[3], "format"))) {
+            return fail(err, errlen, "list: expected NAME PATH [format auto|hosts|plain|filter]");
+        }
         if (c->n_lists == CFG_MAX_LISTS)
             return fail(err, errlen, "more than %d lists", CFG_MAX_LISTS);
         list_cfg *l = &c->lists[c->n_lists];
@@ -654,8 +667,9 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
             if (!strcmp(c->lists[i].name, a[1]))
                 return fail(err, errlen, "list '%.64s' defined twice", a[1]);
         enum hs_format f = HSF_AUTO;
-        if (n == 5 && !hostset_parse_format(a[4], &f))
-            return fail(err, errlen, "list format '%.64s': expected auto, hosts, plain or adblock", a[4]);
+        if (n == 5 && !hostset_parse_format(a[4], &f)) {
+            return fail(err, errlen, "list format '%.64s': expected auto, hosts, plain or filter", a[4]);
+        }
         src_url u;
         char e[160];
         if (!src_url_parse(a[2], &u, e, sizeof e))
@@ -672,9 +686,10 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         if (iv) c->source_interval_ms = v;
         else c->source_timeout_ms = v;
     } else if (!strcmp(k, "classifier")) {
-        if (val[0] != '/' || strlen(val) >= sizeof c->classifier)
+        /* bounded by the system's sun_path (104 bytes on FreeBSD and OpenBSD, 108 on Linux), not by the field */
+        if (val[0] != '/' || strlen(val) >= sizeof(struct sockaddr_un){ 0 }.sun_path)
             return fail(err, errlen, "classifier: expected the absolute path of a unix socket (at most %zu bytes)",
-                        sizeof c->classifier - 1);
+                        sizeof(struct sockaddr_un){ 0 }.sun_path - 1);
         str_copy(c->classifier, val);
     } else if (!strcmp(k, "classifier_timeout") || !strcmp(k, "classifier_ttl")) {
         bool to = k[11] == 't' && k[12] == 'i';
@@ -904,9 +919,10 @@ bool config_parse(const char *text, const char *origin, config *c, char *err, si
         }
         if (n == 0)
             continue;
+        int utf8_from = n;              /* the first word that may hold UTF-8 (none: n) */
         for (int i = 0; i < n; i++)
             for (const char *ch = a[i]; *ch; ch++)
-                if ((unsigned char)*ch < 0x21 || (unsigned char)*ch > 0x7e)
+                if ((unsigned char)*ch < 0x21 || ((unsigned char)*ch > 0x7e && !(i >= utf8_from && (unsigned char)*ch >= 0x80)))
                     return fail(err, errlen, "%s:%u: non-printable or non-ASCII byte", origin, lineno);
         char msg[300];
         if (!directive(a, n, c, seen, msg, sizeof msg))
@@ -1120,7 +1136,8 @@ bool config_load_text(const char *text, const char *path, config *c, char *err, 
     if (slash) {
         size_t dl = (size_t)(slash - path) + 1;
         char *other[] = { c->proxy_users, c->proxy_user_features, c->access_log, c->pid_file, c->admin_unix,
-                          c->client_key, c->admin_users, c->deny_page, c->error_page };
+                          c->client_key, c->admin_users, c->deny_page, c->error_page, c->auth_page,
+                          c->limit_page };
         size_t n_other = sizeof other / sizeof other[0];
         for (uint32_t i = 0; i < c->n_rule_files + c->n_lists + n_other; i++) {
             char *rf = i < c->n_rule_files ? c->rule_files[i] : i < c->n_rule_files + c->n_lists ?
@@ -1180,8 +1197,12 @@ bool config_load_text(const char *text, const char *path, config *c, char *err, 
             return false;
         dp_free(dp);
     }
-    if (c->error_page[0]) {                         /* the same */
-        denypage *dp = dp_load_as("error_page", c->error_page, priv_uid(c), err, errlen);
+    const char *const pk[] = { "error_page", "auth_page", "limit_page" };
+    const char *const pv[] = { c->error_page, c->auth_page, c->limit_page };
+    for (size_t i = 0; i < sizeof pk / sizeof pk[0]; i++) {     /* the same */
+        if (!pv[i][0])
+            continue;
+        denypage *dp = dp_load_as(pk[i], pv[i], priv_uid(c), err, errlen);
         if (!dp)
             return false;
         dp_free(dp);
@@ -1195,6 +1216,103 @@ bool config_load_text(const char *text, const char *path, config *c, char *err, 
 bool listener_v4_twin(const listener_cfg *l, listener_cfg *v4)
 {
 #ifdef __OpenBSD__
+    return listener_v4_split(l, v4);
+#else
+    (void)l;
+    (void)v4;
+    return false;
+#endif
+}
+
+bool config_divert_warning(const config *c, uint32_t i, char *out, size_t outlen)
+{
+#ifdef __OpenBSD__
+    /* pf's divert-to delivers a connection to the socket bound to the address the rule names; one bound to any
+     * address does not get it, and pf answers the client with a reset (pf.conf(5) divert-to) */
+    const listener_cfg *l = &c->listeners[i];
+    if (l->mode != LM_TRANSPARENT && l->mode != LM_TPROXY)
+        return false;
+    bool any = l->addr.ss_family == AF_INET
+        ? ((const struct sockaddr_in *)&l->addr)->sin_addr.s_addr == htonl(INADDR_ANY)
+        : IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)&l->addr)->sin6_addr);
+    if (!any)
+        return false;
+    char a[64];
+    sockaddr_format(&l->addr, a, sizeof a);
+    snprintf(out, outlen, "listener %s (%s %s) is on any address: pf's divert-to reaches only a socket bound to the "
+             "address the rule names, so no connection diverted to it arrives; listen on that address (127.0.0.1, ::1 "
+             "or an address of this machine)", l->name[0] ? l->name : a, l->mode == LM_TPROXY ? "tproxy" : "transparent",
+             a);
+    return true;
+#else
+    (void)c, (void)i, (void)out, (void)outlen;
+    return false;
+#endif
+}
+
+bool config_inthost_warning(const config *c, unsigned k, char *out, size_t outlen)
+{
+    unsigned n = 0;
+    if (inthost_name_warning("pages_host", c->pages_host, out, outlen) && n++ == k)
+        return true;
+    bool named = c->pages_host[0] != 0;
+    if (!named)
+        return false;
+    bool dns = false, port80 = false;
+    for (uint32_t i = 0; i < c->n_listeners; i++) {
+        const listener_cfg *l = &c->listeners[i];
+        unsigned port = l->addr.ss_family == AF_INET ? ntohs(((const struct sockaddr_in *)&l->addr)->sin_port)
+                                                     : ntohs(((const struct sockaddr_in6 *)&l->addr)->sin6_port);
+        if ((l->mode == LM_SNI || l->mode == LM_TRANSPARENT || l->mode == LM_TPROXY) && port == 80)
+            port80 = true;
+        if (l->mode != LM_DNS)
+            continue;
+        dns = true;
+        if (!l->n_answer4 && !l->n_answer6 && !inthost_addr_ok(&l->addr) && (l->addr.ss_family == AF_INET
+            ? ((const struct sockaddr_in *)&l->addr)->sin_addr.s_addr != htonl(INADDR_ANY)
+            : !IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)&l->addr)->sin6_addr)) && n++ == k) {
+            char a[64];
+            sockaddr_format(&l->addr, a, sizeof a);
+            snprintf(out, outlen, "dns listener %s is on a loopback or link-local address without answer=: its answers for "
+                     "the router's own names are empty (answer= gives the address clients reach titer on)",
+                     l->name[0] ? l->name : a);
+            return true;
+        }
+    }
+    if (dns && !port80 && n++ == k) {
+        snprintf(out, outlen, "the dns listeners answer the router's own names with titer's address, but no sni, "
+                 "transparent or tproxy listener takes port 80 there: the pages would not open (listen ADDRESS:80 sni)");
+        return true;
+    }
+    return false;
+}
+
+bool config_lowport_warning(const config *c, uint32_t i, char *out, size_t outlen)
+{
+    /* with firewall yes the firewall sends the LAN's connections to the transparent, tproxy and quic listeners'
+     * ports (nftables redirect or TPROXY, pf rdr-to or divert-to), and the rules stay while titer is down; a port of
+     * 1024 or above may then be bound by any local user, who receives every redirected connection.
+     * Deprecated in 1.0.0-63 with this warning, refused from the next release. */
+    const listener_cfg *l = &c->listeners[i];
+    if (!FEAT_firewall || !c->firewall ||
+        (l->mode != LM_TRANSPARENT && l->mode != LM_TPROXY && l->mode != LM_QUIC))
+        return false;
+    unsigned port = l->addr.ss_family == AF_INET ? ntohs(((const struct sockaddr_in *)&l->addr)->sin_port)
+                                                 : ntohs(((const struct sockaddr_in6 *)&l->addr)->sin6_port);
+    if (port < 1024)
+        return false;
+    char a[64];
+    sockaddr_format(&l->addr, a, sizeof a);
+    const char *kind = l->mode == LM_QUIC ? "quic" : l->mode == LM_TPROXY ? "tproxy" : "transparent";
+    snprintf(out, outlen, "listener %s (%s %s): the firewall sends connections to port %u, which any local user may "
+             "bind while titer is not running and so receive them; a port below 1024 is needed (such as %s 299), "
+             "refused from the next release", l->name[0] ? l->name : a, kind, a, port, l->mode == LM_QUIC ? "udp" : "tcp");
+    return true;
+}
+
+bool listener_v4_split(const listener_cfg *l, listener_cfg *v4)
+{
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
     if (!l->dual_stack || l->addr.ss_family != AF_INET6)
         return false;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = ((const struct sockaddr_in6 *)&l->addr)->sin6_port,

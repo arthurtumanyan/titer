@@ -62,6 +62,12 @@ import atexit, glob, os, re, shutil, signal, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
 
+if not netlab.LINUX:
+    # the runner and many chapters are Linux's (mount namespaces, /proc, nftables, ip, systemd units, setpriv); pf,
+    # the rc.d scripts and titer system apply are tested by tests/freebsd and tests/openbsd
+    print("SKIP: the handbook runner has no FreeBSD/OpenBSD form yet (mount namespaces, /proc, nftables, systemd)")
+    sys.exit(77)
+
 netlab.reexec_in_namespace(more_ids=True)
 os.umask(0o022)         # as root's: titer refuses CA and trust files (and directories) others may write
 
@@ -170,10 +176,10 @@ NAMES = {"www.example.com": "10.2.0.2", "example.com": "10.2.0.2", "blog.example
          "adguardteam.github.io": "10.2.0.2", "malware-filter.gitlab.io": "10.2.0.2"}
 hosts = os.path.join(W, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n" + "".join(f"{a} {n}\n" for n, a in NAMES.items()))
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 rconf = os.path.join(W, "resolv.conf")
 open(rconf, "w").write("nameserver 10.2.0.2\n")      # the lab's DNS server, never the real one
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 # chapter 15: titer's own user, as the packages make it (a system uid that neither /etc/passwd nor /etc/group of this
 # machine has); only where the namespace maps more uids than root. The entries titer of a machine that has titer
 # installed are left out of the lab's copies: the name would resolve to the machine's uid (the first entry), which
@@ -190,7 +196,7 @@ if MORE_IDS:
         netlab.sh("mount", "--bind", f, f"/etc/{name}")
 nss = os.path.join(W, "nsswitch.conf")
 open(nss, "w").write("hosts: files dns\n")
-netlab.sh("mount", "--bind", nss, "/etc/nsswitch.conf")
+netlab.etc_file(nss, "/etc/nsswitch.conf")
 # root's titer system apply trusts titer.conf only when every directory on its way is root's; in this
 # namespace / and the directories above W belong to an unmapped uid, so apply runs chrooted into SYSROOT, a tmpfs of
 # the namespace's root with the system's programs (and the files bound over /etc above) and W bound in
@@ -211,7 +217,7 @@ netlab.sh("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_cu
 with open(os.path.join(W, "srv.ext"), "w") as fh:
     fh.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
              "subjectAltName=" + ",".join(f"DNS:{n}" for n in NAMES) + "\n")
-netlab.sh("openssl", "x509", "-req", "-in", cert + ".csr", "-CA", cacert, "-CAkey", cakey, "-CAcreateserial",
+netlab.sh("openssl", "x509", "-req", "-sha256", "-in", cert + ".csr", "-CA", cacert, "-CAkey", cakey, "-CAcreateserial",
           "-days", "2", "-extfile", os.path.join(W, "srv.ext"), "-out", cert + ".leaf")
 with open(cert, "w") as fh:
     fh.write(open(cert + ".leaf").read() + open(cacert).read())
@@ -258,8 +264,8 @@ def serve(c, tls, pp=False):
             body = c.getpeername()[0].encode() + b"\n"
         elif path.endswith(b"/headers"):        # a proxy judge: the request head as it arrived
             body = d.split(b"\r\n\r\n", 1)[0] + b"\r\n"
-        elif path.endswith(b"/filter.txt"):     # an adblock feed (AdGuard DNS filter)
-            body = b"! Title: AdGuard DNS filter (excerpt)\n||ads.example^\n||tracker.example^\n@@||allowed.example^\n"
+        elif path.endswith(b"/filter.txt"):     # a filter list feed (the DNS filter list of the handbook)
+            body = b"! Title: AdGuard DNS filter (excerpt)\n||ads.example^\n||tracker.example^\n@@||cdn.tracker.example^\n"
         elif path.endswith(b"/urlhaus-filter-hosts.txt"):   # a hosts feed (URLhaus, malware-filter)
             body = b"# abuse.ch URLhaus Host file (excerpt)\n127.0.0.1 localhost\n0.0.0.0 malware.example\n"
         elif path.endswith(b"/big"):            # a large download (32 MB: more than the sockets' buffers hold)
@@ -382,7 +388,7 @@ if QUIC:
 PRELUDE = f'''
 umask 022                      # as root's: files titer reads must not be writable by group or others
 W={W}; TITER={TITER}; SYSROOT={SYSROOT}; export PATH="$W/bin:$PATH" CURL_CA_BUNDLE={cert}   # the feeds of chapter 12 over HTTPS
-export TITER_JOURNAL="$W/lib/changes.json"     # the journal of titer system (/var/lib/titer/changes.json)
+export TITER_JOURNAL="$W/lib-system/changes.json"   # the journal of titer system (/var/lib/titer-system/changes.json)
 # the drop-ins' ExecStartPre=+ (up) or ExecStopPost=+ (down) commands, as root (the "+")
 _fw() {{
   k=ExecStartPre; [ "$1" = up ] || k=ExecStopPost

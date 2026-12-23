@@ -97,9 +97,25 @@ size_t lb_index(const backend *b) { return (size_t)(b - g_tab); }
 
 void lb_each(void (*cb)(const backend *b, void *arg), void *arg)
 {
+    ruleset *rs = rules_acquire();
+    if (!rs)
+        return;
+    uint8_t named[LB_MAX_BACKENDS / 8] = { 0 };   /* by slot: named by a rule in force (looked up, never added) */
+    for (size_t i = 0; i < rules_count(rs); i++) {
+        const rule_t *r = rules_get(rs, i);
+        for (int j = 0; j < r->n_upstreams; j++) {
+            if (!r->upstreams[j].is_ip)
+                continue;
+            const struct sockaddr_storage *a = &r->upstreams[j].addr;
+            const backend *b = find(a, mix(addr_hash(a, 1469598103934665603ULL)) % LB_MAX_BACKENDS, NULL);
+            if (b)
+                named[lb_index(b) / 8] |= (uint8_t)(1u << (lb_index(b) % 8));
+        }
+    }
     for (size_t i = 0; i < LB_MAX_BACKENDS; i++)
-        if (atomic_load_explicit(&g_tab[i].used, memory_order_acquire))
+        if ((named[i / 8] >> (i % 8)) & 1)
             cb(&g_tab[i], arg);
+    rules_release(rs);
 }
 
 bool lb_usable(const backend *b, uint64_t now_ms)

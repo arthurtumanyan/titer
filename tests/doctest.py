@@ -31,10 +31,12 @@ info string:
                      use `hostlist NAME` get it as a file, and `list NAME PATH` lines of
                      titer-conf blocks are pointed at it (an empty list if no block gives it).
                      A proxy_users or admin_users file named by a titer-conf block is provided (one login),
-                     a deny_page template (one line with placeholders),
+                     a template of deny_page, error_page, auth_page or limit_page (one line with placeholders),
                      and so is a client_address key file; `user` names the user running the test.
                      Network rule sources in titer-conf blocks are replaced by the latest
                      titer-rules block, so examples never reach out to the network.
+On FreeBSD, as root, the run goes on in a vnet jail of its own whose net.fibs covers the examples' marks; an example
+of a form FreeBSD refuses by design passes there only as that refusal with the rest valid (FREEBSD_REFUSALS).
 usage: tests/doctest.py [--needs-only] [path/to/titer]
   --needs-only       only the blocks with needs=FEATURE (for a build with more features, whose -V and -t
                      output differ from the documented default build's); the other titer-rules and titer-conf
@@ -51,6 +53,47 @@ files = [os.path.join(root, "README.md")] + sorted(glob.glob(os.path.join(root, 
         sorted(glob.glob(os.path.join(root, "docs", "handbook", "*.md")))
 block_re = re.compile(r"^```([^\n]*)\n(.*?)^```\s*$", re.M | re.S)
 passed = failed = skipped = 0
+freebsd = sys.platform.startswith("freebsd")
+
+
+def fibs_needed():
+    """FreeBSD: a rule's mark is the connection's routing table (FIB), refused by titer at or past net.fibs; the
+    count of FIBs the examples' marks need (the highest mark of a rule example plus one)"""
+    top = 0
+    for p in files:
+        for m in block_re.finditer(open(p).read()):
+            if m.group(1).split(" ", 1)[0] in ("titer-rules", "titer-conf", "titer-conf-part"):
+                for x in re.findall(r"->.*?\bmark\s+(0x[0-9a-fA-F]+|[0-9]+)\b", m.group(2)):
+                    top = max(top, int(x, 0))
+    return top + 1
+
+
+# FreeBSD: net.fibs is a boot-time tunable that can be raised at run time but lowered only by a reboot, and it is
+# per vnet. Started as root on a system with fewer FIBs than the examples need, the run goes on in a vnet jail of
+# its own (the same file system, path /) whose net.fibs is raised: the host's count is left as it was, and the jail
+# with its FIBs is removed at the end. The examples run there as the user who called doas or sudo (else as root).
+if freebsd and not os.environ.get("TITER_DOCTEST_JAIL"):
+    have = int(subprocess.run(["sysctl", "-n", "net.fibs"], capture_output=True, text=True).stdout.strip() or "1")
+    want = fibs_needed()
+    if have < want and os.geteuid() == 0:
+        jname = f"titer-doctest-{os.getpid()}"
+        user = os.environ.get("DOAS_USER") or os.environ.get("SUDO_USER") or "root"
+        subprocess.run(["jail", "-c", f"name={jname}", "path=/", "vnet", "persist", f"host.hostname={jname}"],
+                       check=True)
+        try:
+            subprocess.run(["jexec", jname, "sysctl", "-q", f"net.fibs={want}"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["jexec", jname, "ifconfig", "lo0", "inet", "127.0.0.1/8", "up"], check=True)
+            r = subprocess.run(["jexec", "-U", user, jname, "env", "TITER_DOCTEST_JAIL=" + jname,
+                                "HOME=" + pwd.getpwnam(user).pw_dir, "USER=" + user, "LOGNAME=" + user,
+                                sys.executable, os.path.abspath(__file__)] + (["--needs-only"] if needs_only else []) +
+                               [titer], cwd=root)
+        finally:
+            subprocess.run(["jail", "-r", jname], stdout=subprocess.DEVNULL)
+        sys.exit(r.returncode)
+    if have < want:
+        print(f"tests/doctest.py: the examples' marks need net.fibs {want} on FreeBSD and this system has {have}: "
+              "the examples with a mark past it fail here (started as root, the run goes on in a vnet jail of its "
+              "own with net.fibs raised there)")
 built = subprocess.run([titer, "-V"], capture_output=True, text=True).stdout.split("features:", 1)[-1].split()
 features = set()                                    # every build feature the Makefile knows
 for m in re.finditer(r"^FULL_FEATURES := ((?:.*\\\n)*.*)$", open(os.path.join(root, "Makefile")).read(), re.M):
@@ -76,11 +119,13 @@ def can_run(prog):
     return probed[prog]
 
 
-def list_lines(d, rules_text, lists):
-    """Write the host lists the rules use into d; return the titer.conf lines for them."""
+def list_lines(d, rules_text, lists, conf=""):
+    """Write the host lists the rules use into d (not those the configuration conf defines); return the titer.conf
+    lines for them."""
+    have = set(re.findall(r"^list\s+(\S+)", conf or "", re.M))
     names = []
     for m in re.finditer(r"\bhostlist\s+(\S+)", rules_text):
-        names += [n for n in m.group(1).split(",") if n not in names]
+        names += [n for n in m.group(1).split(",") if n not in names and n not in have]
     out = ""
     for n in names:
         open(os.path.join(d, f"list-{n}.txt"), "w").write(lists.get(n, ""))
@@ -99,13 +144,15 @@ def conf_lists(d, conf, lists):
         if re.search(rf"^{key}\s", conf, re.M):
             open(os.path.join(d, key), "w").write("user:password\n")
             conf = re.sub(rf"^{key}\s+\S+[ \t]*$", f"{key} {os.path.join(d, key)}", conf, flags=re.M)
-    # a deny_page template of the example: a small page in d (titer -t reads and checks it)
-    if re.search(r"^deny_page\s", conf, re.M):
-        dp = os.path.join(d, "deny.html")
-        with open(dp, "w") as f:
-            f.write("<h1>{{host}} is blocked</h1><p>rule {{rule}}, request {{id}}</p>\n")
-        os.chmod(dp, 0o644)
-        conf = re.sub(r"^deny_page\s+\S+[ \t]*$", f"deny_page {dp}", conf, flags=re.M)
+    # the page templates of the example (deny_page, error_page, auth_page, limit_page): a small page in d each
+    # (titer -t reads and checks them)
+    for k in ("deny_page", "error_page", "auth_page", "limit_page"):
+        if re.search(rf"^{k}\s", conf, re.M):
+            dp = os.path.join(d, k + ".html")
+            with open(dp, "w") as f:
+                f.write("<h1>{{host}} is blocked</h1><p>rule {{rule}}, request {{id}}</p>\n")
+            os.chmod(dp, 0o644)
+            conf = re.sub(rf"^{k}\s+\S+[ \t]*$", f"{k} {dp}", conf, flags=re.M)
     # the example's user need not exist here: the user running the test stands in (titer -t looks it up)
     conf = re.sub(r"^user\s+\S+[ \t]*$", "user " + pwd.getpwuid(os.getuid()).pw_name, conf, flags=re.M)
     # a client_address key file of the example: 16 bytes in d (titer -t reads it)
@@ -121,6 +168,39 @@ def conf_lists(d, conf, lists):
 
 def run(cmd, cwd, env=None):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, timeout=120)
+
+
+# FreeBSD: what titer refuses there by design (titer.conf(5), "FreeBSD"), as the refusal of `titer -t` and the
+# lines it concerns. An example of the Linux form passes on FreeBSD only when titer refuses it with exactly that
+# reason and the example without those lines is valid; any other error fails it as on Linux.
+FREEBSD_REFUSALS = [
+    (r"^titer: \S+: firewall: the transparent listener \S+ is on a loopback address",
+     lambda c: re.sub(r"^listen\s+(?:127\.\S+|\[::1\]\S*)\s+(?:transparent|tproxy|quic)\b.*\n", "", c, flags=re.M)),
+]
+
+
+def freebsd_refused(d, where, r):
+    """the result of the example in d once every FreeBSD refusal titer gave is taken out (see FREEBSD_REFUSALS)"""
+    conf = os.path.join(d, "titer.conf")
+    for _ in FREEBSD_REFUSALS:
+        out = r.stdout + r.stderr
+        hit = next(((pat, cut) for pat, cut in FREEBSD_REFUSALS if re.search(pat, out, re.M)), None)
+        if r.returncode == 0 or not hit:
+            return r
+        text = open(conf).read()
+        rest = hit[1](text)
+        if rest == text:                    # the refusal names nothing of the example: an error as on Linux
+            return r
+        open(conf, "w").write(rest)
+        print(f"freebsd {where}: refused as titer.conf(5) states for FreeBSD ({out.strip().splitlines()[0]}); "
+              "checked without those lines")
+        r = run([titer, "-t", "-c", conf], d)
+    return r
+
+gmake_dir = None
+if freebsd and shutil.which("gmake"):
+    gmake_dir = tempfile.mkdtemp(prefix="titer-doctest-make-")
+    os.symlink(shutil.which("gmake"), os.path.join(gmake_dir, "make"))
 
 for path in files:
     text = open(path).read()
@@ -210,6 +290,8 @@ for path in files:
                     print(f"skip {where}: {need} is installed but cannot run here")
                     continue
                 env = dict(os.environ, PATH=os.path.dirname(titer) + os.pathsep + os.environ["PATH"])
+                if gmake_dir:                       # the examples' make is GNU make, gmake on FreeBSD
+                    env["PATH"] = gmake_dir + os.pathsep + env["PATH"]
                 r = run(["bash", "-e", "-c", body], root, env)
                 nxt = blocks[bi + 1] if bi + 1 < len(blocks) else None
                 between = text[m.end():nxt.start()] if nxt else ""
@@ -221,6 +303,8 @@ for path in files:
                         continue
             else:
                 continue
+            if freebsd and r.returncode != 0 and info in ("titer-conf", "titer-conf-part", "titer-rules"):
+                r = freebsd_refused(d, where, r)
         if r.returncode == 0:
             passed += 1
         else:
@@ -228,4 +312,6 @@ for path in files:
             print(f"FAIL {where} ({info}): exit {r.returncode}\n{r.stdout}{r.stderr}")
 print(f"tests/doctest.py: {passed}/{passed + failed} documentation examples passed" +
       (f", {skipped} skipped (program or feature not there)" if skipped else ""))
+if gmake_dir:
+    shutil.rmtree(gmake_dir)
 sys.exit(1 if failed else 0)

@@ -48,7 +48,7 @@ In the handbook: [chapter 13, "Files"](handbook/13-live-rules.md#files) (what a 
 
 ## Host lists (blocklists)
 
-In the handbook: [chapter 12](handbook/12-host-lists.md) (the formats, directories, a fetcher for published feeds with a systemd timer, the checks).
+In the handbook: [chapter 12](handbook/12-host-lists.md) (the formats, directories, the packaged fetcher of published feeds `/usr/libexec/titer/titer-fetch-lists` with its sources `/etc/titer/blocklists/sources.conf`, the timer `titer-fetch-lists.timer` installed disabled or a crontab line of titer's user, what is checked and what is not, the checks).
 
 ## Rules and lists from Redis or Riak (a fleet)
 
@@ -106,9 +106,13 @@ In the handbook: [chapter 11, "Trying rules without traffic: --match"](handbook/
 
 In the handbook: [chapter 11, "deny, and what each client sees"](handbook/11-rule-model.md#deny-and-what-each-client-sees) (every `deny` mode per protocol, the browsers' messages, the access-log results); the results of failed connections are in docs/MONITORING.md "Access log".
 
+#### The router's own pages
+
+In the handbook: [chapter 11, "The router's own pages: pages_host"](handbook/11-rule-model.md#the-routers-own-pages-pages_host) (`pages_host`: `/`, `/denied`, `/sign-in`, the DNS answer, the owner's rule of names, the metrics).
+
 #### Block pages
 
-In the handbook: [chapter 11, "deny, and what each client sees"](handbook/11-rule-model.md#deny-and-what-each-client-sees) (the built-in page, `deny_page`).
+In the handbook: [chapter 11, "deny, and what each client sees"](handbook/11-rule-model.md#deny-and-what-each-client-sees) (the built-in page, `deny_page`); [chapter 11, "Every refusal, and what the client sees"](handbook/11-rule-model.md#every-refusal-and-what-the-client-sees) (the login page of `auth_page`, the limit page of `limit_page`).
 
 ### Access log
 

@@ -7,6 +7,7 @@
  */
 #include <stdlib.h>
 #include "t.h"
+#include "clientaddr.h"
 #include "hostset.h"
 #include "util.h"
 
@@ -82,30 +83,34 @@ static void formats(void)
 
     s = from("[Adblock Plus 2.0]\n! Title: test\n||ads.example^\n||track.example^|\n"
              "||opt.example^$third-party\n@@||allowed.example^\n||path.example/ad.js\nexample.com##.banner\n"
-             "||star*.example^\n", HSF_ADBLOCK);
+             "||star*.example^\n", HSF_FILTER);
     CHECK(hostset_match(s, "ads.example") && hostset_match(s, "x.ads.example"));
     CHECK(hostset_match(s, "track.example"));
     CHECK(!hostset_match(s, "opt.example") && !hostset_match(s, "allowed.example"));
     CHECK(!hostset_match(s, "path.example"));
     CHECK_EQ(ST.added, 2);
-    CHECK_EQ(ST.skipped, 5);
-    CHECK_STR(ST.first_bad_reason, "adblock rule with options or a path");
+    CHECK_EQ(ST.exceptions, 1);                                     /* @@||allowed.example^ */
+    CHECK_EQ(ST.skipped, 4);
+    CHECK_STR(ST.first_bad_reason, "filter rule with an option titer does not use");
     hostset_free(s);
 
     /* auto: each line by its look */
-    s = from("0.0.0.0 h.example\n||a.example^\n.d.example\nplain.example\n! adblock comment\n@@||x.example^\n",
+    s = from("0.0.0.0 h.example\n||a.example^\n.d.example\nplain.example\n! filter list comment\n@@||x.example^\n",
              HSF_AUTO);
     CHECK(hostset_match(s, "h.example") && !hostset_match(s, "x.h.example"));
     CHECK(hostset_match(s, "q.a.example") && hostset_match(s, "q.d.example") && hostset_match(s, "plain.example"));
     CHECK_EQ(ST.added, 4);
-    CHECK_EQ(ST.skipped, 1);
+    CHECK_EQ(ST.exceptions, 1);
+    CHECK_EQ(ST.skipped, 0);
     hostset_free(s);
 
     enum hs_format f;
     CHECK(hostset_parse_format("auto", &f) && f == HSF_AUTO);
     CHECK(hostset_parse_format("hosts", &f) && f == HSF_HOSTS);
     CHECK(hostset_parse_format("plain", &f) && f == HSF_PLAIN);
-    CHECK(hostset_parse_format("adblock", &f) && f == HSF_ADBLOCK);
+    CHECK(hostset_parse_format("filter", &f) && f == HSF_FILTER);
+    f = HSF_AUTO;
+    CHECK(hostset_parse_format("adblock", &f) && f == HSF_FILTER);   /* the former name, an alias */
     CHECK(!hostset_parse_format("csv", &f) && !hostset_parse_format("", &f));
 }
 
@@ -187,15 +192,25 @@ static void edges(void)
     /* proves: F-LIST-FORMATS */
     static const struct { const char *line; enum hs_format f; const char *match, *nomatch; int added, skipped; } E[] = {
         { "|", HSF_AUTO, NULL, NULL, 0, 1 },                                 /* one bar: plain, and not a name */
-        { "||", HSF_AUTO, NULL, NULL, 0, 1 },                                /* adblock without ^ */
+        { "||", HSF_AUTO, NULL, NULL, 0, 1 },                                /* a filter rule without ^ */
         { "||^", HSF_AUTO, NULL, NULL, 0, 1 },                               /* empty name */
-        { "|a.example^", HSF_AUTO, NULL, "a.example", 0, 1 },                /* one bar: not adblock */
+        { "|a.example^", HSF_AUTO, "a.example", "b.a.example", 1, 0 },      /* one bar: the name only */
+        { "|a.example^|", HSF_FILTER, "a.example", "b.a.example", 1, 0 },
+        { "||a.example^$important", HSF_FILTER, "b.a.example", NULL, 1, 0 },
+        { "||a.example^|$important", HSF_FILTER, "a.example", NULL, 1, 0 },
+        { "||a.example^$", HSF_FILTER, NULL, "a.example", 0, 1 },           /* an empty option */
+        { "||a.example^$important,", HSF_FILTER, NULL, "a.example", 0, 1 },
+        { "||a.example$important", HSF_FILTER, NULL, "a.example", 0, 1 },   /* $ before ^ */
+        { "||a.example^$badfilter", HSF_FILTER, NULL, "a.example", 0, 0 },  /* used, adds nothing */
+        { "@@|a.example^", HSF_FILTER, NULL, "a.example", 0, 0 },
         { "@", HSF_AUTO, NULL, NULL, 0, 1 },
         { "@@", HSF_AUTO, NULL, NULL, 0, 1 },
-        { "@@||a.example^", HSF_ADBLOCK, NULL, "a.example", 0, 1 },
-        { "||a.example^|", HSF_ADBLOCK, "a.example", NULL, 1, 0 },
-        { "||a.example^||", HSF_ADBLOCK, NULL, "a.example", 0, 1 },          /* more after ^ than "|" */
-        { "||a.example^x", HSF_ADBLOCK, NULL, "a.example", 0, 1 },
+        { "@@||a.example^", HSF_FILTER, NULL, "a.example", 0, 0 },          /* an exception: no name */
+        { "@@||a.example^", HSF_PLAIN, NULL, "a.example", 0, 1 },            /* not in plain lists */
+        { "@@||a.example^", HSF_HOSTS, NULL, "a.example", 0, 1 },
+        { "||a.example^|", HSF_FILTER, "a.example", NULL, 1, 0 },
+        { "||a.example^||", HSF_FILTER, NULL, "a.example", 0, 1 },          /* more after ^ than "|" */
+        { "||a.example^x", HSF_FILTER, NULL, "a.example", 0, 1 },
         { "*.", HSF_PLAIN, NULL, NULL, 0, 1 },
         { "*.a", HSF_PLAIN, "b.a", "a", 1, 0 },                              /* shortest subdomain entry */
         { ".", HSF_PLAIN, NULL, NULL, 0, 1 },
@@ -210,9 +225,9 @@ static void edges(void)
         { "0.0.0.0 ", HSF_HOSTS, NULL, NULL, 0, 1 },
         { "1.2.3 a.example", HSF_HOSTS, NULL, "a.example", 0, 1 },           /* not an IP address */
         { "1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17.18.19.20.21.22.23.24 a.example", HSF_HOSTS, NULL, NULL, 0, 1 },
-        { "!", HSF_ADBLOCK, NULL, NULL, 0, 0 }, { "[x", HSF_ADBLOCK, NULL, NULL, 0, 0 },
+        { "!", HSF_FILTER, NULL, NULL, 0, 0 }, { "[x", HSF_FILTER, NULL, NULL, 0, 0 },
         { "   ", HSF_AUTO, NULL, NULL, 0, 0 }, { "\t#c", HSF_AUTO, NULL, NULL, 0, 0 },
-        { "!x", HSF_AUTO, NULL, NULL, 0, 0 }, { "[x", HSF_AUTO, NULL, NULL, 0, 0 },   /* adblock comments, also in auto */
+        { "!x", HSF_AUTO, NULL, NULL, 0, 0 }, { "[x", HSF_AUTO, NULL, NULL, 0, 0 },   /* filter list comments, also in auto */
         { "a.example # note", HSF_PLAIN, "a.example", NULL, 1, 0 },        /* comment after a space */
     };
     for (size_t i = 0; i < sizeof E / sizeof E[0]; i++) {
@@ -225,11 +240,15 @@ static void edges(void)
     }
     /* the reason kept for the first skipped line, for each way a line is refused */
     static const struct { const char *line; enum hs_format f; const char *reason; } R[] = {
-        { "||", HSF_AUTO, "adblock rule without ^" }, { "a|", HSF_AUTO, "not a valid host name" },
-        { "@@", HSF_AUTO, "adblock exception rules are not used" },
-        { "@@||a.example^", HSF_AUTO, "adblock exception rules are not used" },
-        { "x@", HSF_AUTO, "not a valid host name" }, { "a.example", HSF_ADBLOCK, "not a ||NAME^ rule" },
-        { "||a.example^$third-party", HSF_AUTO, "adblock rule with options or a path" },
+        { "||", HSF_AUTO, "filter rule without ^" }, { "a|", HSF_AUTO, "not a valid host name" },
+        { "@@", HSF_AUTO, "exception rule without || or |" },
+        { "@@a.example^", HSF_AUTO, "exception rule without || or |" },
+        { "@@||a*.example^|", HSF_AUTO, "filter rule with a wildcard" },
+        { "@@||a.example^$important", HSF_AUTO, "exception rule with $important is not used" },
+        { "@@||a.example^$client=127.0.0.1", HSF_AUTO, "filter rule with an option titer does not use" },
+        { "||a.example^x", HSF_AUTO, "filter rule with more after ^" },
+        { "x@", HSF_AUTO, "not a valid host name" }, { "a.example", HSF_FILTER, "not a ||NAME^ rule" },
+        { "||a.example^$third-party", HSF_AUTO, "filter rule with an option titer does not use" },
         { "a.example", HSF_HOSTS, "hosts line without an IP address first" },
         { "0.0.0.0", HSF_HOSTS, "hosts line without a name" }, { "a b", HSF_PLAIN, "more than one word" },
     };
@@ -331,6 +350,82 @@ static void edges(void)
     hostset_free(s);
 }
 
+/* Exception rules (@@), $important and $badfilter, applied to
+ * DNS names, each text (file or source) on its own. */
+static void exceptions(void)
+{
+    /* proves: F-LIST-EXCEPTIONS */
+    /* an exception over a block of the same name, before or after it in the text */
+    hostset *s = from("||ads.example^\n@@||ads.example^\n@@||early.example^\n||early.example^\n", HSF_FILTER);
+    CHECK(!hostset_match(s, "ads.example") && !hostset_match(s, "x.ads.example"));
+    CHECK(!hostset_match(s, "early.example") && !hostset_match(s, "x.early.example"));
+    CHECK(ST.added == 2 && ST.exceptions == 2 && ST.skipped == 0);
+    CHECK(hostset_count(s) == 2 && hostset_exceptions(s) == 2);
+    hostset_free(s);
+
+    /* an exception for a name below a blocked domain: that name and the names below it only */
+    s = from("! a filter list\n||example.org^\n@@||good.example.org^|\n@@|www.example.org^|\n", HSF_AUTO);
+    CHECK(hostset_match(s, "example.org") && hostset_match(s, "bad.example.org"));
+    CHECK(!hostset_match(s, "good.example.org") && !hostset_match(s, "a.good.example.org"));
+    CHECK(!hostset_match(s, "www.example.org"));
+    CHECK(hostset_match(s, "a.www.example.org"));             /* |NAME^: the name only */
+    hostset_free(s);
+
+    /* an exception wins over a more specific block, and over hosts and plain lines of the text */
+    s = from("@@||example.net^\n||ads.example.net^\n0.0.0.0 h.example.net\n.p.example.net\n||other.example^\n",
+             HSF_AUTO);
+    CHECK(!hostset_match(s, "ads.example.net") && !hostset_match(s, "h.example.net") &&
+          !hostset_match(s, "x.p.example.net"));
+    CHECK(hostset_match(s, "other.example"));
+    hostset_free(s);
+
+    /* exceptions of one text do not touch the names of another (file of a directory, overlay) */
+    s = from("||a.example^\n||c.example^\n", HSF_FILTER);
+    hs_stats st2 = { 0 };
+    CHECK(hostset_add_text(s, "@@||a.example^\n||b.example^\n@@||c.example^\n", HSF_FILTER, &st2));
+    CHECK(hostset_add_text(s, "c.example\n", HSF_PLAIN, &st2));
+    CHECK(hostset_match(s, "a.example") && hostset_match(s, "x.a.example") && hostset_match(s, "b.example"));
+    CHECK(hostset_match(s, "c.example"));
+    CHECK_EQ(st2.exceptions, 2);
+    CHECK(hostset_count(s) == 3 && hostset_exceptions(s) == 2);   /* a, c (c again from the plain text) | b */
+    CHECK(hostset_finish(s) && hostset_match(s, "b.example") && !hostset_match(s, "zz.example"));
+    hostset_free(s);
+    /* ... also when the text with the exceptions comes first */
+    s = from("@@||a.example^\n||z.example^\n", HSF_FILTER);
+    CHECK(!hostset_match(s, "a.example") && hostset_match(s, "z.example"));
+    CHECK(hostset_add_text(s, "||a.example^\n", HSF_FILTER, &st2));
+    CHECK(hostset_match(s, "a.example"));
+    hostset_free(s);
+
+    /* $important blocks over an exception; an exception with $important is skipped */
+    s = from("||imp.example^$important\n@@||imp.example^\n||n.example^\n@@||n.example^$important\n", HSF_FILTER);
+    CHECK(hostset_match(s, "imp.example") && hostset_match(s, "x.imp.example"));
+    CHECK(hostset_match(s, "n.example"));
+    CHECK(ST.skipped == 1 && ST.exceptions == 1);
+    hostset_free(s);
+
+    /* $badfilter turns off the rule that equals it without the option, in its own text only */
+    s = from("||bf.example^\n||bf.example^$badfilter\n||keep.example^\n||imp.example^$important\n"
+             "||imp.example^$badfilter\n", HSF_FILTER);
+    CHECK(!hostset_match(s, "bf.example") && hostset_match(s, "keep.example"));
+    CHECK(hostset_match(s, "imp.example"));                    /* $badfilter alone does not name an $important rule */
+    CHECK(ST.disabled == 1 && ST.added == 2 && ST.skipped == 0);
+    hs_stats st3 = { 0 };
+    CHECK(hostset_add_text(s, "||bf.example^\n", HSF_FILTER, &st3) && hostset_match(s, "bf.example"));
+    hostset_free(s);
+    /* an exception turned off: the block stands */
+    s = from("||x.example^\n@@||x.example^\n@@||x.example^$badfilter\n", HSF_FILTER);
+    CHECK(hostset_match(s, "x.example") && ST.exceptions == 0 && ST.disabled == 1 && hostset_exceptions(s) == 0);
+    hostset_free(s);
+
+    /* lines with options titer does not use are skipped and counted, never applied in part */
+    s = from("||a.example^\n@@||a.example^$client=192.168.1.1\n||b.example^$dnstype=AAAA\n"
+             "@@||a*.example^|\n@@-ds.example^|\n@@/regex/\n||c.example^$denyallow=x.com\n", HSF_AUTO);
+    CHECK(hostset_match(s, "a.example") && !hostset_match(s, "b.example") && !hostset_match(s, "c.example"));
+    CHECK(ST.added == 1 && ST.exceptions == 0 && ST.skipped == 6);
+    hostset_free(s);
+}
+
 static void large(void)
 {
     /* proves: F-LIST-SCALE */
@@ -354,10 +449,29 @@ static void large(void)
     hostset_free(s);
 }
 
-/* Two names with the same 30-bit tag and the same first slot (found offline by a birthday search
- * over "a<N>.test"): looking up the longer one when only the shorter is stored, as the last name
- * of a finished (exactly sized) arena, compares within the stored name and finds nothing. */
-static uint64_t fnv(const char *n)                 /* hash() of hostset.c */
+/* Two names with the same 30-bit tag and the same first slot under the key below (found offline by a birthday search
+ * over "a<N>.test" with SipHash-2-4): looking up the longer one when only the shorter is stored, as the last name of a
+ * finished (exactly sized) arena, compares within the stored name and finds nothing. It is run last, since the key stays set for
+ * the process (no set in use). */
+static void collision(void)
+{
+    uint8_t key[16];
+    for (int i = 0; i < 16; i++)
+        key[i] = (uint8_t)(i * 17 + 1);
+    hostset_set_key(key);
+    uint64_t a = siphash24(key, "a87045.test", 11), b = siphash24(key, "a481704.test", 12);
+    CHECK(((a >> 32) & ~3ull) == ((b >> 32) & ~3ull) && (a & 63) == (b & 63));    /* still a collision */
+    hostset *s = hostset_new();
+    CHECK(hostset_add(s, "other.example", HS_DOMAIN) && hostset_add(s, "a87045.test", HS_EXACT));
+    CHECK(hostset_finish(s));
+    CHECK(hostset_match(s, "a87045.test"));
+    CHECK(!hostset_match(s, "a481704.test"));
+    hostset_free(s);
+}
+
+/* Names a list source chose so that FNV-1a (the unkeyed hash the table had) places them in one sixteenth
+ * of the table: under the keyed hash they spread as any names do. 20000 names in a table of 65536 slots */
+static uint64_t fnv(const char *n)                 /* the unkeyed hash the table used before */
 {
     uint64_t h = 1469598103934665603ULL;
     for (; *n; n++)
@@ -365,16 +479,66 @@ static uint64_t fnv(const char *n)                 /* hash() of hostset.c */
     return h ^ (h >> 31);
 }
 
-static void collision(void)
+static const char *fmt_sub(const char *name)       /* a name below name */
 {
-    uint64_t a = fnv("a10142.test"), b = fnv("a2718175.test");
-    CHECK(((a >> 32) & ~3ull) == ((b >> 32) & ~3ull) && (a & 63) == (b & 63));    /* still a collision */
+    static char b[64];
+    snprintf(b, sizeof b, "www.%s", name);
+    return b;
+}
+
+static void chosen_names(void)
+{
+    enum { N = 20000, TCAP = 65536, WINDOW = N / 16 };
+    static char names[N][32];
     hostset *s = hostset_new();
-    CHECK(hostset_add(s, "other.example", HS_DOMAIN) && hostset_add(s, "a10142.test", HS_EXACT));
-    CHECK(hostset_finish(s));
-    CHECK(hostset_match(s, "a10142.test"));
-    CHECK(!hostset_match(s, "a2718175.test"));
+    unsigned long tries = 0;
+    for (int k = 0; k < N;) {
+        snprintf(names[k], sizeof names[k], "h%lu.ads.example", tries++);
+        if ((fnv(names[k]) & (TCAP - 1)) < WINDOW)
+            CHECK(hostset_add(s, names[k++], HS_DOMAIN));
+    }
+    size_t run = hostset_longest_run(s), found = 0;
+    for (int k = 0; k < N; k++)
+        found += hostset_match(s, names[k]);
+    fprintf(stderr, "chosen names: %d names from %lu tries, the longest run %zu slots, %zu found\n", N, tries, run, found);
+    CHECK(run < 200);                           /* random names at this load: some tens */
+    CHECK_EQ(found, N);
+    CHECK(!hostset_match(s, "h1.client.example") && hostset_match(s, fmt_sub(names[0])));
     hostset_free(s);
+}
+
+/* hostset_digest: the same entries, kinds and exceptions in any order give the same number; another
+ * entry, kind or exception another one */
+static void digests(void)
+{
+    static const char *const same[][2] = {
+        { "a.example\n*.b.example\n.c.example\n", ".c.example\na.example\n*.b.example\n" },
+        { "||ads.example^\n@@||ok.ads.example^\n", "@@||ok.ads.example^\n||ads.example^\n" },
+        { "", "# nothing but a comment\n" },
+    };
+    for (size_t i = 0; i < sizeof same / sizeof *same; i++) {
+        hostset *a = from(same[i][0], HSF_AUTO), *b = from(same[i][1], HSF_AUTO);
+        CHECK(hostset_digest(a) == hostset_digest(b));
+        CHECK(hostset_digest(a) == hostset_digest(a));
+        hostset_free(a);
+        hostset_free(b);
+    }
+    static const char *const other[][2] = {
+        { "a.example\n", "b.example\n" },
+        { "a.example\n", "*.a.example\n" },                        /* the kind */
+        { "a.example\n", "a.example\nb.example\n" },
+        { "", "a.example\n" },
+        { "||ads.example^\n@@||ok.ads.example^\n", "||ads.example^\n@@||no.ads.example^\n" },     /* the exception */
+        { "||ads.example^\n@@||ok.ads.example^\n", "||ads.example^\n||ok.ads.example^\n" },
+    };
+    for (size_t i = 0; i < sizeof other / sizeof *other; i++) {
+        hostset *a = from(other[i][0], HSF_AUTO), *b = from(other[i][1], HSF_AUTO);
+        if (hostset_digest(a) == hostset_digest(b))
+            fprintf(stderr, "digest %zu: the same for other entries\n", i);
+        CHECK(hostset_digest(a) != hostset_digest(b));
+        hostset_free(a);
+        hostset_free(b);
+    }
 }
 
 int main(void)
@@ -383,7 +547,10 @@ int main(void)
     formats();
     reference();
     edges();
+    exceptions();
     large();
-    collision();
+    digests();
+    chosen_names();
+    collision();                                /* last: it sets the key */
     return T_DONE();
 }

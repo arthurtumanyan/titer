@@ -202,8 +202,7 @@ def ended(port):
 
 def send_q(port):
     """titer's send queue towards the client port (ss), or 0"""
-    out = netlab.sh("ss", "-Htn", "state", "established", f"( dport = :{port} )").stdout.split()
-    return int(out[1]) if len(out) > 1 and out[1].isdigit() else 0
+    return sum(s["sendq"] for s in netlab.tcp_sockets() if s["state"] == "ESTAB" and s["fport"] == port)
 
 
 want = hashlib.sha256((bytes(range(251)) * (SIZE // 251 + 1))[:SIZE]).hexdigest()
@@ -220,9 +219,7 @@ time.sleep(6)                     # the closed window held past the keepalive's 
 check("gone_paused: still open after 6 s of a closed window (its kernel answers the window probes)",
       ended(gport) is None, line_of(gport))
 drop_at = time.monotonic()
-lab.client.run("nft", "-f", "-", input="table inet vanish {\n chain o { type filter hook output priority 0; "
-               f"tcp sport {gport} drop; }}\n chain i {{ type filter hook input priority 0; tcp dport {gport} "
-               "drop; }\n}\n")
+netlab.drop_port(lab.client, gport)
 wait_for(lambda: ended(gport), GONE_BOUND + 5)
 took = time.monotonic() - drop_at
 print(f"     gone_paused: access line after {took:.1f} s: {line_of(gport)}", flush=True)

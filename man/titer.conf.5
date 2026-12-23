@@ -286,6 +286,14 @@ QUIC and other UDP flows delivered by nftables/iptables
 (build feature quic), for HTTP/3: the name, ALPN and JA4 are read from the ClientHello in the client's QUIC
 Initial packets (version 1 and 2; nothing else is decrypted), and the first matching rule decides the flow (one
 client address and port with one original destination). Its datagrams are held until then (at most 16 or 64 KB).
+A client Initial that starts another QUIC connection (another Destination Connection ID, or the one decided on in
+another QUIC version) is dropped, whether it was held before the decision (or before the hello read again after a
+server's Retry) or came after it.
+So is such an Initial in a datagram below 1200 bytes, which titer does not read: a conforming server discards it, one
+that does not would read a hello the rules never saw.
+On a flow decided as QUIC, a long-header datagram of a version titer does not read (draft-29, gQUIC, any other) is
+dropped the same way, under any Destination Connection ID, the one decided on included: its hello cannot be read.
+So is a datagram that coalesces, behind its first packet, a packet of another version or Destination Connection ID.
 .B allow
 sends them to the original destination (or the rule's
 .BR upstream ;
@@ -300,7 +308,11 @@ the replies leave from the original destination's address and port.
 .B deny
 drops them, so that browsers fall back to TCP. A flow that is not QUIC is decided as
 .B proto udp
-without a host.
+without a host. An authenticated Initial that a server may not read as titer does (a packet number from 64 on, one
+behind a packet of another connection ID, the fixed bit 0, a reserved bit set) ends the flow as
+.BR bad\-hello ;
+so does an Initial whose fixed bit a client clears as RFC 9287 (grease_quic_bit) allows, since titer cannot tell
+whether the server reads it.
 .BR via ,
 .BR proxy_protocol ,
 .B ratelimit
@@ -318,6 +330,31 @@ listener; from a public address of titer's only with
 no name:
 .BR no\-destination );
 a flow TPROXY sends to titer's own machine is refused as a loop.
+On OpenBSD the flows come from a pf
+.B divert\-to
+rule (with
+.BR "firewall yes" ,
+the one
+.B titer system apply
+loads): the original destination of each datagram is in its ancillary data, and the replies leave from a socket
+bound to that destination, which needs SO_BINDANY, set only by titer\-opener(8), a root daemon (rc.d
+.IR titeropener ,
+enabled by hand), whether titer runs as root or as
+.BR user .
+Without it titer starts and logs at error level that the flows needing such a socket are dropped (clients fall back
+to TCP), and asks again at most once a second; an address of this machine (in any rdomain) is refused as a reply
+source, so a flow diverted to one is dropped.
+.B firewall yes
+adds to the anchor a rule per family that refuses UDP made on this machine, leaving through an interface of titer's
+rdomain from an address of none of its interfaces (told by a tag through (IF), which follows address changes),
+outside a flow pf diverted: the opener's sockets reach only those clients, and the machine's own UDP and the services
+of other rdomains are left alone. titer\-opener(8) loads its own guard as well, from its flags, into the anchor
+.I titeropener
+(the line
+.B anchor \(dqtiteropener\(dq
+in pf.conf); titer logs at error level at its start a quic or dns listener on a port of the opener's
+.BR \-p ,
+which that guard leaves without traffic.
 A flow ends after
 .B idle_timeout
 without datagrams; a hello not complete after
@@ -366,7 +403,49 @@ listener is an ordinary socket that a pf
 rule sends connections to, and
 .B keep_client_ip
 binds with SO_BINDANY, which only root may set: titer refuses it together with
-.BR user .
+.BR user ,
+by
+.B titer \-t
+as by the start.
+On OpenBSD
+.B keep_client_ip
+on a
+.B quic
+listener is refused by
+.B titer \-t
+and the start: pf sends no UDP answer to the client's address back to titer, and SO_BINDANY is set only by
+titer\-opener(8).
+On FreeBSD
+.B keep_client_ip
+binds with IP_BINDANY (IPV6_BINDANY), which only root may set: titer refuses it together with
+.BR user ,
+by
+.B titer \-t
+as by the start. FreeBSD's pf has no
+.BR divert\-reply ,
+so the server's answers to the client's address are taken to titer by ipfw beside pf: with
+.BR "firewall yes" ,
+.B titer system apply
+loads rules 50 to 59 of ipfw's set 30 (tproxy and quic listeners, each family; see
+.BR firewall ),
+and ipfw must be loaded
+.RB ( "kenv net.inet.ip.fw.default_to_accept=1; kldload ipfw" ;
+at boot
+.B ipfw_load="YES"
+and
+.B net.inet.ip.fw.default_to_accept=1
+in /boot/loader.conf).
+pf's
+.B divert\-to
+reaches only a socket bound to the address the rule names: on OpenBSD a
+.B transparent
+or
+.B tproxy
+listener on any address (0.0.0.0, ::,
+.BR *:PORT )
+gets no diverted connection, and
+.B titer \-t
+and the start warn for it.
 .B elite
 (not on
 .B dns
@@ -471,6 +550,10 @@ On OpenBSD there are no capabilities to keep: the user switch is setresgid and s
 .B keep_client_ip
 cannot be used with
 .BR user .
+On FreeBSD the switch is the same, and titer sets the kernel's no-new-privileges flag (procctl(2)
+PROC_NO_NEW_PRIVS_CTL) with or without
+.BR user :
+no program started by titer or by its sandbox helper gains privileges from a set-user-ID or set-group-ID bit.
 Everything later runs as the user: rule files, lists and the key file of
 .B client_address hash
 are read with its rights when they are reloaded, a reload that brings a
@@ -478,7 +561,7 @@ are read with its rights when they are reloaded, a reload that brings a
 rule while titer has no CAP_NET_ADMIN is refused, and the pid file and the
 .B admin_socket
 (handed over to the user on the socket's own descriptor; when a link or another file has taken the
-socket's place by then, the start is refused; on OpenBSD, which cannot open a socket's descriptor, it is
+socket's place by then, the start is refused; on OpenBSD and FreeBSD, which do not open a socket's descriptor, it is
 bound as the user when the user may write its directory, as /var/run/titer of the rc.d script, and else
 handed over by name only in a directory that only root may change) are removed at the stop only when the user may remove them.
 The files titer opens as root before the switch
@@ -540,7 +623,24 @@ On OpenBSD titer calls pledge(2) instead, at the same point, with the promises
 .B log
 adds
 .IR error ,
-so that a refused call fails with ENOSYS and the kernel logs it instead of ending titer.
+so that a refused call fails with ENOSYS instead of ending titer; the kernel logs none of these calls
+(OpenBSD reports a refused call only on the terminal of a process it ends, and titer has none):
+.B ktrace \-t p
+of titer records them (ktrace(1), kdump(1)).
+On FreeBSD
+.B yes
+is capability mode (Capsicum, cap_enter(2)) at the same point: titer itself reaches no path and connects,
+binds or sends to no address; these calls of titer's own code go to a helper process forked just before
+(pdfork(2),
+.I "titer: sandbox helper"
+in ps), which makes them for it and ends with it, and a helper that ends stops titer.
+The helper allows the paths of
+.B landlock
+(with
+.B "landlock no"
+every path) and any network address.
+.B log
+does not enter capability mode, which cannot only log (ktrace -t p of titer shows what it would refuse).
 .TP
 .BR landlock " yes|no"
 Landlock file system rules, set after the
@@ -562,7 +662,12 @@ and beneath /etc, /usr, /lib, /lib64 and /sys/devices/system/cpu (name resolutio
 the file /proc/sys/net/ipv4/ip_local_port_range (split among the workers, read again by the new titer of a
 binary upgrade),
 and the directory that /etc/resolv.conf, /etc/hosts, /etc/nsswitch.conf, /etc/host.conf or /etc/gai.conf
-links to when it is a link out of /etc (Ubuntu: /run/systemd/resolve);
+links to when it is a link out of /etc (Ubuntu: /run/systemd/resolve),
+and beneath the lists directory of the state directory when it is there at the start (/var/lib/titer/lists,
+/var/titer/lists on OpenBSD, /var/db/titer/lists on FreeBSD, and under systemd the first directory of STATE_DIRECTORY with /lists: the category
+directories the blocklists' fetcher fills), so that a
+.B list
+line added later that names a directory made there since the start is read by a reload;
 write and create files and directories beneath that of the
 .BR access_log ;
 write, truncate, create and remove files in that of the
@@ -575,7 +680,8 @@ Everything else is refused (EACCES); a reload that reads a file outside fails
 with that reason and the note
 .IR "titer.conf(5) landlock: outside the file system rules" ,
 and the configuration and rules in use stay. The rules name directories, so a file replaced by a rename (an
-editor, logrotate) stays reachable; a directory that titer.conf names only after the start needs a restart.
+editor, logrotate) stays reachable; a directory that titer.conf names only after the start, outside those
+directories, needs a restart.
 With Landlock ABI 6 (Linux 6.12) titer may also not signal processes or connect to abstract unix sockets outside
 its own rules. The network is not restricted. A kernel without Landlock (before 5.13, or without
 .B landlock
@@ -595,6 +701,16 @@ The unix sockets titer sends to (classifier and events unix: sinks) are unveiled
 sendto(2) need there.
 A titer that runs as root (keep_client_ip, or no user) is given /etc/resolv.conf, /etc/hosts, /etc/services,
 /etc/protocols, /etc/localtime, /etc/pwd.db and /etc/group instead of the whole /etc directory.
+On FreeBSD the same paths, those of root too, are the rules of the sandbox helper of
+.BR "seccomp yes" ,
+with the rights of every rule above a path joined as under Landlock; a directory the helper opens for titer
+carries those rights (cap_rights_limit(2)), so that what titer opens beneath it gets no more, and a path
+outside fails with EACCES.
+Without
+.B "seccomp yes"
+nothing holds titer to them;
+.B "landlock yes"
+then logs so.
 .TP
 .BR workers " auto|" \fIN\fR
 Worker threads (1\-1024). Default
@@ -626,17 +742,28 @@ When the failures stop, the last count is written within two seconds
 .TP
 .BI max_connections_per_client " N"
 Connections at the same time from one client address (0 = unlimited, the default). Flows of quic
-listeners are counted apart from TCP connections, with the same limit.
+listeners are counted apart from TCP connections, with the same limit. A proxy listener's client over the limit gets
+429 with the page of
+.BR limit_page ,
+any other a TCP reset.
 .TP
 .BI hello_timeout " DURATION"
 Time a client has to send its TLS ClientHello or HTTP request head (default 5s). A ClientHello or
 request head that has started but is not complete by then is refused
 .RB ( bad-hello ),
-also when only part of the method came (GE);
+also when only part of the method came (GE), or a method without lower-case letters and a target whose line does
+not end;
 a connection that sent nothing, or bytes of another protocol, is decided without a hostname. A request that titer
-does not read but a server may (an empty line before it, a method in lower case or with \- or _, a bare LF after the
-request line) is refused at once
+does not read but a server may (an empty line before it, a method in lower case or with \- or _, a tab or other
+whitespace in place of a space in the request line or before the method, a version other than HTTP/1.x such as
+HTTP/01.1 or HTTP/0.9, the HTTP/0.9 form GET with a target and no version, a bare LF after the request line) is
+refused at once
 .RB ( malformed-http ).
+A TLS record that a server may read but titer does not (an alert or change_cipher_spec record before the
+ClientHello, whatever its version and, for an alert, its length, an empty handshake record of a version other than 3.x
+before another TLS record, a ClientHello in a record whose version is not 3.x, whatever that version, a record of a version other than
+3.x after another record) is refused at once
+.RB ( bad-hello ).
 .TP
 .BI connect_timeout " DURATION"
 Time allowed to connect to the destination (default 5s). With
@@ -682,8 +809,12 @@ On OpenBSD only SO_KEEPALIVE is set: the system has no per-socket times (sysctl
 .I net.inet.tcp.keepidle
 and
 .I net.inet.tcp.keepintvl
-hold for every socket), and its TCP_INFO gives an unprivileged process no count of unacknowledged data, so the
-check of a relayed connection with data waiting is not made there.
+hold for every socket).
+There the check of a relayed connection with data waiting takes the bytes queued from
+.BR kqueue (2)
+and the times since data was sent and since a segment was received from TCP_INFO, whose count of unacknowledged
+data an unprivileged process does not get; that check is made when the total is below 71 minutes, the span of
+those times.
 .I IDLE
 and
 .I INTERVAL
@@ -820,10 +951,14 @@ failure up to 8 s: such a request is answered 401 with the time left in its body
 .B Retry-After
 (counted as
 .BR backoff ).
-The count starts again after a successful login or a minute without failure. Failed logins also count per
-network (IPv4 /24, IPv6 /48): once two of its addresses have failed in a row, every failure from it steps the
-network's backoff and holds the failing address as long; in each backoff two logins of its untrusted addresses
-are checked, the others refused unchecked ("too many failed logins from this network"). Logins of untrusted
+The count starts again after a minute without failure, and after a successful login when every failure of the
+address since its count began was of the same user: a user who mistyped a password and then logged in is not held
+further, and the address no longer counts among its network's failing addresses (a running backoff of the network
+stays). A successful login of another user clears nothing, so that an account does not reset the backoff of
+guesses at another one from the same address.
+Failed logins also count per network (IPv4 /24, IPv6 /48): once two of its addresses have failed in a row (an
+address counted once, however often it fails), every failure from it steps the network's backoff and holds the
+failing address as long; in each backoff two logins of its untrusted addresses are checked, the others refused unchecked ("too many failed logins from this network"). Logins of untrusted
 addresses are checked at most 5 a second, 10 at once, in all, those of networks with recent failures at most 3
 a second, 6 at once, of it (beyond: 429, counted as
 .BR auth-rate ).
@@ -869,7 +1004,8 @@ takes no password: its file mode and peer check decide.
 .BI admin_socket " PATH"
 Unix socket for
 .BR titerctl (8),
-at most 107 bytes long (a relative path also after it is joined to the directory of the configuration file).
+at most 107 bytes long on Linux and 103 on FreeBSD and OpenBSD (a relative path also after it is joined to the directory
+of the configuration file).
 titer creates it with mode 0600 (a socket file left by an earlier run is replaced;
 any other file there stops the start) and answers only root and its own user, whatever the file's mode.
 Commands that change something are logged with the caller's uid and pid. Removed when titer stops.
@@ -890,7 +1026,9 @@ line of the first. It is read when titer starts and at every reload (and checked
 the file is meant to be readable by titer only: the start and every reload warn when it is readable by its group or
 others. A client of a proxy listener without a valid
 .B Proxy\-Authorization: Basic
-login gets 407; a SOCKS5 client must log in with user/password (RFC 1929); a SOCKS 4 client, which has no
+login gets 407 with the page of
+.BR auth_page ;
+a SOCKS5 client must log in with user/password (RFC 1929); a SOCKS 4 client, which has no
 password, is refused (reply 91).
 .IP
 With build feature netsrc the logins may come from a network source, written as for
@@ -924,8 +1062,8 @@ message until it succeeds. The fetches run beside the other work of titer (a slo
 command), and a stop ends a fetch under way. A hash that is empty or does not exist and an empty
 Riak object mean no logins at all: every client of the proxy and socks listeners is refused, and a warning says
 so (a file without users stays an error). A fetch that fails (the server down or too slow, a key of another
-type, a refused command, a text of more than 1 MiB (for a Redis hash the reply: with its protocol around the
-fields, about twice the text for short fields), a hash reply that is not pairs, Riak's 404, which it also
+type, a refused command, a text of more than 1 MiB (for Redis the text of a hash, a string or a set, not the
+reply with its protocol around it), a hash reply that is not pairs, Riak's 404, which it also
 answers while nodes are down, another HTTP status) keeps the logins in use and is logged, without the URL's password; at the start and for
 .B titer \-t
 it is an error.
@@ -1085,7 +1223,9 @@ the default. The name and the listen modes are in
 Rows in each accounting table, per host name and per client address (0\-1000000, default 1024; 0 turns
 accounting off). Each table takes 144 to 288 bytes per row (slots kept at most half full, their number rounded up to a power
 of two; 240 to 480 bytes with the build feature api) and 64 bytes per row for the names (written only as rows
-are used; when names are longer than that on average, the table counts as full earlier). Each row counts finished connections, denied connections and bytes in each direction; a
+are used; when names are longer than that on average, the table counts as full earlier). A row's place in its table
+is chosen by a hash keyed anew at each start, so that names clients send cannot be aimed at one part of the table
+to slow every lookup there. Each row counts finished connections, denied connections and bytes in each direction; a
 connection is counted when it ends (with the build feature api, the bytes an open connection or QUIC flow moved are
 added to its rows every 250 ms, the rest when it ends). When a table is full, further names count under
 .BR (other) ;
@@ -1125,6 +1265,11 @@ with the fields conns, denied, up and down (only what changed since the last pus
 If a push fails, the changes of that interval are not sent again (they would be counted twice if Redis had
 applied them): the totals in Redis are a lower bound, and the failure is logged and counted in
 .BR /metrics .
+A push ends within 10 times
+.B source_timeout
+like a delivery of
+.BR events ,
+as both run in one thread, which titer's stop waits for.
 .TP
 .BI account_interval " DURATION"
 How often the counters are pushed to
@@ -1193,7 +1338,11 @@ full, events are dropped. Dropped, sent and failed deliveries are counted in
 .BR /metrics ;
 a destination that fails is logged once, and again when it works. HTTP query strings are omitted from these messages.
 .B source_timeout
-limits each connection and answer.
+limits each connection and answer, and a whole delivery to a Redis or HTTP destination (connecting, the request
+and the whole answer) ends within 10 times
+.B source_timeout
+(30s by default): a destination that sends a byte now and then fails like an unreachable one, and cannot hold
+titer's stop.
 .TP
 .BI rules " FILE" | URL
 Rules are read from
@@ -1213,7 +1362,7 @@ file, an error in a rule, a feature this version cannot run) is logged and the r
 file in one step, write the new version under another name in the same directory and rename it over the old
 one.
 .TP
-.BI list " NAME PATH" | URL " [format auto|hosts|plain|adblock]"
+.BI list " NAME PATH" | URL " [format auto|hosts|plain|filter]"
 A named host list for the rule condition
 .BR hostlist ,
 read from a network source (see
@@ -1239,23 +1388,47 @@ the names below it,
 .BI . NAME
 both (the same as host patterns in rules).
 .TP
-.B adblock
+.B filter
+domain filter rules, in the rule syntax of common ad-blocking filter lists:
 .BI || NAME ^
-the name and the names below it; other adblock rules (exceptions, options, paths, cosmetic filters) are
-skipped.
+the name and the names below it,
+.BI | NAME ^
+the name only; either may end in | and carry the options
+.B $important
+and
+.BR $badfilter .
+.BI @@|| NAME ^
+and
+.BI @@| NAME ^
+are exceptions: the names they cover are not in the list for the blocking rules of the same file or source,
+also where a blocking rule names a name below them, and also for its hosts and plain lines; an exception of
+one file does not touch the names of another file of the same directory. A rule with
+.B $important
+blocks also where an exception of its file applies; an exception with
+.B $important
+is skipped. A rule with
+.B $badfilter
+turns off the rule of the same file that equals it without that option. The order is: important rules,
+then exceptions, then the other rules. Rules with any other option, with a wildcard (*), regular
+expressions, paths and cosmetic filters are skipped, never applied in part.
+.B adblock
+is the former name of this format and is still read as
+.BR filter .
 .TP
 .B auto
-(default) each line by its look: adblock if it starts with ||, hosts if its first word is an IP address,
-plain otherwise.
+(default) each line by its look: filter if it starts with |, @@, ! or [, hosts if its first word is an IP
+address, plain otherwise.
 .RE
 .IP
 .B #
-starts a comment, also after an entry; in adblock lists
+starts a comment, also after an entry; in filter lists
 .B !
 and
 .B [
 lines are comments. Lines that cannot be used are skipped and counted, and the log names the first one;
-the rest of the list is used. A missing file or directory is an error. A list takes about 50 bytes per name.
+the rest of the list is used. The log line of a list also counts its exceptions and the rules turned off by
+.BR $badfilter .
+A missing file or directory is an error. A list takes about 50 bytes per name.
 .TP
 .BI classifier " PATH"
 The unix socket of a classifier for
@@ -1267,6 +1440,9 @@ with the host name in
 and reads the first line of the answer (after an HTTP head, if there is one); its second tab-separated field is
 the source address. Titer reads only up to that line and never waits on the data path: the connection waits,
 nothing else.
+.I PATH
+is absolute and at most as long as the system's unix socket paths: 107 bytes on Linux, 103 on FreeBSD and
+OpenBSD.
 .TP
 .BI classifier_timeout " DURATION"
 Time the classifier has to answer (10ms\-10s, default 500ms).
@@ -1367,6 +1543,150 @@ and on every reload, refused (with the configuration in use kept) as a
 .B deny_page
 file is.
 .TP
+.BI auth_page " FILE"
+The page a proxy listener's client gets with 407 Proxy Authentication Required when
+.B proxy_users
+is set and its request carries no valid login (see
+.BR proxy_users ):
+with
+.B Proxy\-Authenticate: Basic realm="titer"
+and the head of
+.BR deny_page ,
+the page for a request whose Accept field names
+.BR text/html ,
+else the line
+.B Proxy Authentication Required:
+and a sentence of titer's own. A browser shows its login dialog first and the page only when the dialog is
+cancelled. Without the directive a built-in page is sent, in the look of the built-in deny page with a blue stripe:
+the host asked for, the client, the time and the request number. The template has the placeholders of
+.B error_page
+.RB ( {{status}} " is " "407 Proxy Authentication Required" ", " {{reason}} " " auth\-required ", " {{rule}}
+empty: nothing was decided yet) and the same checks and reloads. The other refusals of a proxy listener before
+any rule (400 Bad Request, 408 Request Timeout, 431 Request Header Fields Too Large, 508 Loop Detected, 503) get the
+page of
+.BR error_page ,
+and a login without the feature of
+.B proxy_user_features
+gets 403 with the page of
+.BR deny_page .
+The login is never written into a page.
+.TP
+.BI limit_page " FILE"
+The page a proxy listener's client gets when it is over
+.B max_connections_per_client
+(429 Too Many Requests) or titer is at
+.B max_connections
+(503 Service Unavailable), with
+.B Retry\-After: 1
+and the head of
+.BR deny_page :
+the page when the request's head names text/html in Accept, else the line
+.B Too Many Requests:
+and a sentence; then the connection is closed. The connection is not counted and holds no buffers of a
+connection: a request that has not arrived when it is accepted is waited for 1 second at most, by at most 8
+such clients a worker (a place of 4 KiB each), the others answered at once with what they sent (the line of
+text when that is no whole head). Without the directive a built-in page is sent, in the look of the built-in deny page
+with a violet stripe: the status, the reason
+.RB ( limit ),
+the client and the time. Other listeners' clients over a limit get a TCP reset: nothing of what they sent is read,
+so no answer of their protocol can be given. The template has the placeholders of
+.B error_page
+.RB ( {{host}} ", " {{rule}} " and " {{id}}
+empty) and the same checks and reloads.
+.TP
+.BI pages_host " NAME"
+Build feature pages. The router's own pages are served by titer under
+.IR NAME ,
+before any rule and on every listener, and the name never leaves titer: requests for it are never relayed,
+resolved, sent to an upstream or a
+.BR via ,
+and no rule sees them. Paths (GET and HEAD; another method gets 405 with
+.BR "Allow: GET, HEAD" ;
+another path 404; a body is never read; one request a connection):
+.B /
+and
+.B /index.html
+a neutral page that names nothing of the network;
+.B /denied
+the page of
+.B deny_page
+(or the built-in deny page) with 403;
+.B /sign-in
+the page of
+.B auth_page
+(or the built-in one, which says that the router never asks for a password on a web page) with 200, a page to
+read only: the browser's login prompt comes from the proxy's 407.
+On these two pages the facts are those of the visit, not of a refused request:
+.B {{client}}
+(the visitor's address),
+.BR {{time}} ,
+.B {{status}}
+(403 Forbidden, 407 Proxy Authentication Required),
+.B {{reason}}
+(denied, auth\-required) and
+.B {{detail}}
+are filled,
+.BR {{host}} ", " {{rule}} " and " {{id}}
+are empty (the built-in pages say "the requested site"). Nothing of the request (path, query, fields) is written
+into an answer. A path is matched as it is, against this table: a percent sign, a backslash, an empty, . or ..
+segment, a trailing slash or a path longer than 255 bytes is no page (404); no file is read for a request: the
+templates are read at the start and at a reload, with the checks of
+.BR deny_page .
+Every answer has
+.BR "Cache\-Control: no\-store" ,
+.BR "X\-Content\-Type\-Options: nosniff" ,
+.BR "Referrer\-Policy: no\-referrer" ,
+.B "Cross\-Origin\-Resource\-Policy: same\-origin"
+and
+.B "Content\-Security\-Policy: default\-src 'none'; style\-src 'unsafe\-inline'; img\-src 'self'; frame\-ancestors 'none'; base\-uri 'none'; form\-action 'none'"
+(also for a template: no script, no outside resource, no form, no framing).
+The host is plain HTTP only: no certificate a client could check can be made, and the pages carry no secret, no
+form and no credential.
+A TLS ClientHello naming it then gets the alert unrecognized_name, a
+proxy's CONNECT to port 443 a 502 with
+.BR "Proxy\-Status: titer; error=destination_unavailable" ,
+to any port but 80 and 443 a 403, to port 80 a tunnel that only this host's answers use (another Host gets 421
+Misdirected Request), SOCKS reply 2 where it is refused, and a QUIC Initial naming it is dropped, so that a browser
+that tries HTTPS first takes plain HTTP at once. titer never sends Strict\-Transport\-Security for it.
+Every dns listener answers
+.I NAME
+before any rule: A and AAAA of the address the query came to (or of
+.BR answer= ;
+never a loopback or link-local address: the answer is then empty), other types an empty answer; a name under it
+gets NXDOMAIN unless a rule of the listener names it. The name reaches titer through a proxy listener by its name
+alone, else through a dns listener of titer and sni listeners on ports 80 (and 443) of its address, as for
+.BR deny_answer=titer .
+Names (the owner's rule):
+a name under
+.B home.arpa
+or
+.B internal
+(reserved for local names) is taken; one under
+.BR lan ", " home ", " corp ", " intranet ", " localdomain " or " test
+is taken with a warning of
+.B titer \-t
+and the start, as these are reserved by nothing (and
+.B test
+for testing, RFC 6761); every other name is refused (local, private, a public suffix),
+and so is a name with a label localhost and a suffix alone (at least one label before it).
+.B titer \-t
+warns as well for a dns listener on a loopback or link-local address without
+.B answer=
+and when no sni, transparent or tproxy listener takes port 80.
+The access log has the result
+.B internal\-page
+(the CA page's own answers:
+.BR ca\-page ;
+DNS:
+.BR internal );
+the metrics
+.B titer_internal_pages_total{page,scheme}
+and
+.BR titer_internal_page_failures_total{reason} .
+.B titer \-m
+.BI \(dqhost " NAME" \(dq
+says that the name is the router's own.
+.TP
 .BR log_level " error|warn|info|debug"
 Default
 .BR info .
@@ -1379,6 +1699,8 @@ Where titer's own messages go.
 to
 .I /dev/log
 with facility daemon, tag titer[PID] and the level as severity (err, warning, info, debug).
+On OpenBSD a line carries no time, as syslog(3) sends it there: syslogd(8) stamps it with the system's time, whatever
+zone titer's process sees (TZ, the /etc/localtime of a chroot); on other systems titer writes its local time.
 Messages before the configuration is loaded, such as configuration errors, always go to stderr.
 .TP
 .BR access_log " \fIPATH\fR|syslog|off [json]"
@@ -1497,7 +1819,7 @@ transparent, tproxy and quic listeners into the nftables table
 titer changes nothing).
 The table is titer's alone (a table of that name is replaced) and titer writes into no other table; it is
 recorded in the journal
-.I /var/lib/titer/changes.json
+.I /var/lib/titer-system/changes.json
 and removed when the service stops, so that the clients go directly while titer is not running.
 Root applies these directives
 .RB ( firewall ,
@@ -1552,6 +1874,126 @@ forwarded, so titer's own connections are not touched, and a connection another 
 such connections, so that a flowtable (flow offload) cannot keep switching them past the guard. The service's restart
 (and Restart= after a crash) keeps the table, its stop takes it back, also of a unit that failed (titer(8),
 SYSTEM CHANGES); while titer is down the redirected connections fail.
+.B titer \-t
+and the start log warn about a transparent, tproxy or quic listener on a port of 1024 or above (the same on Linux,
+FreeBSD and OpenBSD): the rules stay while titer is down (a crash, a start that failed), and any local user may then
+bind such a port and receive the redirected connections. A port below 1024 is bound only by root and by a service
+with
+.B CAP_NET_BIND_SERVICE
+(the packaged systemd units and the OpenRC script give it; OpenWrt's procd starts titer as root, as do
+.B "sysrc titer_user=root"
+on FreeBSD and
+.B "rcctl set titer user root"
+on OpenBSD, and titer switches to
+.B user
+after opening its listeners). On OpenBSD the rc.d script starts titer as root by itself when
+.B "titer system needs-root"
+(titer(8)), run as
+.BR _titer ,
+finds a port below 1024 in titer.conf; titer then refuses to start unless
+.B user
+names
+.B _titer
+(the variable TITER_SERVICE_USER the script sets). Such a titer forks a helper of root's that binds those ports on sockets titer sends it, switches to
+.B _titer
+for good before it reads anything, and ends the helper once its listeners are open, so titer.conf stays
+.BR _titer 's
+as for a start as
+.BR _titer .
+The examples use
+.B 299
+(TCP for transparent and tproxy, UDP for quic; IANA unassigned) and
+.B 298
+for a second transparent listener on a loopback address. Such a port is deprecated in 1.0.0-63 and refused from
+the next release.
+On FreeBSD the firewall is the pf anchor
+.B titer
+in place of the table (titer(8), SYSTEM CHANGES): the rules redirect with
+.B rdr\-to
+(a listener on any address: IPv4 to 127.0.0.1, IPv6 to the address of the interface the packet arrives on,
+.RI ( IF ),
+one rule per interface, since the kernel drops an IPv6 packet sent to ::1 there;
+.B firewall_interfaces any
+with an IPv6 listener on any address is refused; the UDP of
+.B firewall_quic_ports
+to the quic listener), refuse what passes titer by with
+.B block return
+and, with
+.BR "firewall_forward deny" ,
+log the drops to pflog0, which titer reads through bpf(4); a transparent listener on a loopback address is refused
+(pf redirects what arrives on an interface), and a prefix of
+.B firewall_interfaces
+is the interface group of a driver (em*: the group em).
+On FreeBSD a tproxy or quic listener with
+.B keep_client_ip
+(titer as root) adds titer's rules of ipfw, rules 50 to 59 of set 30, beside the anchor: an outgoing packet of one
+of titer's sockets bound to a client's address (IP_BINDANY, marked with SO_USER_COOKIE: ipfw's
+.BR sockarg ;
+a forwarded packet and pf's redirected answers are left out) records a state, and the server's answers of such a
+state are sent to the local stack
+.RB ( "fwd 127.0.0.1,1023" ,
+.BR "fwd ::1,1023" ),
+which delivers them to titer's socket; a packet of the state that no socket of titer's takes goes to the loopback
+port 1023, where nothing is to listen, never to another local service. Every other packet leaves the rules at rule
+52 and meets the system's own ipfw rules as before. ipfw must be loaded (accepting by default, or with rules of the
+system's own), and a rule numbered 50 to 59 in another set makes
+.B titer system apply
+refuse;
+.B titer system undo
+deletes rules 50 to 59 of set 30 and no other rule of the set, and
+.B service ipfw restart
+(which flushes every set but 31) takes them away until the next apply. The apply warns when
+.B net.inet.ip.fw.dyn_max
+(the states; a packet whose state cannot be made is dropped) is below
+.BR max_connections ,
+when
+.B keepalive
+is off or its idle time is not below
+.B net.inet.ip.fw.dyn_ack_lifetime
+(an idle state's own keep-alive probes reach the real client, whose reset ends it), and, with a quic listener, when
+.B net.inet.ip.fw.dyn_udp_lifetime
+is shorter than
+.B idle_timeout
+(a server's datagram after a longer quiet goes to the client until titer sends on the flow again). ICMP errors for
+these connections (path MTU) are not taken to titer.
+On FreeBSD the addresses the rules leave alone are those of this machine when the anchor is loaded and every address
+it has at the time a packet arrives: the anchor tags the packets to and from pf's dynamic
+.BR (self) ,
+which pf updates whenever an address is added or removed (a new DHCP lease, a SLAAC temporary address, an alias, an
+interface made later), titer running or not, and no rule that redirects or refuses touches a tagged packet; one pf
+serves a vnet, and the addresses of its interfaces in every FIB are this machine's.
+On OpenBSD the anchor
+.B titer
+holds
+.B divert\-to
+rules: the connection is delivered unchanged to the socket bound to the address the rule names, so a transparent
+or tproxy listener with
+.B firewall yes
+is given an address of this machine (one of the LAN's); one on any address is refused, as is one on a loopback
+address. A tproxy listener with
+.B keep_client_ip
+(titer as root) adds
+.B "pass out quick ... from ! <titer_local> user UID divert\-reply"
+for the replies of the connections titer makes from the client's address. The addresses the rules leave alone are
+those of the interfaces in titer's routing domain when the anchor is loaded (one ruleset serves every rdomain), and
+every address those interfaces have at the time a packet arrives: the anchor tags the packets to and from each
+interface's addresses in parentheses,
+.BR (em0) ,
+which pf updates whenever an address is added or removed (a new DHCP lease, a SLAAC temporary address, an alias),
+titer running or not, and no rule that diverts or refuses touches a tagged packet. pf's
+.B self
+names the addresses of every rdomain and is not used: an address of another rdomain is a destination like any other.
+An interface made after the anchor was loaded is not named until the next
+.BR "titer system apply" ;
+titer refuses a connection sent to it to an address of this machine (never relayed to the machine's own service).
+When the anchor is loaded, the connections of the redirected ports that pass titer by are ended; the connections
+titer holds (marked in their state by the anchor's
+.BR "scrub (max\-mss 65535)" ,
+which changes no packet) and those of other rdomains are kept. The drops of
+.B firewall_forward deny
+are read from pflog0 (ifconfig pflog0 create; rcctl enable pflogd).
+.B firewall_quic_ports
+does not apply: the feature quic is not built there.
 .TP
 .BR firewall_interfaces " IFACE...|any"
 Build feature firewall: the interfaces whose clients' connections the firewall takes (1 to 16 names of at most
@@ -1928,6 +2370,19 @@ The client address is inside one of the networks
 .BR 2001:db8::/32 ,
 or a single address). Host bits must be zero. IPv4 networks also match IPv4-mapped IPv6 clients.
 .TP
+.BI udp_port " PORT"
+With proto udp, the original destination port (1 to 65535) of a datagram redirected to a quic listener.
+A datagram sent to the listener itself or through SOCKS does not match.
+A rule with
+.B udp_port
+and no
+.BR proto ,
+or a
+.B proto
+other than
+.B udp
+alone, is refused: it would match QUIC flows as well, or nothing.
+.TP
 .BI dst " CIDR" [, ...]
 The destination address is inside one of the networks (written as for
 .BR client ),
@@ -1946,12 +2401,16 @@ flow sent to titer's own address), that name's address: titer looks the name up 
 .B dst
 whose other conditions hold, and decides with the first address it gets (a name decided by an earlier rule is
 not looked up). Of the name's other addresses, which a connection tries in turn when one does not answer, only
-those that the rules decide the same way are tried. A rule that sends the connection to an
+those that the rules decide the same way are tried. The tunnel of a CONNECT (or SOCKS5 request) that its first
+bytes decide is decided with the address that the connection made for the request reached, and of the other
+addresses only those that the rules decide the same way with those bytes are tried. A rule that sends the
+connection to an
 .B upstream
 or a
 .B via
 proxy is decided by that address too, but the connection goes on as without the lookup (the proxy resolves the
-name itself). With no destination address (reverse and dns listeners, plain UDP sent to titer's own address,
+name itself), and when the upstream or the proxy cannot be reached none of the name's addresses is tried
+directly: the connection ends. With no destination address (reverse and dns listeners, plain UDP sent to titer's own address,
 a name that cannot be resolved) a rule with
 .B dst
 does not match; a connection that the rules then send to that name directly ends as
@@ -2083,23 +2542,58 @@ an address of the other family, or no answer within
 uses the default route.
 .TP
 .BI dev " IFNAME"
-Connect through this network interface (needs a route over it and
+Connect through this network interface (needs a route over it).
+On Linux the socket is bound to the interface (SO_BINDTODEVICE, which needs
 .BR CAP_NET_RAW ).
-Linux only:
-.B titer \-t
-refuses it on OpenBSD.
+On FreeBSD, which has no such binding, the connection takes the routing table (FIB) of the interface
+.RB ( "ifconfig IFNAME fib N" ,
+SO_SETFIB), and the route of that table to the destination must leave through the interface; the source address is
+the one the system chooses for that route, an address of the interface, unless
+.BR bind ,
+the listener or
+.B keep_client_ip
+sets one.
+The connection fails (connect-failed, with the reason in titer's log) when the interface does not exist, is down,
+has no address of the destination's family, or when its table has no route to the destination or routes it through
+another interface; interfaces are looked up at each connection, so one that appears later is used then.
+On OpenBSD, which has no such binding either, the connection takes the routing table of the interface's rdomain
+.RB ( "ifconfig IFNAME rdomain N" ,
+SO_RTABLE, rdomain(4)), and the route of that table to the destination must leave through the interface, with the
+same source address and the same failures as on FreeBSD.
+A titer in routing table 0 may use the table of any rdomain; one started in another table (rc.conf.local
+.IR titer_rtable )
+only its own, and a
+.B dev
+of another rdomain then fails the connection with the reason.
+With
+.B seccomp
+the pledge keeps the promises
+.B route
+and
+.B wroute
+only when the rules titer starts with use a dev (the routing socket that reads the route is opened before the
+pledge, which allows no new one), so a reload that brings the first one is refused with the reason.
+On FreeBSD and OpenBSD
+.B dev
+and
+.B mark
+both choose the routing table, and a rule with both is refused.
 .TP
 .BI mark " N"
-The outgoing connection gets this firewall mark (decimal or 0x hex, up to 0xffffffff), for
+On Linux the outgoing connection gets this firewall mark (decimal or 0x hex, up to 0xffffffff), for
 .B ip rule fwmark
 policy routing.
-Linux only:
-.B titer \-t
-refuses it on OpenBSD (pf's
-.B route\-to
-and a
-.B bind
-address take its place).
+On FreeBSD
+.I N
+is the routing table (FIB) of the connection (SO_SETFIB, setfib(1)), 0 to net.fibs \- 1.
+On OpenBSD
+.I N
+is the routing table of the connection (SO_RTABLE, route \-T, rdomain(4)), 0 to 255, and the table must exist; with
+.B seccomp
+the pledge keeps the promise
+.B wroute
+only when the rules titer starts with use a mark, so a reload that brings the first one is refused with the reason.
+A number the system does not have is refused when the rules are read.
 .TP
 .BI upstream " HOST:PORT" [@ WEIGHT "][, ...]"
 Connect here instead of the original destination. IPv6 addresses in brackets. A
@@ -2280,7 +2774,9 @@ reads the string
 .B list
 reads the set
 .I KEY
-(SMEMBERS, one entry per member, in the list's format).
+(SMEMBERS, one entry per member, in the list's format). Redis keeps no empty set: a set whose last member was
+removed, and a key that was deleted, are an empty list (as an empty file is), which matches nothing; a key of
+another type is an error, as are a missing file and a missing Riak object (404), and the list in use stays.
 .I DB
 is selected with SELECT. Keys: letters, digits and : . _ \- / { }.
 .IP
@@ -2294,7 +2790,15 @@ after the key, with
 .IB USER @
 or no user before the host (a password in the URL and password_file together are refused, as is
 .IB USER @
-without either). An inline password may contain @ characters. The final @ before the path separates the credentials from the host. This form serves every Redis URL of titer.conf (these sources,
+without either). An inline password may contain @ characters. The final @ before the path separates the credentials from the host.
+A malformed URL with an @ is not shown in the messages of
+.BR "titer \-t" ,
+of the reload log and of
+.BR "titerctl reload" ,
+and neither is the host, the port, the database or the query parameter that is wrong when the URL holds an @ where no
+credentials end (a password that holds a /, or an http:// URL, which takes no credentials): the message says
+(not shown) in its place, since such an @ may belong to a password. A URL without an @ is quoted as it is.
+This form serves every Redis URL of titer.conf (these sources,
 .BR proxy_users ,
 .BR proxy_user_features ,
 .BR events
@@ -2335,7 +2839,14 @@ concerned.
 .TP
 .BI riak:// HOST [: PORT ]/ BUCKET / KEY ", " riak:// HOST [: PORT ]/types/ TYPE /buckets/ BUCKET /keys/ KEY
 The body of a Riak object over Riak's HTTP API (port 8098 by default), asked with the ETag of the copy
-titer has, so an unchanged object costs a 304 answer. An object with siblings is an error.
+titer has, so an unchanged object costs a 304 answer. An object with siblings is an error. A path of any other form, such as one with segments after
+.IR KEY ,
+is refused (by
+.BR "titer \-t" ,
+at the start and at a reload, until it is corrected: titer fetches no other object than the one written), as is an object larger than the limit of its use (256 MiB; for logins 256 bytes a user of
+.BR proxy_users_max ,
+at least 1 MiB), whether Riak sends its Content-Length or ends the body with the connection. An IPv6 address in the
+URL (riak://[::1]:8098/...) goes in brackets in the Host header of the request, as in the URL (RFC 9110).
 .B riak://
 carries no login: a user, a password or a query in it is refused (Riak takes logins over HTTPS only; Riak with
 security on answers plain HTTP with 426, reported as such).
@@ -2379,6 +2890,30 @@ before its success: a reply code; SOCKS 4 and 4a get 91 (rejected) for every one
 alert access_denied (49),
 a failure the fatal alert below (RFC 8446 6.2: unrecognized_name where the name leads nowhere, internal_error
 for the rest).
+.TP
+.B A proxy listener's own refusals
+before any rule: 407 with the page of
+.B auth_page
+(no valid login), 400, 408, 431, 508 and 503 with the page of
+.BR error_page ,
+403 with the page of
+.B deny_page
+(a login without the feature), 429 or 503 with the page of
+.B limit_page
+(over
+.B max_connections_per_client
+or
+.BR max_connections ;
+other listeners: a reset).
+.TP
+.B A DNS query
+of a dns listener: 0.0.0.0 and :: for a denied name, or with
+.B deny_answer=titer
+titer's own address, so that the client's connection gets the page there; NXDOMAIN with
+.BR "deny close" .
+.TP
+.B A QUIC flow
+is dropped, so that the browser falls back to TCP, where the page or the alert follows.
 .TP
 .B Anything else
 is closed (deny) or reset (a failure).
@@ -2471,6 +3006,11 @@ the example configurations of the packages, none of them active: those of the so
 .I examples/
 whose features the build has, with the files they name; each is checked where it lies with
 .BR "titer \-t \-c /etc/titer/examples/" NAME .conf
+(the FreeBSD package:
+.IR /usr/local/share/examples/titer/ ,
+a directory of root's, never the
+.I /usr/local/etc/titer
+of titer's user)
 .SH EXAMPLES
 The examples are
 .I examples/titer.conf
@@ -2484,4 +3024,5 @@ and the administrator guide.
 .SH SEE ALSO
 .BR titer (8),
 .BR titerctl (8),
+.BR titer\-opener (8),
 .BR nft (8)

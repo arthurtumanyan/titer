@@ -10,6 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "titer.h"
 #include "admin.h"
 #include "config.h"
 #include "ctl.h"
@@ -18,7 +19,7 @@
 #include "util.h"
 
 #define CTL_WAIT_MS 30000                   /* for each part of the answer */
-#define CTL_DEFAULT_CONFIG "/etc/titer/titer.conf"
+#define CTL_DEFAULT_CONFIG TITER_CONF_DEFAULT
 
 static void usage(FILE *f)
 {

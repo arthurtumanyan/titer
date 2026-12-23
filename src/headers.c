@@ -364,8 +364,10 @@ static bool next_field(const uint8_t **cur, const uint8_t *end, field *f)
 
 #define ADD(s, l) do { if ((size_t)(l) > cap - o) return HDR_BAD; memcpy(out + o, (s), (l)); o += (l); } while (0)
 
-int hdr_request(const uint8_t *b, size_t hl, const hdr_policy *p, const char *via, bool elite, uint8_t *out, size_t cap,
-                size_t *outlen, hdr_body *body, bool *upgrade)
+/* keep: the connection stays open (hdr_stream): no Connection: close unless the client sent close; *last: the
+ * request is the connection's last one (close sent, or HTTP/1.0 without keep-alive) */
+static int request_head(const uint8_t *b, size_t hl, const hdr_policy *p, const char *via, bool elite, bool keep,
+                        uint8_t *out, size_t cap, size_t *outlen, hdr_body *body, bool *upgrade, bool *last)
 {
     memset(body, 0, sizeof *body);
     *upgrade = false;
@@ -393,6 +395,11 @@ int hdr_request(const uint8_t *b, size_t hl, const hdr_policy *p, const char *vi
             return HDR_BAD;
     }
     if (n_cl && n_te)
+        return HDR_BAD;
+    bool v10 = !memcmp(first - 10, "HTTP/1.0\r\n", 10);
+    /* a kept connection: Transfer-Encoding only in HTTP/1.1 (RFC 9112 6.1: an HTTP/1.0 request with it has faulty
+     * framing), so that no server reads the body another way and takes the bytes after it for a request of its own */
+    if (keep && n_te && memcmp(first - 10, "HTTP/1.1\r\n", 10))
         return HDR_BAD;
     body->mode = n_te ? HB_CHUNKED : n_cl && cl ? HB_LENGTH : HB_NONE;
     body->left = cl;
@@ -431,13 +438,26 @@ int hdr_request(const uint8_t *b, size_t hl, const hdr_policy *p, const char *vi
         ADD(via, strlen(via));
         ADD("\r\n", 2);
     }
+    bool close = !keep || named_by(&t, (const uint8_t *)"close", 5);
+    bool ka10 = !close && v10 && named_by(&t, (const uint8_t *)"keep-alive", 10);
     if (up)
-        ADD("Connection: upgrade\r\n\r\n", 23);
-    else
-        ADD("Connection: close\r\n\r\n", 21);
+        ADD("Connection: upgrade\r\n", 21);
+    else if (close)
+        ADD("Connection: close\r\n", 19);
+    else if (ka10)
+        ADD("Connection: keep-alive\r\n", 24);
+    ADD("\r\n", 2);
     *outlen = o;
     *upgrade = up;
+    if (last)
+        *last = !up && (close || (v10 && !ka10));
     return HDR_OK;
+}
+
+int hdr_request(const uint8_t *b, size_t hl, const hdr_policy *p, const char *via, bool elite, uint8_t *out, size_t cap,
+                size_t *outlen, hdr_body *body, bool *upgrade)
+{
+    return request_head(b, hl, p, via, elite, false, out, cap, outlen, body, upgrade, NULL);
 }
 
 int hdr_response(const uint8_t *b, size_t n, size_t max, const hdr_policy *p, bool upgrade, uint8_t *out,

@@ -39,8 +39,10 @@ def make(*args, **kw):
                           timeout=kw.get("timeout", 120))
 
 
-def example_set(features):
-    r = make("list-examples", f"FEATURES={features}")
+def example_set(features, linux=False):
+    # (linux: the set of a Linux host, which keeps the systemd units that the BSD sets leave out: the whole of
+    # examples/ and the OpenWrt package's lists are held against it)
+    r = make("list-examples", f"FEATURES={features}", *(["UNAME_S=Linux"] if linux else []))
     if r.returncode:
         sys.exit(f"make list-examples FEATURES={features} failed: {r.stderr}")
     return r.stdout.split()
@@ -67,7 +69,10 @@ if r.returncode or len(CONFS) < 10:
 
 # titer -t without a network (the sources of sources.conf fail at once instead of after a connect timeout, and no
 # packet leaves this machine), where unprivileged user namespaces exist
-NS = ["unshare", "-rn"] if subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode == 0 else []
+NS = ["unshare", "-rn"] if shutil.which("unshare") and subprocess.run(
+    ["unshare", "-rn", "true"], capture_output=True).returncode == 0 else []
+if not NS:
+    print("skip: titer -t without a network (no unshare or no user namespaces on this system)")
 
 W = tempfile.mkdtemp(prefix="titer-confset-", dir=os.path.join(ROOT, "build"))
 try:
@@ -149,7 +154,7 @@ try:
                     check(f"{build}: {conf} names {v}, installed with it", os.path.exists(os.path.join(ex, v)), v)
 
     # ---- every configuration file of examples/ is in the widest set
-    allset = set(example_set("full"))
+    allset = set(example_set("full", linux=True))
     src = []
     for dp, ds, fs in os.walk(os.path.join(ROOT, "examples")):
         src += [os.path.relpath(os.path.join(dp, f), os.path.join(ROOT, "examples")) for f in fs]
@@ -163,7 +168,7 @@ try:
     for variant, features in (("full", "full"), ("forward", "forward"), ("mini", "minimal")):
         m = re.search(rf"^TITER_EXAMPLES_{variant}:=(.*)$", mk, re.M)
         check(f"OpenWrt {variant}: TITER_EXAMPLES_{variant} is make list-examples FEATURES={features}",
-              m and m.group(1).split() == example_set(features), m and m.group(1))
+              m and m.group(1).split() == example_set(features, linux=True), m and m.group(1))
 
 finally:
     shutil.rmtree(W, ignore_errors=True)

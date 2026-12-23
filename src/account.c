@@ -51,19 +51,12 @@ static bool fixed(const table *t, const slot *s)
 
 static slot *find(table *t, const char *key, bool create);
 static uint8_t g_nkey[16];              /* the key of the places' hash, random at each start: the place of a client and
-                                         * address cannot be chosen from outside, to push another entry out */
+                                         * address, or of a row's name, cannot be chosen from outside, to push another
+                                         * entry out or to make every lookup walk a long run of slots */
 static uint64_t now_ms(void);
 
 #define ACC_TABLES 3                    /* hosts, clients and (feature api) the DNS-only clients */
 static table g_t[ACC_TABLES];
-
-static uint64_t hash(const char *k)
-{
-    uint64_t h = 1469598103934665603ULL;
-    for (; *k; k++)
-        h = (h ^ (uint8_t)*k) * 1099511628211ULL;
-    return h ^ (h >> 29);
-}
 
 bool account_init(uint32_t max, bool clients)
 {
@@ -289,7 +282,7 @@ bool account_clients_enabled(void) { return g_t[ACC_CLIENTS].s != NULL; }
  * table or its name arena is full. */
 static slot *find(table *t, const char *key, bool create)
 {
-    for (size_t i = hash(key) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
+    for (size_t i = siphash24(g_nkey, key, strlen(key)) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
         slot *s = &t->s[i];
         unsigned st = atomic_load_explicit(&s->state, memory_order_acquire);
         if (st == EMPTY) {
@@ -485,3 +478,4 @@ size_t account_rows(enum acc_table t)
 {
     return atomic_load(&g_t[t].used);
 }
+

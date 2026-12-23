@@ -8,7 +8,8 @@
 asks for each through titer's HTTP proxy and socks listener:
 - without any rule (default allow): every address is reached (titer itself denies no destination);
 - with the rule of chapters 3 to 5 and 15 (`dst 127.0.0.0/8,::1/128,169.254.0.0/16,fe80::/10 -> deny`):
-  169.254.169.254 is denied (the 403 page of plain HTTP, through either listener), while fd00:ec2::254 and 100.100.100.200 are reached:
+  169.254.169.254 is denied (the 403 page of plain HTTP through the HTTP proxy, SOCKS5 reply 2 before any tunnel
+  through the socks listener), while fd00:ec2::254 and 100.100.100.200 are reached:
   they lie outside that list, as chapter 15 says, and are added to the rule where they exist;
 - with them added to the rule: all three denied, also when the client names an address by a host name.
 
@@ -45,16 +46,14 @@ def check(name, ok, detail=""):
 
 lab = netlab.Lab("")
 try:
-    # the metadata addresses on a dummy interface of the server namespace, routed to from titer's namespace
-    lab.server.run("ip", "link", "add", "md0", "type", "dummy")
-    lab.server.run("ip", "link", "set", "md0", "up")
+    # the metadata addresses on the server (a dummy or loopback interface), routed to from titer's namespace
     for a in META.values():
-        lab.server.run("ip", "addr", "add", a + ("/128" if ":" in a else "/32"), "dev", "md0", *(["nodad"] if ":" in a else []))
-        netlab.sh("ip", "route", "add", a, "via", "fd02::2" if ":" in a else "10.2.0.2")
+        netlab.local_addr(lab.server, a)
+        netlab.host_route(a, "fd02::2" if ":" in a else "10.2.0.2")
     hosts = os.path.join(work, "hosts")
     open(hosts, "w").write("127.0.0.1 localhost\n169.254.169.254 instance-data.test\n100.100.100.200 meta.alibaba.test\n"
                            "fd00:ec2::254 instance-data6.test\n")
-    netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+    netlab.etc_file(hosts, "/etc/hosts")
     SRV = r"""
 import http.server, socket, sys
 class H(http.server.BaseHTTPRequestHandler):
@@ -86,9 +85,18 @@ threading.Event().wait()
 
     def through(a, via):
         proxy = ["-x", "http://10.1.0.1:3910"] if via == "http" else ["--socks5-hostname", "10.1.0.1:1080"]
-        r = lab.client.run("curl", "-s", "--max-time", "5", "-w", "\n%{http_code}", *proxy, url(a), check=False, timeout=15)
+        r = lab.client.run("curl", "-sS", "--max-time", "5", "-w", "\n%{http_code}", *proxy, url(a), check=False, timeout=15)
         body, _, code = r.stdout.rpartition("\n")
-        return code, body.strip()
+        return code, body.strip(), r
+
+    def refused(via, code, body, r):
+        """a denial as each listener answers it: the 403 page of plain HTTP (proxy), SOCKS5 reply 2, connection not
+        allowed by ruleset, before any tunnel (socks; curl exit 97, CURLE_PROXY)"""
+        if "metadata" in body:
+            return False
+        if via == "http":
+            return code == "403"
+        return code == "000" and r.returncode == 97 and re.search(r"SOCKS5 connection to \S+\. \(2\)", r.stderr) is not None
 
     def titer(rules):
         open(RULES, "w").write(rules)
@@ -105,7 +113,7 @@ threading.Event().wait()
     t = titer("")
     for name, a in META.items():
         for via in ("http", "socks"):
-            code, body = through(a, via)
+            code, body, _ = through(a, via)
             check(f"no rule, {via}: {a} ({name}) reached", code == "200" and body == f"metadata at {a}", (code, body))
     stop(t)
 
@@ -118,15 +126,14 @@ threading.Event().wait()
     t = titer(CH24)
     for via in ("http", "socks"):
         n0 = len(open(ACCESS).read().splitlines()) if os.path.exists(ACCESS) else 0
-        code, body = through(META["aws"], via)
+        code, body, r = through(META["aws"], via)
         time.sleep(0.2)
         new = open(ACCESS).read().splitlines()[n0:]
-        check(f"chapter 15's rule, {via}: 169.254.169.254 (AWS) denied by rule 1 (the 403 page of plain HTTP), the "
-              "server never reached",
-              "metadata" not in body and code == "403" and
-              any(" rule=1 denied " in l for l in new), (code, body, new))
+        check(f"chapter 15's rule, {via}: 169.254.169.254 (AWS) denied by rule 1 (the 403 page of plain HTTP or "
+              "SOCKS5 reply 2), the server never reached",
+              refused(via, code, body, r) and any(" rule=1 denied " in l for l in new), (code, body, r.stderr, new))
         for name in ("aws6", "alibaba"):
-            code, body = through(META[name], via)
+            code, body, _ = through(META[name], via)
             check(f"chapter 15's rule, {via}: {META[name]} ({name}) is outside the list and reached",
                   code == "200" and body == f"metadata at {META[name]}", (code, body))
     stop(t)
@@ -136,9 +143,9 @@ threading.Event().wait()
               "* -> allow\n")
     for name, a in META.items():
         for via in ("http", "socks"):
-            code, body = through(a, via)
-            check(f"the addresses added, {via}: {a} ({name}) denied", "metadata" not in body and code == "403",
-                  (code, body))
+            code, body, r = through(a, via)
+            check(f"the addresses added, {via}: {a} ({name}) denied", refused(via, code, body, r),
+                  (code, body, r.stderr))
     for host, a in (("instance-data.test", "169.254.169.254"), ("meta.alibaba.test", "100.100.100.200"),
                     ("instance-data6.test", "fd00:ec2::254")):
         r = lab.client.run("curl", "-s", "--max-time", "5", "-w", "\n%{http_code}", "-x", "http://10.1.0.1:3910",

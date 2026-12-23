@@ -333,12 +333,13 @@ static int other_filter(void)
 }
 
 /* filters pile up until the kernel's limit (32768 instructions on a path): then the install
- * fails, with the reason, and titer does not claim a filter it does not have */
+ * fails, with the reason, and titer does not claim a filter it does not have. The kernel counts its own
+ * instructions: with net.core.bpf_jit_harden=2 the constants are blinded and about 80 filters fit, not 230 */
 static int full(void)
 {
     for (int i = 0; i < 1000; i++)
         if (!seccomp_apply(SC_YES, false, err, sizeof err))
-            return i > (base_filters ? 10 : 100) && strstr(err, "seccomp: cannot install the system call filter: ") &&
+            return i > (base_filters ? 10 : 40) && strstr(err, "seccomp: cannot install the system call filter: ") &&
                    !getenv("TITER_SECCOMP") ? 0 : 11;
     return 10;
 }

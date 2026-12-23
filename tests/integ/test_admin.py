@@ -30,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if a != "--quick"]
 TITER = os.path.abspath(args[0] if args else os.path.join(ROOT, "titer"))
 work = tempfile.mkdtemp(prefix="titer-integ-", dir=os.environ.get("TITER_TEST_TMP") or None)
+os.chmod(work, 0o711)                   # the test's other user runs titerctl (a link in it) too
 atexit.register(shutil.rmtree, work, ignore_errors=True)
 passed = failed = skipped = 0
 _t_last = [time.monotonic()]
@@ -183,8 +184,7 @@ threading.Thread(target=close_all, daemon=True).start()
 
 
 def cpu_s(pid):
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+    return netlab.cpu_seconds(pid)
 
 
 def idle_cpu(pid, secs=1.0):
@@ -250,7 +250,7 @@ os.symlink(TITER, titerctl)
 def ctl(*a, user=None, timeout=10):
     cmd = [titerctl, "-s", CTL] + list(a)
     if user:
-        cmd = ["setpriv", f"--reuid={user}", f"--regid={user}", "--clear-groups"] + cmd
+        cmd = netlab.as_user(user) + cmd
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout, r.stderr
 
@@ -320,8 +320,10 @@ check("titerctl conns with no connection: exit 0 and nothing else", ctl("conns")
 ver = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split("\n")
 st = ctl("status")
 lines = st[1].split("\n")
-check("titerctl status: the version of the binary, and nothing more", st[0] == 0 and
-      lines == ["version      " + ver[0], ""], st)
+# the build line of titer -V ("build: 1.0.0-56, commit c") as status writes it, none for a build without one
+build = ["build        " + l[len("build: "):] for l in ver if l.startswith("build: ")]
+check("titerctl status: the version and the build of the binary, and nothing more", st[0] == 0 and
+      lines == ["version      " + ver[0]] + build + [""], st)
 
 
 def titer_ctl(*a):
@@ -347,7 +349,7 @@ try:
 except AssertionError as e:
     m, perr = {}, str(e)
 check("GET /metrics: the Prometheus text format (each family declared once, its samples together)",
-      st == 200 and ctype == "text/plain; version=0.0.4" and not perr and m.get('titer_build_info{version="1.0.0"}') == 1,
+      st == 200 and ctype == "text/plain; version=0.0.4" and not perr and any(k.startswith('titer_build_info{version="1.0.0",commit="') and v == 1 for k, v in m.items()),
       (st, ctype, perr))
 REQ = lambda h: len(f"GET /hello HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n\r\n")
 oks = [get("a.example") for _ in range(5)]
@@ -363,6 +365,15 @@ check("per-host counters after 5 allowed and 3 denied connections (up bytes: wha
       m.get('titer_host_up_bytes_total{host="a.example"}') == 5 * REQ("a.example") and
       m.get("titer_connections_denied_total") == 3 and m.get("titer_connections_closed_total") == 8,
       {k: v for k, v in m.items() if "host" in k or "denied" in k})
+rc, out, er = ctl("metrics")
+mbody = http_get("/metrics")[2]
+try:
+    cm, cerr = prom(out), ""
+except AssertionError as e:
+    cm, cerr = {}, str(e)
+check("titerctl metrics: the Prometheus text of GET /metrics, its families and the per-host counters the same",
+      rc == 0 and not cerr and set(re.findall(r"^# TYPE (\w+)", out, re.M)) == set(re.findall(r"^# TYPE (\w+)", mbody, re.M)) and
+      all(cm.get(k) == m.get(k) for k in m if "host=" in k and "bytes" not in k), (rc, er, cerr))
 acc = [json.loads(l) for l in open(ACCESS)]
 check("the down bytes per host are those of the access log (the same connections)",
       m.get('titer_host_down_bytes_total{host="a.example"}') == sum(a["down"] for a in acc if a["host"] == "a.example") > 0)
@@ -464,8 +475,9 @@ check("titerctl rules show: every rule as written, with its origin, the added on
       rc == 0 and out.splitlines() == ["1 titerctl:1: host c.example -> deny", f"2 {RULES}:1: host b.example,*.b.example -> deny",
                                        f"3 {RULES}:2: listener long -> upstream 10.2.0.2:8000 ratelimit 1MB",
                                        f"4 {RULES}:3: * -> upstream 10.2.0.2:80"], out)
+n_hup = err_text().count("rules reloaded (SIGHUP)")
 t.send_signal(signal.SIGHUP)
-time.sleep(0.4)
+wait_for(lambda: err_text().count("rules reloaded (SIGHUP)") > n_hup, True)   # a reload takes 0.7 s on a slow router
 check("an added rule stays across a reload of the files", get("c.example") is None and
       "rules reloaded (SIGHUP): 4 rule(s)" in err_text(), err_text()[-300:])
 rc, out, er = ctl("rules", "add", "host d.example deny")
@@ -536,7 +548,7 @@ check("changes made with titerctl are logged with who asked; reading commands ar
 mode = os.stat(CTL).st_mode & 0o777
 check("the control socket is created with mode 0600", mode == 0o600, oct(mode))
 if os.environ.get("TITER_MORE_IDS"):
-    reach = subprocess.run(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "test", "-x", CTLDIR],
+    reach = subprocess.run(netlab.as_user(1000) + ["test", "-x", CTLDIR],
                            timeout=10).returncode == 0
     check("(the test's other user can reach the control socket's directory)", reach)
     if reach:
@@ -550,7 +562,7 @@ if os.environ.get("TITER_MORE_IDS"):
         slow = ("import socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\n"
                 "time.sleep(0.3)\ntry:\n    s.sendall(b'stats\\n')\n    print(s.makefile('rb').read().decode())\n"
                 "except OSError as e:\n    print(type(e).__name__)\n")
-        r = subprocess.run(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", sys.executable, "-I", "-c",
+        r = subprocess.run(netlab.as_user(1000) + [sys.executable, "-I", "-c",
                             slow, CTL], capture_output=True, text=True, timeout=10)
         check("a refused client that writes its command only later still gets the refusal (titer reads the "
               "request before it answers)", r.stdout.startswith("ERR permission denied"), (r.stdout, r.stderr))
@@ -1038,6 +1050,25 @@ if "quic" in FEATURES6:
           rc == 1 and er == f"titerctl: no connection {f1}\n" and conns.count(" proto=udp") == 1 and " relay " in conns and
           f"\n{f1} " not in "\n" + conns, (rc, er, conns))
     call(dict(op="wait", id="q6", timeout=10), timeout=15)
+    # an upstream list taken out by a reload: its addresses leave /stats and /metrics (their slots of state stay), the
+    # addresses still named stay
+    def reload6(text):
+        open(RULES6, "w").write(text)
+        n = err_text().count("rules reloaded (SIGHUP)")
+        t.send_signal(signal.SIGHUP)
+        wait_for(lambda: err_text().count("rules reloaded (SIGHUP)") > n, True)
+
+    def addrs6():
+        return sorted(b["addr"] for b in json.loads(http_get("/stats")[2])["backends"])
+    reload6("listener qa -> upstream 10.2.0.2:9\nhost lb2.example -> upstream 10.2.0.2:81,10.2.0.2:82\n" + GOOD_RULES)
+    with_list = wait_for(lambda: {"10.2.0.2:81", "10.2.0.2:82"} <= set(addrs6()), True)[1]
+    reload6("listener qa -> upstream 10.2.0.2:9\n" + GOOD_RULES)
+    after = wait_for(lambda: any(a in addrs6() for a in ("10.2.0.2:81", "10.2.0.2:82")), False)[1]
+    bes = addrs6()
+    met = [l for l in http_get("/metrics")[2].splitlines() if l.startswith("titer_backend_up{")]
+    check("upstreams a reload took out leave GET /stats backends and titer_backend_up; those still named stay",
+          with_list and not after and "10.2.0.2:80" in bes and not any(":81\"" in l or ":82\"" in l for l in met) and
+          any('"10.2.0.2:80"' in l for l in met), (with_list, bes, met))
     stop(t)
     stopped = [a for a in acc6() if a["result"] == "stopped"]
     check("the other flow ends with titer, logged as stopped", len(stopped) == 1 and stopped[0]["client"] == "10.1.0.2:40601",
@@ -1137,8 +1168,8 @@ st65 = answer(hconn("127.0.0.30"))
 d65 = time.monotonic() - t0
 for s_ in held:
     s_.close()
-wait_for(lambda: subprocess.run(["ss", "-Htn", "state", "established", "( sport = :9680 )"], capture_output=True,
-                                text=True).stdout.strip(), "")     # titer has closed them too
+wait_for(lambda: [s for s in netlab.tcp_sockets() if s["state"] == "ESTAB" and s["lport"] == 9680], [])  # titer has
+                                                                                                    # closed them too
 n_limit = refused("limit")
 check(f"a 9th connection from one address is refused at once with 429 ({d9:.2f} s), a 65th in all with 503 "
       f"({d65:.2f} s); both counted (reason limit)",
@@ -1335,14 +1366,14 @@ if os.environ.get("TITER_MORE_IDS"):
     sock3 = os.path.join(d3, "ctl.sock")
     open(os.path.join(d3, "t3.conf"), "w").write(f"listen 10.1.0.1:9602 reverse name=u\nadmin_socket {sock3}\n")
     os.chown(d3, 1000, 1000)
-    t3 = lab.start(None, "setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", os.path.join(d3, "titer"),
+    t3 = lab.start(None, *netlab.as_user(1000), os.path.join(d3, "titer"),
                    "-c", os.path.join(d3, "t3.conf"), stderr=open(ERR, "a"))
     wait_for(lambda: os.path.exists(sock3), True)
 
     def ctl3(user):
         cmd = [titerctl, "-s", sock3, "stats", "0"]
         if user:
-            cmd = ["setpriv", f"--reuid={user}", f"--regid={user}", "--clear-groups"] + cmd
+            cmd = netlab.as_user(user) + cmd
         return subprocess.run(cmd, capture_output=True, text=True, timeout=10).returncode
     os.chmod(sock3, 0o666)                            # only the peer check decides here
     check("titer running as uid 1000: root and uid 1000 may use the control socket, uid 1001 may not",

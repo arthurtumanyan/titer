@@ -49,11 +49,11 @@ hosts = os.path.join(work, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n10.2.0.2 a.origin.test\n10.2.0.3 b.origin.test\n"
                        "fd02::77 slow.origin.test\n10.2.0.2 slow.origin.test\n10.1.0.1 self.test\n"
                        "10.2.0.2 socks.proxy.test\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 # only the file: a name that is not in it fails at once (no DNS server is asked, until the last part)
 nss = os.path.join(work, "nsswitch.conf")
 open(nss, "w").write("hosts: files\n")
-netlab.sh("mount", "--bind", nss, "/etc/nsswitch.conf")
+netlab.etc_file(nss, "/etc/nsswitch.conf")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -197,7 +197,7 @@ hang = lab.start(lab.server, sys.executable, "-I", "-c",
 assert hang.stdout.readline().strip() == "ready"
 rconf = os.path.join(work, "resolv.conf")
 open(rconf, "w").write("nameserver 10.2.0.2\noptions timeout:5 attempts:1\n")
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 open(nss, "w").write("hosts: files dns\n")      # the bind mount shows the new text
 open(RULES, "w").write("host hangup.test -> upstream hang.test:443\n" +
                        ("host hanglist.test -> upstream hang.test:443,a.origin.test:443\n" if "balance" in FEATURES else "")

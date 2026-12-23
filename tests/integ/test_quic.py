@@ -97,6 +97,8 @@ def wait_for(cond, timeout, step=0.05):
 # ---- the lab: the rules and routing of handbook chapter 7, plus ports for plain UDP ---------------------
 _admin = open(os.path.join(ROOT, "docs", "handbook", "07-tproxy-quic.md")).read()
 blocks = dict(re.findall(r"```\w+ (titer-integ-quic\S*)\n(.*?)```", _admin, re.S))
+# the documented listener port (tcp/udp 299) is the test's own here: its titers listen on unprivileged ports
+blocks = {k: v.replace(" to :299 ", " to :4433 ") for k, v in blocks.items()}
 if "titer-integ-quic" not in blocks or "titer-integ-quic-routing" not in blocks:
     print("FAIL docs/handbook: no 'nft titer-integ-quic' and 'sh titer-integ-quic-routing' blocks")
     sys.exit(1)
@@ -123,10 +125,10 @@ hosts_file = os.path.join(work, "hosts")
 open(hosts_file, "w").write("127.0.0.1 localhost\n10.2.0.3 up.name.test\n10.2.0.2 sni.test.example\n"
                             "10.2.0.2 pub.test.example\n10.1.0.1 self.test.example\nfd02::2 k6.name.test\n"
                             "10.2.0.3 dstqa.test.example\n10.2.0.2 dstqb.test.example\n")
-netlab.sh("mount", "--bind", hosts_file, "/etc/hosts")
+netlab.etc_file(hosts_file, "/etc/hosts")
 nss_file = os.path.join(work, "nsswitch.conf")
 open(nss_file, "w").write("hosts: files\n")
-netlab.sh("mount", "--bind", nss_file, "/etc/nsswitch.conf")
+netlab.etc_file(nss_file, "/etc/nsswitch.conf")
 
 cert, key = os.path.join(work, "c.pem"), os.path.join(work, "k.pem")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key,
@@ -179,6 +181,7 @@ rules = ("host blocked.test.example -> deny log\n"
          "host nameloop.test.example -> upstream self.test.example:4433\n"
          "host namebad.test.example -> upstream nobody.name.test:443\n"
          "host k6.test.example -> upstream k6.name.test:4443 log\n"
+         "proto udp udp_port 4443 -> deny\n"
          "proto udp -> allow\n")
 if "ja4" in FEATURES:
     rules = "host ja4.test.example ja4 q13d* -> deny\n" + rules
@@ -261,7 +264,7 @@ def udp(msgs, dst, dport, port=0, src="10.1.0.2", fam="4", wait=3):
     return out
 
 
-def fields(host=None, result=None, port=None):
+def fields(host=None, result=None, port=None, client="10.1.0.2"):
     """access-log lines (split) by host, result and client port"""
     out = []
     for l in access():
@@ -269,7 +272,7 @@ def fields(host=None, result=None, port=None):
         if len(f) < 11:
             continue
         if (host is None or f[4] == host) and (result is None or f[7] == result) and \
-                (port is None or f[2] == f"10.1.0.2:{port}"):
+                (port is None or f[2] == f"{client}:{port}"):
             out.append(f)
     return out
 
@@ -354,7 +357,7 @@ body = get("a.test.example")
 check("an allowed name over IPv4: the server it asked for answers (titer's flow socket as client)",
       body == "a.test.example 10.2.0.2 443 10.2.0.1", body)
 check("'log' on the rule logs the decision, with the client's address and port",
-      re.search(r"^titer\[info\]: quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:443 a\.test\.example: rule$", err_text(), re.M),
+      re.search(r"^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3} )?titer\[info\]: quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:443 a\.test\.example: rule$", err_text(), re.M),
       err_text()[-400:])
 body6 = get("b.test.example", "fd02::2")
 check("over IPv6", body6 == "b.test.example fd02::2 443 fd02::1", body6)
@@ -470,6 +473,11 @@ check("keep_client_ip: a flow sent to titer's own address is refused (nothing to
       (body, err_text()[-300:]))
 
 # ---- plain UDP ------------------------------------------------------------------------------------
+for address, source, family, sport in (("10.2.0.2", "10.1.0.2", "4", 40104), ("fd02::2", "fd01::2", "6", 40105)):
+    client = source if family == "4" else f"[{source}]"
+    result = udp([b"plain"], address, 4443, port=sport, src=source, fam=family, wait=0.3)
+    check(f"IPv{family} plain UDP refused by original port 4443 on listener port 4434",
+          result == [None] and wait_for(lambda: fields(port=sport, client=client, result="denied"), 3), (result, fields(port=sport, client=client)))
 r = udp([b"hi", b"", b"again"], "10.2.0.2", 8443, port=40100)
 check("plain UDP is decided as proto udp and relayed; the answer comes from the server's address",
       r[0] and re.fullmatch(rb"echo:hi from 10\.2\.0\.1:\d+", r[0][0]) and r[0][1] == "10.2.0.2:8443", r)
@@ -1157,7 +1165,7 @@ hang = lab.start(lab.server, sys.executable, "-I", "-c",          # a DNS server
                  "while True: s.recv(4096)")
 rconf = os.path.join(work, "resolv.conf")
 open(rconf, "w").write("nameserver 10.2.0.2\noptions timeout:5 attempts:1\n")
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 open(nss_file, "w").write("hosts: files dns\n")      # the bind mount shows the new text; titer starts after it
 CONF3 = os.path.join(work, "titer3.conf")
 open(CONF3, "w").write(f"listen 0.0.0.0:4433 quic name=q\nrules {RULES2}\naccess_log {ACCESS}\nopen_proxy yes\n"

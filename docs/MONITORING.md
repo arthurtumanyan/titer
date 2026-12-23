@@ -74,7 +74,7 @@ The endpoint cannot be used to load titer or to keep others out for long. It has
 | `/stats?top=N` | N up to 1000 | N counts as 1000 |
 | rendering a body (`/metrics`; `/stats` per N) | once a second; the requests in between get the same body | |
 | bodies rendered in all | 8 a second | 429, `rate` |
-| after a failed login (`admin_users`) | the logins of the client address are not checked for 250 ms, doubled with each further failure up to 8 s; a successful login or a minute without failure starts again. Per network (IPv4 /24, IPv6 /48), once two of its addresses failed in a row: each failure steps the network's backoff and holds the failing address as long; in each backoff two logins of its untrusted addresses are checked (a right one served), the others not. Trusted: an address that logged in well in the last day | 401 `login refused` with `Retry-After`, `backoff` |
+| after a failed login (`admin_users`) | the logins of the client address are not checked for 250 ms, doubled with each further failure up to 8 s; a minute without failure starts again, as does a successful login when every failure of the address since its count began was of the same user (a login of another user clears nothing). Per network (IPv4 /24, IPv6 /48), once two of its addresses failed in a row (an address counted once, and no longer once it cleared its count): each failure steps the network's backoff and holds the failing address as long; in each backoff two logins of its untrusted addresses are checked (a right one served), the others not. Trusted: an address that logged in well in the last day | 401 `login refused` with `Retry-After`, `backoff` |
 | logins of untrusted addresses checked | 5 a second, 10 at once in all; of it networks with recent failures (in a side-table slot shared by a collision: addresses with recent failures) 3 a second, 6 at once (trusted addresses not counted) | 429, `auth-rate` |
 | client addresses remembered | 256 (the one seen longest ago is replaced) | |
 
@@ -88,12 +88,14 @@ The answer is the Prometheus text format 0.0.4 (`# HELP` and `# TYPE` before eac
 
 | metric | type | meaning |
 |---|---|---|
-| `titer_build_info{version}` | gauge | always 1; the version as a label |
+| `titer_build_info{version,commit,package,revision}` | gauge | always 1; the version, the commit of the build, the version of its package and the release revision as labels (`commit` and `package` empty and `revision` 0 when unknown) |
 | `titer_uptime_seconds` | gauge | seconds since this process started |
 | `titer_connections_accepted_total` | counter | connections accepted |
 | `titer_connections_active` | gauge | connections open now |
 | `titer_connections_closed_total` | counter | connections finished |
 | `titer_connections_denied_total` | counter | denied by a rule or the default |
+| `titer_internal_pages_total{page,scheme}` | counter | answers of the router's own host (`pages_host`), before any rule, by page (`index`, `denied`, `sign-in`, `not-found`, `method`, `misdirected`: a request in a tunnel to the host or a TLS session for it that names another host) and scheme (`http`, `https`) |
+| `titer_internal_page_failures_total{reason}` | counter | the router's own hosts asked for over TLS without a session of titer's, answered with the alert unrecognized_name: `unable` (the host is served over plain HTTP only there, or a CONNECT or SOCKS request to its port 443 was refused), `limit` (the sessions under way, the share of this client's address or of its IPv6 /64, or the pool of the host's sessions), `refused`, `timeout`, `failed` (the session ended) |
 | `titer_connections_ended_total{result}` | counter | finished TCP connections by the result of their access-log line (every result of "Access log" below, `other` for none of them) |
 | `titer_connection_duration_seconds`: `titer_connection_duration_seconds_bucket{le}`, `titer_connection_duration_seconds_sum`, `titer_connection_duration_seconds_count` | histogram | how long finished TCP connections lasted (`ms=`): buckets `le` 0.01, 0.1, 0.5, 1.0, 5.0, 30.0, 60.0, 300.0, 1800.0, 3600.0 and +Inf seconds, their sum and number |
 | `titer_socks_requests_total{version}` | counter | requests a socks listener served (CONNECT, UDP ASSOCIATE), by the version the client spoke: `4`, `4a` (SOCKS 4 with a host name), `5`; refused requests are not counted (build feature socks) |
@@ -106,10 +108,10 @@ The answer is the Prometheus text format 0.0.4 (`# HELP` and `# TYPE` before eac
 | `titer_forward_dropped_total{proto,port}` | counter | with feature firewall and `firewall_forward deny` (titer.conf(5)): forwarded packets of the clients of `firewall_interfaces` that titer did not take, dropped by the chain `forward_deny`, per protocol (`tcp` or `udp`, and with `firewall_forward deny strict` every other protocol but ICMP and ICMPv6: `gre`, `esp`, `sctp`, `ipv6` for IPv6 in IPv4, ... or the number) and destination port (a later IP fragment counts as port `0`); 128 protocol and port pairs apart, the rest of each protocol as `port="other"`; counted through NFLOG, at most 1000 drops a second (more are dropped but not counted) |
 | `titer_forward_drop_log{reason}` | gauge | 1 while titer reads the drops (NFLOG group 29801 bound, `reason="counting"`), 0 when it cannot: `restart_needed` (started without `CAP_NET_ADMIN`, or deny turned on by a reload: the group is bound only at a start, before the user switch, or handed over by a binary upgrade), `busy` (the group held by another process), `module_missing` (the kernel module nfnetlink_log is not loaded: `titer system apply` loads it; a titer that kept `CAP_NET_ADMIN` binds the group within a second, any other at its next restart), `sandbox` (a sandbox refuses netlink sockets: a unit's `RestrictAddressFamilies=` without `AF_NETLINK`), `error`, `off` (deny no longer asked for); present with `firewall yes` and `firewall_forward deny`, or after drops were counted |
 | `titer_forward_drop_log_lost_total` | counter | times the kernel discarded drop messages because titer read them too slowly (the drops themselves still happened) |
-| `titer_dns_queries_total{listener,answer}` | counter | with a dns listener: queries answered, per listener (its name, or its address) and answer kind (`answered`, `blocked`, `nodata`, `forwarded`, `servfail`, `refused`; see docs/ADMIN.md "Queries in the access log and the metrics") |
+| `titer_dns_queries_total{listener,answer}` | counter | with a dns listener: queries answered, per listener (its name, or its address) and answer kind (`answered`, `blocked`, `nodata`, `forwarded`, `servfail`, `refused`, `internal`: a name of the router's own (`pages_host`), answered before any rule; see docs/ADMIN.md "Queries in the access log and the metrics") |
 | `titer_dns_forward_failures_total` | counter | with a dns listener: tries of forwarded queries that got no usable reply; the next server of `dns_upstream` is asked, SERVFAIL after the last |
 | `titer_rules` | gauge | rules in use, `titerctl rules add` included |
-| `titer_backend_up{backend}` | gauge | 1 when an upstream of a list is up, 0 while health checks or failed connections mark it down |
+| `titer_backend_up{backend}` | gauge | 1 when an upstream of a list is up, 0 while health checks or failed connections mark it down; an upstream a reload took out is no longer listed |
 | `titer_backend_active{backend}` | gauge | connections open to that upstream |
 | `titer_host_connections_total{host}` | counter | finished connections per host name |
 | `titer_host_denied_total{host}` | counter | denied connections per host name: the 10000 hosts with the most denials, hosts without a denial left out (a denied host moves no bytes, so it is chosen apart from the byte families) |
@@ -148,7 +150,7 @@ Queries that answer the usual questions:
 
 ```
 {
- "version": "1.0.0", "uptime": 2, "rules": 3, "proxy_name": "edge-office", "roles": ["proxy"],
+ "version": "1.0.0", "commit": "5b4f9591", "package": "1.0.0-54", "revision": 54, "uptime": 2, "rules": 3, "proxy_name": "edge-office", "roles": ["proxy"],
  "connections": {"accepted": 5, "active": 0, "closed": 5, "denied": 1, "refused_limit": 0, "refused_loop": 0},
  "bytes": {"up": 476, "down": 2196},
  "forward_drops": {"bound": false, "reason": "off", "lost": 0, "dropped": [], "flows": 0, "flows_evicted": 0, "unlogged": 0, "top": []},
@@ -175,6 +177,9 @@ Every key is always present (lists may be empty); numbers are unsigned integers.
 | key | type | meaning |
 |---|---|---|
 | `version` | string | titer's version, as `titer -V` prints it |
+| `commit` | string | the commit of the build, `""` when unknown |
+| `package` | string | the version of the build's package (`1.0.0-56`, `1.0.0p56`), `""` when unknown |
+| `revision` | number | the release revision of the package version (`1.0.0-54` and `1.0.0p54` alike: 54), 0 when unknown or another form |
 | `uptime` | number | seconds since this process started |
 | `rules` | number | rules in use, `titerctl rules add` included |
 | `proxy_name` | string | the name titer writes into `Via`: `proxy_name`, or a random `titer-` and 8 hex digits, new at each start |
@@ -220,7 +225,7 @@ Every key is always present (lists may be empty); numbers are unsigned integers.
 | `clients[].denied` | number | denied connections of that client |
 | `clients[].up` | number | bytes client to server |
 | `clients[].down` | number | bytes server to client |
-| `backends[].addr` | string | an upstream address of an `upstream` list, as address and port (as for `titer_backend_up`, from its first health check or connection) |
+| `backends[].addr` | string | an upstream address of an `upstream` list, as address and port (as for `titer_backend_up`, from its first health check or connection); only the addresses the rules in force name: one a reload took out leaves the list |
 | `backends[].up` | boolean | it is up (`titer_backend_up`) |
 | `backends[].active` | number | connections open to it |
 | `events.queued` | number | deny events put in the queue |
@@ -326,7 +331,7 @@ With `access_log FILE json` the same fields are written as one JSON object per l
 {"time":"2026-11-05T10:15:02Z","listener":"lan","client":"10.1.0.2:51234","dst":"10.2.0.2:443","host":"www.example.com","proto":"tls","rule":3,"result":"ok","up":517,"down":48211,"ms":840}
 ```
 
-Results of TCP connections: `ok`, `denied`, `client-closed`, `client-reset`, `upstream-reset`, `client-gone`, `upstream-gone`, `connect-failed`, `connect-timeout`, `via-failed`, `idle-timeout`, `malformed-http`, `bad-hello`, `bad-proxy-header`, `loop`, `no-destination`, `no-upstream`, `resolve-failed`, `resolve-timeout` (a name titer looks up: sni listeners, names in `upstream` and `via`), `shutdown`, `drained` (still open when a drain ended at `drain_timeout`), `killed` (ended by `titerctl kill`), `error`, and on proxy and socks listeners `bad-request`, `auth-required`, `user-feature` (a login without the feature `proxy_user_features` gives it), `user-revoked` (an open connection ended because its login left `proxy_users` or lost the feature it uses), `client-error` (the client's connection failed while titer read its request or answered it), and for rules with `header` `bad-request` and `bad-response`. `client-reset` and `upstream-reset` mean that side reset the connection or was already gone when titer wrote to it (a browser that closes a tab); `client-gone` and `upstream-gone` mean that side vanished without a close (a pulled cable, a machine switched off): its keepalive probes, or data titer sent to it, stayed unanswered for the time of `keepalive` (default 60 s + 3 x 10 s); `error` is anything else, and its reason is logged (`relay: client side: ...`). On proxy and socks listeners, a client that sends nothing within `hello_timeout` (browsers open spare connections to their proxy ahead of time) ends as `idle-timeout`; a request that is incomplete then is a `bad-request`. A name that resolves to `0.0.0.0` or `::` (the answer of DNS blocklists) ends as `no-destination` without a connection: that address would reach titer's own machine. What the client sees for each refusal is in docs/handbook/11-rule-model.md "deny, and what each client sees".
+Results of TCP connections: `ok`, `denied`, `client-closed`, `client-reset`, `upstream-reset`, `client-gone`, `upstream-gone`, `connect-failed`, `connect-timeout`, `via-failed`, `idle-timeout`, `malformed-http`, `bad-hello`, `bad-proxy-header`, `loop`, `no-destination`, `no-upstream`, `resolve-failed`, `resolve-timeout` (a name titer looks up: sni listeners, names in `upstream` and `via`), `shutdown`, `drained` (still open when a drain ended at `drain_timeout`), `killed` (ended by `titerctl kill`), `error`, and on proxy and socks listeners `bad-request`, `auth-required`, `user-feature` (a login without the feature `proxy_user_features` gives it), `user-revoked` (an open connection ended because its login left `proxy_users` or lost the feature it uses), `client-error` (the client's connection failed while titer read its request or answered it), and for rules with `header` `bad-request` and `bad-response`. `client-reset` and `upstream-reset` mean that side reset the connection or was already gone when titer wrote to it (a browser that closes a tab); `client-gone` and `upstream-gone` mean that side vanished without a close (a pulled cable, a machine switched off): its keepalive probes, or data titer sent to it, stayed unanswered for the time of `keepalive` (default 60 s + 3 x 10 s); `error` is anything else, and its reason is logged (`relay: client side: ...`). On proxy and socks listeners, a client that sends nothing within `hello_timeout` (browsers open spare connections to their proxy ahead of time) ends as `idle-timeout`; a request that is incomplete then is a `bad-request`. A name that resolves to `0.0.0.0` or `::` (the answer of DNS blocklists) ends as `no-destination` without a connection: that address would reach titer's own machine. What the client sees for each refusal is in docs/handbook/11-rule-model.md "deny, and what each client sees" and "Every refusal, and what the client sees"; a client refused at `max_connections_per_client` or `max_connections` gets no line (it is counted in `titer_connections_refused_total{reason="limit"}`; on a proxy listener it gets 429 or 503 with the page of `limit_page`).
 
 Connections refused at `max_connections` or `max_connections_per_client` get no line (they are counted in `titer_connections_refused_total{reason="limit"}`).
 
@@ -358,7 +363,7 @@ Lines written between the move and the reload still go to the moved file (`delay
 With `access_log syslog` (or `access_log syslog json`) each line becomes one syslog message to `/dev/log`, facility daemon, severity info, tag `titer[PID]`; journald and rsyslog both read that socket:
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent name=lan
+listen 0.0.0.0:299 transparent name=lan
 access_log syslog json
 error_log syslog
 ```

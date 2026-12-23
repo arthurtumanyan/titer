@@ -13,6 +13,7 @@
 #include "sbuf.h"
 #include "rules.h"
 #include "sysd.h"
+#include "pages.h"
 
 /* Rules and listen modes the running proxy supports in this version. Writes a
  * message and returns false if the configuration asks for more. */
@@ -47,6 +48,10 @@ void proxy_stop(void);
 void proxy_signal_from(int sig, int code, int pid, unsigned uid);
 void proxy_upgrade(void);
 
+/* a page of titer's own in a TLS session not given: the alert
+ * instead (unable: no session could be made there; limit: the sessions under way), or the session ended (refused,
+ * timeout, failed) */
+enum dpage_fail { DPF_UNABLE, DPF_LIMIT, DPF_REFUSED, DPF_TIMEOUT, DPF_FAILED, DPF_N };
 /* How a denial was answered: the 403 page of plain HTTP (also the 403 of a CONNECT), the TLS alert, a close, a
  * reset, a SOCKS reply code (a CONNECT refused before its answer). */
 enum deny_answer { DA_PAGE, DA_ALERT, DA_CLOSE, DA_RESET, DA_REPLY, DA_N };
@@ -59,6 +64,8 @@ typedef struct {
     uint64_t accepted, active, refused_limit, refused_loop, denied, closed;
     uint64_t deny_answer[DA_N];         /* how denials were answered */
     uint64_t error_answer[EA_N];        /* how failures before the relay were answered */
+    uint64_t ipages[PG_N][2];           /* answers of the router's own hosts by page, over HTTP [0] and HTTPS [1] */
+    uint64_t ipage_fail[DPF_N];         /* their TLS sessions not made: the alert instead */
     uint64_t bytes_up, bytes_down;
     uint64_t socks[3];                  /* SOCKS requests served: version 4, 4a, 5 */
 } proxy_stats;
@@ -104,5 +111,11 @@ void proxy_ids_continue(uint64_t first, int64_t started);
 /* when the service started (seconds since the epoch): this process's start, or that of the titer whose binary
  * upgrade started it */
 int64_t proxy_started(void);
+
+#ifdef __OpenBSD__
+/* a rule's mark on OpenBSD (the routing table of the connection, SO_RTABLE): false with the reason when the pledge
+ * has not kept "wroute" or the table does not exist */
+bool proxy_rtable_ok(uint32_t t, char *err, size_t errlen);
+#endif
 
 #endif

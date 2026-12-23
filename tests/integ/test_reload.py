@@ -11,7 +11,7 @@ Which rule decided is read from which "who am I" server answered (tests/integ/se
 usage: tests/integ/test_reload.py [path/to/titer]     (exit 77 = skipped)
 proves: F-RELOAD-LINK F-RELOAD-FILE F-RELOAD-BAD F-RELOAD-SIGHUP F-RELOAD-INFLIGHT F-RELOAD-LOAD F-LIST-RELOAD F-LIST-RULES F-LANDLOCK
 """
-import atexit, hashlib, json, os, re, select, shutil, signal, subprocess, sys, tempfile, time
+import atexit, errno, hashlib, json, os, re, select, shutil, signal, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
@@ -186,6 +186,26 @@ n0 = reloads()
 write_in_place(RULES, f"listener r -> upstream {B}\n" + FIXED)
 dt, got = wait_for(who, B)
 check(f"a rules file written in place takes effect for new connections ({dt:.2f} s)", got == B and dt < 1.5, got)
+# what a change takes on this machine, write to effect: the 200 ms settle and the reload (0.5 s and more on a
+# slower CPU). The waits below that expect a reload, or that none follows, are this long at least.
+RELOAD = max(dt, 0.25)
+PAUSE = max(0.6, RELOAD + 0.35)
+
+
+def settled(timeout=10.0):
+    """until no reload has come for PAUSE (a change still settling or reloading is done)"""
+    end = time.monotonic() + timeout
+    n, quiet = reloads(), time.monotonic()
+    while time.monotonic() < end and time.monotonic() - quiet < PAUSE:
+        time.sleep(0.05)
+        if reloads() != n:
+            n, quiet = reloads(), time.monotonic()
+
+
+def logged(text, timeout=3.0):
+    return wait_for(lambda: text in err_text(), True, timeout)[1]
+
+
 time.sleep(0.4)
 check("one write gives one reload", reloads() == n0 + 1, err_text()[-400:])
 
@@ -194,13 +214,13 @@ dt, got = wait_for(who, C)
 check(f"a rules file replaced by rename (as editors save) takes effect ({dt:.2f} s)", got == C and dt < 1.5, got)
 
 write_in_place(RULES, "listener r -> bogus\n" + FIXED)
-time.sleep(0.6)
+logged(f"{RULES}:1: unknown action 'bogus'")
 check("a bad rules file is not loaded: the error names file and line, the rules in use stay",
       who() == C and f"{RULES}:1: unknown action 'bogus'" in err_text() and
       "the previous rules stay in use" in err_text(), err_text()[-400:])
 
 write_in_place(RULES, "listener r -> bind classifier\n" + FIXED)       # no classifier is configured
-time.sleep(0.6)
+logged("'bind classifier' needs a classifier")
 check("a rule this titer cannot run ('bind classifier' without a classifier) is not loaded; the rules in use stay",
       who() == C and "'bind classifier' needs a classifier" in err_text(), err_text()[-400:])
 
@@ -208,8 +228,9 @@ write_in_place(RULES, f"listener r -> upstream {A}\n" + FIXED)
 dt, got = wait_for(who, A)
 check("after the file is fixed it is loaded", got == A, got)
 
+n_err = err_text().count("No such file")
 os.unlink(RULES)
-time.sleep(0.6)
+wait_for(lambda: err_text().count("No such file") > n_err, True)
 check("a deleted rules file: not loaded, the rules in use stay", who() == A and "No such file" in err_text(),
       err_text()[-300:])
 write_by_rename(RULES, f"listener r -> upstream {B}\n" + FIXED)
@@ -233,9 +254,11 @@ dt, got = wait_for(lambda: who(9506), B)
 check(f"a rules file that links to another directory: a change of the target is seen ({dt:.2f} s)",
       got == B and dt < 1.5, got)
 
+settled()
 n0 = reloads()
 t.send_signal(signal.SIGHUP)
-time.sleep(0.3)
+logged("rules reloaded (SIGHUP)")
+time.sleep(0.1)
 check("SIGHUP reloads at once and does not stop titer", t.poll() is None and "rules reloaded (SIGHUP)" in err_text() and
       reloads() == n0 + 1, err_text()[-300:])
 
@@ -244,14 +267,14 @@ n0 = reloads()
 for i in range(3):
     write_in_place(RULES, f"# burst {i}\nlistener r -> upstream {A}\n" + FIXED)
     time.sleep(0.06)
-time.sleep(0.6)
+time.sleep(PAUSE)
 check("three writes 60 ms apart give one reload (changes settle for 200 ms)", reloads() == n0 + 1,
       (reloads() - n0, err_text()[-300:]))
 
 # another file next to the rules file (in titer's working directory, too) is not a change
 n0 = reloads()
 write_in_place(os.path.join(RDIR, "notes.txt"), "not a rules file\n")
-time.sleep(0.5)
+time.sleep(PAUSE)
 check("another file in the rules file's directory causes no reload", reloads() == n0, err_text()[-300:])
 
 # a stream of writes every 100 ms for 3 s: settling would wait for ever, the cap makes it reload
@@ -264,8 +287,8 @@ for i in range(30):
         first_seen = time.monotonic() - t0
     time.sleep(0.1)
 check(f"changes that never stop still reload within the 2 s cap (first after {first_seen or 0:.2f} s)",
-      first_seen is not None and first_seen < 2.6, err_text()[-300:])
-time.sleep(0.5)
+      first_seen is not None and first_seen < 2.35 + RELOAD, err_text()[-300:])
+settled()
 
 # the long transfer started before all this
 res = call(dict(op="wait", id="long", timeout=30), timeout=40)["result"]
@@ -294,24 +317,27 @@ check(f"a file removed from a list directory: its names pass again ({dt:.2f} s)"
 n0 = reloads()
 write_in_place(os.path.join(LDIR, ".hidden"), "hidden.example\n")     # written directly: a temporary
 write_in_place(os.path.join(LDIR, "c.txt~"), "backup.example\n")      # name would be a visible file
-time.sleep(0.5)
+time.sleep(PAUSE)
 t.send_signal(signal.SIGHUP)
-time.sleep(0.4)
+wait_for(lambda: reloads() > n0, True)
+time.sleep(PAUSE)
 check("hidden files and editor backups in a list directory are not read, and do not cause reloads",
       reloads() == n0 + 1 and http("hidden.example") == "HTTP/1.1 200 OK" and http("backup.example") == "HTTP/1.1 200 OK",
       (reloads() - n0, err_text()[-300:]))
 os.unlink(BLK)
-time.sleep(0.6)
+logged(f"{BLK}: No such file")
 check("a deleted list file: the rules are not reloaded (the error names it), the list in use stays",
       http("blocked.example") is None and f"{BLK}: No such file" in err_text(), err_text()[-300:])
 os.symlink("/dev/null", BLK + ".new")
 os.rename(BLK + ".new", BLK)
-time.sleep(0.6)
+time.sleep(PAUSE)
 # a device is no list ("not a regular file": tests/unit/test_files.c); /dev/null is outside titer's
 # Landlock rules (titer.conf(5) landlock), so here it is not even opened
+# (FreeBSD: the rules of the sandbox helper, EACCES as under Landlock; OpenBSD: unveil(2), which answers ENOENT)
 check("a list path that becomes a link to /dev/null: not opened (Landlock), the rules are not reloaded, the list "
       "in use stays", http("blocked.example") is None and
-      f"{BLK}: Permission denied (titer.conf(5) landlock: outside the file system rules; a directory new since "
+      f"{BLK}: {os.strerror(errno.ENOENT if sys.platform.startswith('openbsd') else errno.EACCES)} "
+      "(titer.conf(5) landlock: outside the file system rules; a directory new since "
       "the start needs a restart)" in err_text(), err_text()[-300:])
 os.unlink(BLK)
 n1 = reloads()
@@ -331,24 +357,30 @@ wait_for(lambda: http("host1.big-list.example"), "HTTP/1.1 200 OK")
 
 # swap under load: 40 transfers of ~4 s each (1 MiB/s per connection) while the rules file is
 # rewritten 12 times, 0.25 s apart (longer than the 200 ms settle time, so each is its own reload,
-# all within the transfers), and a new connection during every swap
-jobs = [dict(op="download", addr="10.1.0.1", port=9503, n=4 << 20, skip=0) for _ in range(40)]
+# all within the transfers), and a new connection during every swap. Each swap waits for the reload of the one
+# before (under this load a reload takes longer than at rest); where a reload takes longer than 0.3 s (RELOAD), the
+# transfers are as much longer.
+MIB = 4 if RELOAD <= 0.3 else int(12 * (2 * RELOAD + 0.1) + 2)
+settled()
+jobs = [dict(op="download", addr="10.1.0.1", port=9503, n=MIB << 20, skip=0) for _ in range(40)]
 n0 = reloads()
 call(dict(op="bg", id="load", cmd=dict(op="par", jobs=jobs)))
 answers = []
 for i in range(12):
     write_by_rename(RULES, f"# swap {i}\nlistener r -> upstream {A}\n" + FIXED)
     answers.append(who())
-    time.sleep(0.25)
+    wait_for(lambda: reloads() > n0 + i, True, 5)
+    time.sleep(0.05)
 n_during = reloads() - n0
 rs = call(dict(op="wait", id="load", timeout=60), timeout=70)["result"].get("results", [])
-ok = [r for r in rs if r.get("n") == 4 << 20]
+ok = [r for r in rs if r.get("n") == MIB << 20]
 span = min((r["t_end"] - r["t0"] for r in ok), default=0)
 check(f"40 transfers of {span:.1f}+ s each, {n_during} reloads while they ran: all complete",
-      len(ok) == 40 and n_during >= 10 and span >= 3.0, ([r for r in rs if r.get("n") != 4 << 20][:3], n_during, span))
+      len(ok) == 40 and n_during >= 10 and span >= 3.0, ([r for r in rs if r.get("n") != MIB << 20][:3], n_during, span))
 check("a new connection during every swap was served by the rules", answers == [A] * 12, answers)
 check("no errors except the deliberate bad files",
       len(re.findall(r"\[error\]", err_text())) == len(re.findall(r"rules not reloaded", err_text())), err_text()[-600:])
+settled()
 n0 = reloads()
 check("SIGTERM: exit 0", stop(t) == 0)
 check("stopping does not reload the rules", reloads() == n0, err_text()[-300:])

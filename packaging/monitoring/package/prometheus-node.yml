@@ -1,0 +1,4 @@
+  # OpenBSD: the node exporter of its package, which titer-monitoring enable starts on loopback
+  - job_name: node
+    static_configs:
+      - targets: ['127.0.0.1:9100']

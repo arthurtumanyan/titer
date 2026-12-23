@@ -58,8 +58,9 @@ dirs() {
 	done
 }
 
-# The directories of the journal of titer system apply (/var/lib/titer/changes.json, titer(8) "SYSTEM CHANGES"):
-# /var is /tmp in memory on OpenWrt, so /var/lib and /var/lib/titer are made after every boot, by mkdir as root,
+# The directories of the journal of titer system apply (/var/lib/titer-system/changes.json, titer(8) "SYSTEM CHANGES")
+# and of titer's state: /var is /tmp in memory on OpenWrt, so /var/lib, /var/lib/titer and /var/lib/titer-system are
+# made after every boot, by mkdir as root,
 # mode 0755. One that is there already has to be a directory of root's that is no link and not writable by group or
 # others (/tmp is sticky: a name made there by another user stays that user's and is refused), else titer is not
 # started.
@@ -77,7 +78,7 @@ root_dir() {
 
 journal_dirs() {
 	local d why
-	for d in /var/lib /var/lib/titer; do
+	for d in /var/lib /var/lib/titer /var/lib/titer-system; do
 		why=$(root_dir "$d") || {
 			logger -t titer -p daemon.err "not started: $d: $why"
 			echo "titer: not started: $d: $why" >&2
@@ -112,7 +113,7 @@ redirect_up() {
 	redirect_down "$1"
 	[ "$redirect" = 1 ] || return 0
 	config_get iface main redirect_iface br-lan
-	config_get port main redirect_port 8443
+	config_get port main redirect_port 299
 	nft -f - <<-NFT
 		table inet $NFT_TABLE {
 			chain prerouting {
@@ -133,7 +134,7 @@ start_service() {
 	dirs || return 1
 	check "$conf" || return 1
 	# the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
-	# CHANGES"), recorded in /var/lib/titer/changes.json; taken back by stop_service. The redirect option of this
+	# CHANGES"), recorded in /var/lib/titer-system/changes.json; taken back by stop_service. The redirect option of this
 	# file owns the same table: one of the two
 	if [ "$(uci -q get titer.main.redirect)" = 1 ] && firewall_conf "$conf"; then
 		logger -t titer -p daemon.err "not started: redirect '1' and 'firewall yes' in $conf both set up table inet titer"

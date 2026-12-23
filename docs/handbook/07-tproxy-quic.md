@@ -12,7 +12,7 @@ The same mechanism takes UDP: browsers reach many sites over QUIC (HTTP/3, UDP p
 
 ## Diagram
 
-![A client's TCP connection to port 80 or 443 and its UDP to port 443 arrive on eth1 unchanged; the mangle prerouting chain hands TCP to titer's tproxy listener on 9443 and UDP to its quic listener on 4433 and sets mark 1; the rule fwmark 1 lookup 100 and the route local 0.0.0.0/0 dev lo of table 100 deliver the marked packets to titer's sockets; titer connects from the client's address with keep_client_ip, and the server's answers to it are marked by socket transparent 1 and delivered to titer the same way](../img/tproxy-routing.svg)
+![A client's TCP connection to port 80 or 443 and its UDP to port 443 arrive on eth1 unchanged; the mangle prerouting chain hands TCP to titer's tproxy listener on TCP port 299 and UDP to its quic listener on UDP port 299 and sets mark 1; the rule fwmark 1 lookup 100 and the route local 0.0.0.0/0 dev lo of table 100 deliver the marked packets to titer's sockets; titer connects from the client's address with keep_client_ip, and the server's answers to it are marked by socket transparent 1 and delivered to titer the same way](../img/tproxy-routing.svg)
 
 ![The router hands the connection to titer without address translation](../img/mode-tproxy.svg)
 
@@ -23,6 +23,8 @@ The same mechanism takes UDP: browsers reach many sites over QUIC (HTTP/3, UDP p
 - A Linux router with nftables (with the kernel's nft_tproxy and nft_socket, in every distribution kernel) and policy routing (`ip rule`), the clients' gateway; it must also be the servers' route back to the clients (it is, when it is their gateway): their answers to the client's address pass through it.
 - `CAP_NET_ADMIN` for titer: tproxy and quic listeners and `keep_client_ip` need it; without it titer stops at start with "tproxy needs CAP_NET_ADMIN". A second systemd drop-in gives it.
 - titer with the build features `quic` for the quic listener and `firewall` for the directives below (every package and the default build).
+- On OpenBSD: pf in place of nftables (`firewall yes` loads `divert-to` rules into the anchor `titer`), and for the quic listener titer-opener(8), the root daemon that makes the sockets its replies leave from (`rcctl enable titeropener`, and the line `anchor "titeropener"` in /etc/pf.conf for its guard; docs/INSTALL.md "OpenBSD"); titer itself needs no privilege for it. The listeners of the examples (299, DNS on 53) are below 1024, which only root binds on OpenBSD: with `user _titer` in titer.conf the rc.d script starts titer as root for them (`titer system needs-root` decides), titer is `_titer` before it reads anything, and a helper of root's binds those ports alone, so titer.conf stays `_titer`'s and the panel writes it.
+- On FreeBSD: pf in place of nftables (`firewall yes` loads `rdr-to` rules into the anchor `titer`). The listeners of the examples (299, DNS on 53) are below 1024, which only root binds on FreeBSD: with `user titer` in titer.conf the rc script starts titer as root by itself (`titer system needs-root` decides), titer opens /dev/pf and switches to `titer` for good before it reads anything, a helper of root's binding those ports alone. For `keep_client_ip` titer as root (no `user`: IP_BINDANY is root's) with ipfw loaded beside pf, accepting by default (`kenv net.inet.ip.fw.default_to_accept=1; kldload ipfw`; at boot `ipfw_load="YES"` and `net.inet.ip.fw.default_to_accept=1` in /boot/loader.conf). pf has no `divert-reply`: `titer system apply` loads rules 50 to 59 of ipfw's set 30, which take the servers' answers to the client's address to titer (a state of the packets of titer's sockets bound to a client's address, marked with SO_USER_COOKIE for ipfw's `sockarg`; its answers sent to the local stack with `fwd 127.0.0.1,1023` and `fwd ::1,1023`, where only titer's own socket takes them and nothing is to listen on port 1023); forwarded traffic and every other packet meet the system's own ipfw rules as before. The apply warns when `net.inet.ip.fw.dyn_max` is below `max_connections`, when `keepalive` is off or not faster than `net.inet.ip.fw.dyn_ack_lifetime`, and when `net.inet.ip.fw.dyn_udp_lifetime` is shorter than `idle_timeout` (quic). `titer system show` prints the rules for a firewall managed otherwise.
 
 ## Files
 
@@ -40,10 +42,10 @@ host .googlevideo.com              -> ratelimit 8mbit per client
 EOF
 cat > /etc/titer/titer.conf <<'EOF'
 # TCP and QUIC through TPROXY; clients keep their own address
-listen 0.0.0.0:9443 tproxy keep_client_ip name=lan
-listen [::]:9443 tproxy keep_client_ip name=lan6
-listen 0.0.0.0:4433 quic keep_client_ip name=quic
-listen [::]:4433 quic keep_client_ip name=quic6
+listen 0.0.0.0:299 tproxy keep_client_ip name=lan
+listen [::]:299 tproxy keep_client_ip name=lan6
+listen 0.0.0.0:299 quic keep_client_ip name=quic
+listen [::]:299 quic keep_client_ip name=quic6
 firewall yes
 firewall_interfaces eth1
 forwarding yes
@@ -68,7 +70,7 @@ titerctl changes
 ```
 ```
 titer: configuration /etc/titer/titer.conf is valid: 4 listener(s), 4 rule(s) from 1 file(s)
-system changes recorded in /var/lib/titer/changes.json (undone by titerctl undo):
+system changes recorded in /var/lib/titer-system/changes.json (undone by titerctl undo):
    1. route IPv4 local 0.0.0.0/0 dev lo table 29801 (titer /etc/titer/titer.conf, this boot)
    2. policy rule IPv4 fwmark 0x7469 lookup 29801 (titer /etc/titer/titer.conf, this boot)
    3. route IPv6 local ::/0 dev lo table 29801 (titer /etc/titer/titer.conf, this boot)
@@ -83,7 +85,7 @@ With `firewall yes` the service loads the firewall and the policy routing before
 | Value | Meaning | Here |
 |---|---|---|
 | `eth1` | the router's interface towards the clients | |
-| `:9443`, `:4433` | titer's TCP and QUIC ports | |
+| `:299` | titer's TCP port (tcp/299) and QUIC port (udp/299): below 1024, so that no other local user can bind them and take the redirected traffic while titer is down; `titer -t` warns about a port of 1024 or above, which the next release refuses | |
 | `firewall_mark 0x7469`, `firewall_table 29801` | the defaults; another mark and table when the router uses these otherwise. A table with routes of another program, or a rule of the mark of another program, makes the start fail rather than take it over | |
 | `firewall_quic_ports 443` | the UDP ports taken (the default); `all` takes every UDP port of the clients to unicast destinations (a flow that is not QUIC is decided as `proto udp`, so that a VPN on UDP is seen and judged by the rules; chapter 6 "Nothing past titer" with `firewall_forward deny` and `firewall_bypass`) | |
 | `keep_client_ip` | connect from the client's address (the server sees it); left out, the server sees the router's | on both listeners |
@@ -96,8 +98,8 @@ table inet titer_tproxy {
   chain prerouting {
     type filter hook prerouting priority mangle; policy accept;
     meta l4proto tcp socket transparent 1 meta mark set 1 accept
-    meta nfproto ipv4 tcp dport { 80, 443 } tproxy ip to :9443 meta mark set 1 accept
-    meta nfproto ipv6 tcp dport { 80, 443 } tproxy ip6 to :9443 meta mark set 1 accept
+    meta nfproto ipv4 tcp dport { 80, 443 } tproxy ip to :299 meta mark set 1 accept
+    meta nfproto ipv6 tcp dport { 80, 443 } tproxy ip6 to :299 meta mark set 1 accept
   }
 }
 ```
@@ -116,8 +118,8 @@ table inet titer_quic {
   chain prerouting {
     type filter hook prerouting priority mangle; policy accept;
     meta l4proto udp socket transparent 1 meta mark set 1 accept
-    meta nfproto ipv4 udp dport 443 tproxy ip to :4433 meta mark set 1 accept
-    meta nfproto ipv6 udp dport 443 tproxy ip6 to :4433 meta mark set 1 accept
+    meta nfproto ipv4 udp dport 443 tproxy ip to :299 meta mark set 1 accept
+    meta nfproto ipv6 udp dport 443 tproxy ip6 to :299 meta mark set 1 accept
   }
 }
 ```
@@ -140,9 +142,9 @@ ip -6 route add local ::/0 dev lo table 100
   Then the first matching rule decides the whole flow.
 - allow: the datagrams go to the original destination, with `bind`, `dev` and `mark` of the rule; the replies come back from that destination's address and port, as the client expects. `upstream` sends the flow to an upstream instead (`lb` and health state apply); a name is resolved for each flow within `connect_timeout` (`resolve-failed`, `resolve-timeout`); there is no failover to the next upstream of a list, since UDP gives no connect error.
 - deny: the datagrams are dropped. Over TCP the tproxy listener sees the same name: a deny rule for a host blocks it on both paths.
-- A flow that is not QUIC (no client Initial of version 1 or 2) is decided as `proto udp` without a host; so is one of an unknown QUIC version. Authenticated QUIC whose hello cannot be read (too big, malformed, CRYPTO data that contradicts itself, an Initial with a packet number from 64 on or behind a packet of another connection ID, no complete hello within 16 datagrams or 64 KiB) is dropped as `bad-hello`: the server could still read a name the rules never saw.
-- Initials that a server discards are not read either, so that titer and the server read the same ClientHello: Initials in a datagram smaller than 1200 bytes, and packets whose packet number the flow used before.
-- On a relayed flow, a client Initial that starts another QUIC connection (another DCID, protected with that DCID's own keys) is dropped: the flow was decided for the name of the first connection. The client's later Initials of the same connection are relayed. After a server's Retry the client sends its hello again under the connection ID the Retry gave it: titer reads it again and relays it when it gets the same name and rule, else drops it.
+- A flow that is not QUIC (no client Initial of version 1 or 2) is decided as `proto udp` without a host; so is one of an unknown QUIC version. Authenticated QUIC whose hello cannot be read (too big, malformed, CRYPTO data that contradicts itself, an Initial with a packet number from 64 on or behind a packet of another connection ID, an Initial with the fixed bit 0 or a reserved bit set, no complete hello within 16 datagrams or 64 KiB) is dropped as `bad-hello`: the server could still read a name the rules never saw. Most servers drop an Initial whose fixed bit is 0 (RFC 9000 section 17.2) and close the connection for reserved bits that are not 0, so titer would read a hello the server never reads; a client that clears the fixed bit in its first Initial (RFC 9287, with a token of an earlier connection to a server that allows it) is refused as well, since titer cannot tell which server allows it.
+- Initials that a server discards are not read either, so that titer and the server read the same ClientHello: Initials in a datagram smaller than 1200 bytes, and packets whose packet number the flow used before. On a relayed flow, such a small Initial that authenticates under a connection ID or version other than the one decided on is still another connection and is dropped, held or not: a server that does not discard it would read a hello titer skipped.
+- On a relayed flow, a client Initial that starts another QUIC connection (another DCID, or the DCID decided on in another QUIC version, protected with its own keys) is dropped: the flow was decided for the name of the first connection. A server that does not speak the version of the hello titer read answers it with a Version Negotiation and keeps nothing, so an Initial of another version under the same DCID is a new connection to it. So is such an Initial among the datagrams held until the decision (sent while the hello was read, or while a name was looked up): the held datagrams go on only as they would after the decision. The client's later Initials of the same connection are relayed. After a server's Retry the client sends its hello again under the connection ID the Retry gave it: titer reads it again and relays it when it gets the same name and rule, else drops it. What was held under that connection ID until then goes on as after the decision: an Initial of another version under it, with a hello of its own, is another connection and is dropped. On a flow decided as QUIC, a long-header datagram of a version titer does not read (draft-29 `ff00001d`, gQUIC `Q050`, any other) is dropped as another connection too, under any connection ID, the one decided on included, held or not: its hello cannot be read, and a server that still speaks that version would open a connection to a name the rules never saw. Compatible version negotiation (RFC 9368) moves a connection only between versions 1 and 2, both read here, so it is not affected; a flow decided as plain UDP (`proto udp`) relays such datagrams as before. Every long-header packet coalesced in a client datagram is checked the same way: a datagram that carries, behind a packet of the connection decided on, a packet of another version or connection ID is dropped as another connection, since a server may read that packet on its own.
 - `via`, `proxy_protocol`, `ratelimit` and `bind classifier` do not apply to UDP: a flow matched by such a rule is refused and logged (hence `proto quic` first in the rules above).
 - With `keep_client_ip` the socket to the server is bound to the client's address (the kernel picks the port), and the server's replies pass the `socket transparent 1` rule; a rule's `bind` takes precedence.
 - A flow sent to titer's own address (not by TPROXY) goes to the rule's `upstream`; without one, the name in the hello is resolved and the flow goes there on the listener's port, as on an `sni` listener (chapter 8), only for a flow sent to a private address of titer's unless `open_proxy yes`. A destination that is titer's own quic listener, or another address or port of titer's machine reached by TPROXY, is refused as a loop.
@@ -213,6 +215,12 @@ ip -4 rule | grep -c 0x7469
 1
 ```
 
+**Datagrams without an Initial.** A flow already in progress may be classified as UDP without a host name. With an all-port listener named quic, the following rule after the QUIC refusals and before any allow also refuses non-QUIC UDP on port 443. Other UDP ports remain subject to the following rules.
+
+```titer-rules
+listener quic proto udp udp_port 443 -> deny
+```
+
 `titer --match` for a QUIC flow (the facts `proto quic` and the listener):
 
 ```sh lab router
@@ -250,6 +258,7 @@ One thread serves all quic listeners. A binary upgrade hands the listener socket
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `titer -t` or the start log: `warning: listener quic (quic 0.0.0.0:4433): the firewall sends connections to port 4433, which any local user may bind while titer is not running` | a listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above: while titer is down (stopped by hand, crashed, a start that failed with the rules loaded) any local user can bind that port and receive the LAN's redirected connections | a port below 1024 for the listener (`listen 0.0.0.0:299 transparent`, `listen 0.0.0.0:299 quic`), then `systemctl restart titer` (the apply before the start loads the redirect to the new port); deprecated in 1.0.0-63, refused from the next release |
 | titer does not start: "tproxy needs CAP_NET_ADMIN" | the `tproxy.conf` drop-in is missing, or `daemon-reload` was not run | the drop-in; `systemctl show titer -p AmbientCapabilities` |
 | the service does not start: `... exists already, made by another program` | the mark or the table is used by another program; titer takes nothing over | another `firewall_mark` or `firewall_table`; `ip rule show`; `ip route show table 29801` |
 | the service does not start: nft refuses the `tproxy` or `socket` rule | the kernel lacks nft_tproxy or nft_socket | `modprobe nft_tproxy nft_socket`; a kernel with them |
@@ -273,5 +282,5 @@ systemctl daemon-reload
 titerctl changes
 ```
 ```
-no system changes recorded (/var/lib/titer/changes.json)
+no system changes recorded (/var/lib/titer-system/changes.json)
 ```

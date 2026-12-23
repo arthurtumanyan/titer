@@ -15,6 +15,7 @@ usage: tests/integ/test_aws_proxyv2.py [path/to/titer]   (exit 77: no docker or 
 proves: F-PP-IN
 """
 import os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+from ports import free_port                     # tests/integ/ports.py
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TITER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "titer"))
@@ -48,12 +49,6 @@ if not shutil.which("docker") or sh("docker", "info").returncode:
 if sh("docker", "image", "inspect", IMAGE).returncode:
     print(f"SKIP: image {IMAGE} not present")
     sys.exit(77)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def wait_port(port, bound=30):
@@ -197,11 +192,21 @@ backend titer
 
     # ---- titer behind the same sender ----------------------------------------------------------------
     out = talk(P["lb_titer"], HTTP)
-    wait_for(lambda: os.path.exists(f"{W}/access.log") and open(f"{W}/access.log").read(), 3)
+    # The readiness probe can already have logged a bad header from loopback.
+    def client_logged():
+        if not os.path.exists(f"{W}/access.log"):
+            return False
+        with open(f"{W}/access.log") as log:
+            for line in log:
+                fields = line.split()
+                if len(fields) > 7 and fields[1] == "behind" and fields[2].startswith(CLIENT + ":") and fields[7] == "ok":
+                    return True
+        return False
+
+    logged = wait_for(client_logged, 3)
     lines = open(f"{W}/access.log").read().splitlines() if os.path.exists(f"{W}/access.log") else []
     check("titer accepts the header with AWS's TLVs: the page, and the access log names the client behind HAProxy",
-          out.endswith(b"behind titer\n") and any(l.split()[1] == "behind" and l.split()[2].startswith(CLIENT + ":")
-                                                    and " ok " in l for l in lines), (out[-80:], lines))
+          out.endswith(b"behind titer\n") and logged, (out[-80:], lines))
 
     # ---- the TLV area at titer's limit ---------------------------------------------------------------
     def header(tlv_len):

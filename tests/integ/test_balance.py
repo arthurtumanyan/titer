@@ -17,7 +17,7 @@ proves: F-LB-RR F-LB-WEIGHTED F-LB-HASH F-LB-LEASTCONN F-LB-FAILOVER F-LB-HEALTH
 proves: F-HEALTH-TCP F-HEALTH-TLS F-HEALTH-OFF F-VIA-SOCKS5 F-VIA-HTTP F-VIA-FAIL
 proves: F-RATE-ACCURACY F-RATE-SCOPE F-PROXY-ACCESSLOG F-PROXY-LOOP
 """
-import atexit, hashlib, json, os, re, select, shutil, signal, subprocess, sys, tempfile, time
+import atexit, errno, hashlib, json, os, re, select, shutil, signal, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
@@ -49,22 +49,26 @@ def check(name, ok, detail=""):
             sys.exit(1)
 
 
-NFT = """
-table inet titer {
-    chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
-        iifname "c0" tcp dport { 443, 8000, 8002 } redirect to :9443
-    }
-}
-"""
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
           "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=origin.test",
           "-addext", "subjectAltName=DNS:origin.test,DNS:*.origin.test,DNS:*.socks.test,DNS:*.http.test,DNS:*.vialist.test")
-lab = netlab.Lab(NFT)
+lab = netlab.Lab("")
+# an egress that cannot be used at connect time: an interface not there (dev, Linux); on FreeBSD and OpenBSD, where
+# dev is refused and a mark to a missing routing table too, both when the rules are read, a source address the host
+# does not have
+# the transparent listener tp: *:9443; on OpenBSD, whose divert-to reaches only a socket bound to the address it
+# names, one listener on each address the redirect names (titer.conf(5) listen)
+TP_LISTEN, TP6 = (("listen *:9443 transparent name=tp\n", "tp") if not netlab.OPENBSD else
+                  ("listen 10.1.0.1:9443 transparent name=tp\nlisten [fd01::1]:9443 transparent name=tp6\n", "tp6"))
+# connect(2) to a network without a route: ENETUNREACH; OpenBSD answers EADDRNOTAVAIL (no source address for it)
+UNREACH = os.strerror(errno.EADDRNOTAVAIL if netlab.OPENBSD else errno.ENETUNREACH)
+EGRESS_BAD, EGRESS_WHY = (("dev nosuchdev0", "cannot bind to the interface") if netlab.LINUX else
+                          ("bind fd09::9", "cannot bind the source address"))
+# the transparent listener tp: TCP from the client to ports 443, 8000 and 8002 of any address, IPv4 and IPv6
+netlab.redirect("c0", None, [443, 8000, 8002], "10.1.0.1", 9443, to6="fd01::1")
 # a destination that never answers: SYNs to port 8009 are dropped by the server
-lab.server.run("nft", "-f", "-", input="table inet t {\n chain input {\n  type filter hook input priority 0;\n"
-               "  tcp dport 8009 drop\n }\n}\n")
+netlab.drop_port(lab.server, 8009)
 srvlog, pxlog = os.path.join(work, "server.log"), os.path.join(work, "proxies.log")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), cert, key, srvlog,
                 stdout=subprocess.PIPE, text=True)
@@ -208,13 +212,59 @@ def json_log(path):
         return []
 
 
-def cpu_seconds(pid):
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+RELAY = r"""
+import os, socket, sys, time
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); l.bind(("10.1.0.1", 9469)); l.listen(1)
+print("ready", flush=True)
+c, _ = l.accept()
+u = socket.create_connection(("10.2.0.2", 80))
+u.sendall(c.recv(4096))                         # the client's request
+rate, n, t0, w0 = float(sys.argv[1]), 0, os.times(), time.monotonic()
+while True:                                     # paced like titer's limit: sleep until the bytes so far are due
+    d = w0 + n / rate - time.monotonic()
+    if d > 0:
+        time.sleep(d)
+    b = u.recv(65536)
+    if not b:
+        break
+    c.sendall(b)
+    n += len(b)
+t1 = os.times()
+c.close()
+print(t1.user - t0.user + t1.system - t0.system, flush=True)
+"""
+
+
+def relay_cost(n):
+    """CPU seconds of a plain paced relay in Python (the router's place, R bytes a second) for a download of n
+    bytes: what the kernel's work for the bytes through a process costs here; and the bytes the client got"""
+    rp = lab.start(None, sys.executable, "-I", "-c", RELAY, str(R), stdout=subprocess.PIPE, text=True)
+    try:
+        if rp.stdout.readline().strip() != "ready":
+            return {}
+        r = call(dict(op="download", addr="10.1.0.1", port=9469, n=n, skip=SKIP))
+        return {"n": r.get("n"), "cpu": float(rp.stdout.readline() or "nan")}
+    finally:
+        rp.kill()
+
+
+def csw(pid):
+    """voluntary context switches of titer's threads (FreeBSD procstat -r; 0 elsewhere)"""
+    if not netlab.FREEBSD:
+        return 0
+    m = re.search(r"voluntary context switches\s+(\d+)", netlab.sh("procstat", "-r", str(pid)).stdout)
+    return int(m.group(1)) if m else 0
 
 
 def cpu_fine(pid):
-    """CPU seconds of titer's threads now (schedstat: nanoseconds, where stat counts 10 ms ticks)"""
+    """CPU seconds of titer's threads now: Linux from schedstat (nanoseconds, where stat counts 10 ms ticks), FreeBSD
+    from procstat -r (microseconds), OpenBSD from ps (hundredths)"""
+    if netlab.FREEBSD:
+        out = netlab.sh("procstat", "-r", str(pid)).stdout
+        return sum(sum(float(v) * 60 ** k for k, v in enumerate(reversed(m.split(":"))))
+                   for m in re.findall(r"(?:user|system) time\s+(\S+)", out))
+    if not netlab.LINUX:
+        return netlab.cpu_seconds(pid)
     t = 0
     for k in os.listdir(f"/proc/{pid}/task"):
         try:
@@ -238,7 +288,7 @@ t1 = start_titer(
     "listen 10.1.0.1:9456 reverse name=dyn\nlisten 10.1.0.1:9457 reverse name=alldown\n"
     "listen 10.1.0.1:9460 reverse name=rlconn\nlisten *:9461 reverse name=rlclient\n"
     "listen *:9462 reverse name=rlrule\nlisten 10.1.0.1:9463 reverse name=rlup\n"
-    "listen 10.1.0.1:9470 reverse name=viafo\nlisten *:9443 transparent name=tp\n"
+    "listen 10.1.0.1:9470 reverse name=viafo\n" + TP_LISTEN +
     "listen 10.1.0.1:9458 reverse name=r16\nlisten 10.1.0.1:9459 reverse name=egr\n"
     "listen 10.1.0.1:9464 reverse name=v6\nlisten 10.1.0.1:9465 reverse name=unr\n"
     "listen 10.1.0.1:9466 reverse name=single\nlisten 10.1.0.1:9467 reverse name=vialc\n"
@@ -258,7 +308,7 @@ t1 = start_titer(
     "listener rlup -> upstream 10.2.0.2:8000 ratelimit 2MB\n"
     f"listener viafo -> upstream 10.2.0.2:8095,{A} lb rr via socks5://10.2.0.3:1080\n"
     f"listener r16 -> upstream {A},{B},{A2},{C7},{A},{B},{A2},{C7},{A},{B},{A2},{C7},{A},{B},{A2},{C7} lb rr\n"
-    "listener egr -> upstream [fd02::2]:8006,[fd02::3]:8006 dev nosuchdev0\n"
+    f"listener egr -> upstream [fd02::2]:8006,[fd02::3]:8006 {EGRESS_BAD}\n"
     "listener v6 -> upstream [fd02::2]:8007,[fd02::3]:8007\n"
     f"listener unr -> upstream 10.9.9.9:2,{C7}\n"
     "listener single -> upstream 10.2.0.2:8096\n"
@@ -267,7 +317,7 @@ t1 = start_titer(
     "host *.socks.test -> via socks5://10.2.0.3:1080\n"
     "host *.http.test -> via http://10.2.0.3:3910\n"
     "listener tp nohost client 10.1.0.2 -> via http://10.2.0.3:3910\n"
-    "listener tp nohost client fd01::2 -> via socks5://[fd02::3]:1080\n",
+    f"listener {TP6} nohost client fd01::2 -> via socks5://[fd02::3]:1080\n",
     9443)
 
 # ---- policies ----------------------------------------------------------------------
@@ -323,10 +373,10 @@ check("health check: a refusing upstream is reported down without any traffic",
 check("health check: an upstream that never answers is reported down (health_timeout)",
       wait_err("upstream 10.2.0.2:8009 is down: no answer within health_timeout", 5), err_text()[-800:])
 check("health check: an unreachable network is reported down (an error at connect() itself)",
-      wait_err("upstream 10.9.9.9:2 is down: Network is unreachable", 5), err_text()[-800:])
-check("health checks leave like the rule's connections: dev that cannot be used -> down",
-      wait_err("upstream [fd02::2]:8006 is down: cannot bind to the interface", 5) and
-      "upstream [fd02::3]:8006 is down: cannot bind to the interface" in err_text(), err_text()[-800:])
+      wait_err(f"upstream 10.9.9.9:2 is down: {UNREACH}", 5), err_text()[-800:])
+check(f"health checks leave like the rule's connections: {EGRESS_BAD} that cannot be used -> down",
+      wait_err(f"upstream [fd02::2]:8006 is down: {EGRESS_WHY}", 5) and
+      f"upstream [fd02::3]:8006 is down: {EGRESS_WHY}" in err_text(), err_text()[-800:])
 rs = whos(9454, 4) + whos(9455, 4) + whos(9465, 4)
 check("down upstreams get no connections; the other one answers at once",
       names(rs) == [C7] * 12 and max(r["ms"] for r in rs) < 500, rs)
@@ -483,6 +533,7 @@ def within(x, want, tol=0.05):
 
 
 SKIP = MiB
+csw0 = csw(t1.pid)
 cpu0 = cpu_fine(t1.pid)
 w0 = time.monotonic()
 r = call(dict(op="download", addr="10.1.0.1", port=9460, n=8 * MiB, skip=SKIP))
@@ -492,8 +543,21 @@ check(f"ratelimit 4MB: one download measures 4 MiB/s +-5% (after the first MiB):
 # measured on 24 CPUs, in 1.9 s: titer 0.014-0.041 s (plain and ASan, Linux 7.0; 0.009-0.013 s on the
 # kernel before); a timer loop that polls until its due millisecond has passed 0.116-0.122 s; the
 # throttled side left in the epoll set 1.9 s. 4% lies between the first two.
-check(f"a throttled connection costs almost no CPU (< 4% of its time): {used:.4f} s in {wall:.1f} s",
-      used < 0.04 * wall, (used, wall))
+if not netlab.FREEBSD:
+    check(f"a throttled connection costs almost no CPU (< 4% of its time): {used:.4f} s in {wall:.1f} s",
+          used < 0.04 * wall, (used, wall))
+else:
+    # FreeBSD (a VM of 2 CPUs): the kernel's own work for the bytes through a process costs 2.5-4% of the time
+    # already (a paced relay in Python: 0.047-0.078 s system time in 2.0 s), so the bound is that relay measured
+    # here, with the same pace, doubled; a timer loop that polls its millisecond wakes about 1000 times a second,
+    # titer about 110 times (procstat -r voluntary context switches)
+    base = relay_cost(8 * MiB)
+    woke = csw(t1.pid) - csw0
+    check(f"a throttled connection costs almost no CPU (at most twice a paced relay's {base.get('cpu', 0):.4f} s, "
+          f"+ 0.02 s): {used:.4f} s in {wall:.1f} s",
+          base.get("n") == 8 * MiB and used <= 2 * base["cpu"] + 0.02, (used, wall, base))
+    check(f"a throttled connection wakes titer rarely (< 300 times a second): {woke} in {wall:.1f} s",
+          woke < 300 * wall, (woke, wall))
 
 rs = call(dict(op="par", jobs=[dict(op="download", addr="10.1.0.1", port=9460, n=6 * MiB, skip=SKIP)] * 2))["results"]
 check("ratelimit per conn: two connections of one client each get 4 MiB/s +-5%: " +
@@ -563,7 +627,7 @@ check("the second timeout marks it down; each timeout is logged with its destina
 rs = whos(9483, 4)
 check("failover after an error at connect() itself (network unreachable)",
       names(rs) == [C7] * 4 and max(r["ms"] for r in rs) < 500 and
-      "connect to 10.9.9.9:1 failed: Network is unreachable" in err_text(), (rs, err_text()[-600:]))
+      f"connect to 10.9.9.9:1 failed: {UNREACH}" in err_text(), (rs, err_text()[-600:]))
 rs = whos(9484, 3)
 check("a single upstream has no up/down state: never reported down, tried every time",
       names(rs) == [None] * 3 and "10.2.0.2:8096 is down" not in err_text() and

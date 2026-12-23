@@ -54,7 +54,7 @@ open(hosts, "w").write("127.0.0.1 localhost\n10.2.0.2 a.origin.test\n10.2.0.3 b.
                        "fd02::77 skip.origin.test\n10.2.0.3 skip.origin.test\n" +
                        "".join(f"{a} many.origin.test\n" for a in
                                ("10.2.0.2", "10.2.0.3", "fd02::2", "fd02::3", "10.2.0.1", "fd02::1")))
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -168,6 +168,14 @@ def client_hello(name):
     return out.read()
 
 
+def whole_answer(b):
+    """The answer arrived whole: its head, and as many body bytes as its Content-Length (a refusal carries a page or a
+    line of text since the refusal pages)."""
+    head, sep, body = b.partition(b"\r\n\r\n")
+    m = re.search(rb"(?im)^content-length:\s*(\d+)\s*$", head)
+    return bool(sep) and m is not None and len(body) == int(m.group(1))
+
+
 AUTH = b"Proxy-Authorization: Basic YWxpY2U6czNjcmV0\r\n"          # alice:s3cret
 
 # ---- CONNECT ------------------------------------------------------------------------------
@@ -180,7 +188,7 @@ check("CONNECT: TLS through the tunnel to the name the client asked for (titer r
       rc == 0 and out == "hello 10.2.0.2\n" and sni and access(r" a\.origin\.test tls rule=3 ok "), (rc, out, er))
 rc, out, er = curl("-x", PX, "--cacert", cert, "https://b.origin.test/hello")
 check("CONNECT to a denied name: refused before the tunnel (403, curl exit 56), decided on the name asked for, no server",
-      rc == 56 and "response 403" in er and access(r" b\.origin\.test unknown rule=1 denied ") and
+      rc in netlab.CURL_TUNNEL_REFUSED and "response 403" in er and access(r" b\.origin\.test unknown rule=1 denied ") and
       not [r for r in server_log() if r.get("sni") == "b.origin.test"], (rc, er))
 rc, out, er = curl("-x", PX, "--cacert", cert, "--connect-to", "c.origin.test:443:a.origin.test:443",
                    "https://c.origin.test/hello")
@@ -267,19 +275,26 @@ check(f"a client that sends nothing (a browser's spare connection): 408 at hello
 
 # 0.0.0.0 and :: (what DNS blocklists answer) are no destination: connecting there would reach titer's
 # own machine. A listener of the test's own on the router, on all addresses, must see nothing.
-trap = socket.socket(socket.AF_INET6)
-trap.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-trap.bind(("::", 7001))
-trap.listen(8)
-trap.setblocking(False)
+# (one listener per family: OpenBSD has no dual-stack sockets, IPV6_V6ONLY cannot be cleared there)
+traps = []
+for fam, any_ in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+    trap = socket.socket(fam)
+    if fam == socket.AF_INET6:
+        trap.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    trap.bind((any_, 7001))
+    trap.listen(8)
+    trap.setblocking(False)
+    traps.append(trap)
 got1, err1 = raw(("send", b"GET http://0.0.0.0:7001/ HTTP/1.1\r\nHost: 0.0.0.0:7001\r\n" + AUTH + b"\r\n"), ("read", 3))
 got2, err2 = raw(("send", b"CONNECT [::]:7001 HTTP/1.1\r\n" + AUTH + b"\r\n"), ("read", 3))
-try:
-    trap.accept()
-    reached = True
-except BlockingIOError:
-    reached = False
-trap.close()
+reached = False
+for trap in traps:
+    try:
+        trap.accept()
+        reached = True
+    except BlockingIOError:
+        pass
+    trap.close()
 check("GET http://0.0.0.0:PORT/ and CONNECT [::]:PORT: 502 (the CONNECT before any 200, Proxy-Status "
       "destination_ip_prohibited), logged as no-destination with the reason; a listener on this machine is not reached",
       got1.startswith(b"HTTP/1.1 502 ") and got2.startswith(b"HTTP/1.1 502 Bad Gateway\r\n") and
@@ -331,13 +346,13 @@ check("a client that closes in the middle of its request: logged at once as clie
       len(new) == 1 and " client-closed " in new[0], new)
 got, err = raw(("send", b"GET http://a.origin.test/hello HTTP/1.1\r\nHost: a\r\n\r\n"), ("sleep", 0.5), ("read", 2))
 check("a client that reads only later still gets the whole 407 (the answer ends with a close, not a reset)",
-      got.startswith(b"HTTP/1.1 407 ") and got.endswith(b"\r\n\r\n") and b"Proxy-Authenticate" in got and not err,
+      got.startswith(b"HTTP/1.1 407 ") and whole_answer(got) and b"Proxy-Authenticate" in got and not err,
       (got, err))
 got, err = raw(("send", b"POST http://a.origin.test/sha HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\n"),
                ("pad", 100000), ("sleep", 0.5), ("read", 2))
 check("a refused request with a body titer never reads: the 407 still arrives whole (unread input is read "
       "away before the close, which would otherwise be a reset)",
-      got.startswith(b"HTTP/1.1 407 ") and got.endswith(b"\r\n\r\n") and not err, (got[:40], err))
+      got.startswith(b"HTTP/1.1 407 ") and whole_answer(got) and not err, (len(got), got[-60:], err))
 
 # ---- names and failures ---------------------------------------------------------------
 rc, out, er = curl("-x", PX, "http://many.origin.test/hello")
@@ -571,7 +586,7 @@ check("dst: an address the rules allow", curl("-x", PD, "http://10.2.0.2/hello")
 out = curl("-x", PD, "http://many.origin.test/hello")[1]
 check("dst: a name the rules allow, by its address", out in ("hello 10.2.0.2\n", "hello fd02::2\n"), out)
 rc, out, er = curl("-x", PD, "https://b.origin.test/hello", "--cacert", cert)
-check("dst: CONNECT to a name with a denied address: refused with 403 before the tunnel", rc == 56 and
+check("dst: CONNECT to a name with a denied address: refused with 403 before the tunnel", rc in netlab.CURL_TUNNEL_REFUSED and
       "response 403" in er and access_d(r" 10\.2\.0\.3:443 b\.origin\.test unknown rule=2 denied "), (rc, out, er))
 check("dst: CONNECT to an allowed name", curl("-x", PD, "https://a.origin.test/hello", "--cacert", cert)[1] ==
       "hello 10.2.0.2\n")
@@ -587,7 +602,8 @@ check("dst: a name whose first address does not answer: its next address, which 
 check("dst: a name that cannot be resolved: no address, the 'dst' rule does not match, the lookup fails (502)",
       code("-x", PD, "http://unknown.origin.test/hello") == "502" and access_d(r" unknown\.origin\.test .* resolve-failed "))
 # a DNS server that refuses the first lookup of a name and answers the next with 127.0.0.1: a failed
-# lookup for a 'dst' rule ends a direct connection, it is never looked up a second time unchecked
+# lookup for a 'dst' rule ends a direct connection, it is never looked up a second time unchecked. Other names
+# (the resolver's search list: OpenBSD takes a domain from the host name when resolv.conf names none) get NXDOMAIN.
 REBIND = r"""
 import socket, struct, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -600,9 +616,17 @@ while True:
     while m[p]:
         p += 1 + m[p]
     qtype, = struct.unpack(">H", m[p + 1:p + 3])
-    n += 1
-    print("query", qtype, flush=True)
+    name, q = [], 12
+    while m[q]:
+        name.append(m[q + 1:q + 1 + m[q]].decode("ascii", "replace").lower())
+        q += 1 + m[q]
+    name = ".".join(name)
+    print("query", qtype, name, flush=True)
     rid = m[:2]
+    if name != "rebind.test":
+        s.sendto(rid + struct.pack(">HHHHH", 0x8183, 1, 0, 0, 0) + m[12:p + 5], a)
+        continue
+    n += 1
     if n <= 2:                                   # the first lookup (A and AAAA): REFUSED
         s.sendto(rid + struct.pack(">HHHHH", 0x8185, 1, 0, 0, 0) + m[12:p + 5], a)
     else:
@@ -613,14 +637,20 @@ dnsq = lab.start(lab.server, sys.executable, "-I", "-c", REBIND, stdout=subproce
 assert dnsq.stdout.readline().strip() == "ready"
 rconf = os.path.join(work, "resolv.conf")
 open(rconf, "w").write("nameserver 10.2.0.2\noptions timeout:2 attempts:1\n")
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 rc, out, er = curl("-x", PD, "http://rebind.test:7001/hello")
 time.sleep(0.3)
 dnsq.terminate()
-queries = [l for l in dnsq.stdout.read().splitlines() if l.startswith("query")]
+queries = [l for l in dnsq.stdout.read().splitlines() if l.startswith("query") and l.endswith(" rebind.test")]
+# OpenBSD's resolver asks again by itself within the one getaddrinfo(3) call after a REFUSED answer (measured on 8.0:
+# AAAA and A twice, then 127.0.0.1): titer's one lookup then gets the rebound address, which the 'dst' rule refuses
+# (rule 2), and titer still never connects to it
+reb_ok = access_d(r" - rebind\.test http rule=3 resolve-failed ") and len(queries) <= 2
+if netlab.OPENBSD:
+    reb_ok = reb_ok or (access_d(r" 127\.0\.0\.1:7001 rebind\.test http rule=2 denied ") and len(queries) <= 4)
 check("dst: a name whose lookup for the 'dst' rule fails: the connection ends (resolve-failed), without a second "
-      "lookup that could give 127.0.0.1", access_d(r" - rebind\.test http rule=3 resolve-failed ") and
-      not access_d(r" 127\.0\.0\.1:7001 rebind\.test ") and len(queries) <= 2, (rc, out, queries))
+      "lookup that could give 127.0.0.1", reb_ok and not access_d(r" 127\.0\.0\.1:7001 rebind\.test http rule=\d+ (ok|connect)"),
+      (rc, out, queries))
 la = access_d(r" a\.origin\.test tls rule=1 ok ")
 check("dst: a rule before the 'dst' rule decides it (rule 1)", la, la)
 td.terminate()

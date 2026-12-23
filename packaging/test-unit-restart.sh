@@ -101,7 +101,7 @@ check "+u3: titer.service still active" systemctl is-active -q titer.service
 check "+u3: the instance (its own configuration valid) restarted with the new unit" sh -c 'tr "\0" "\n" < /proc/$(systemctl show -p MainPID --value titer@second.service)/environ | grep -qx TITER_UNIT_GEN=3'
 echo "fails=$fails"
 EOS
-docker run -d --name $name --label titer-test --privileged --cgroupns=private --network none --memory 1g --memory-swap 1g \
+docker run -d --name $name --label titer-test ${TITER_RUN_LABEL:+--label "$TITER_RUN_LABEL"} --privileged --cgroupns=private --network none --memory 1g --memory-swap 1g \
     --pids-limit 1024 --tmpfs /run --tmpfs /run/lock --tmpfs /tmp -e container=docker \
     -v "$ROOT/packaging/container-init/systemd-masks:/etc/systemd/system.control:ro" -v "$T":/t:ro \
     --entrypoint /lib/systemd/systemd $IMG > /dev/null || { echo "FAIL: the container with systemd did not start"; exit 1; }

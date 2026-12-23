@@ -28,6 +28,7 @@
 #define DNS_TCP_CLIENTS 256             /* TCP connections of clients */
 #define DNS_TRY_MS 2000                 /* waiting for one server's reply */
 #define DNS_TCP_IDLE_MS 10000           /* a TCP client that sends no query, or does not take its answer */
+#define DNS_DRAIN_FIRST_MS 500          /* a drain waits this long for the first query of a client accepted before it */
 
 /* Opens the UDP and TCP sockets of every dns listener (or takes them from the titer before a
  * binary upgrade), before the user switch. Nothing to do without a dns listener. */

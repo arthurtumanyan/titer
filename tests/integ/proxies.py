@@ -213,7 +213,10 @@ def serve(family, port, kind):
     s.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", port))
     s.listen(256)
     while True:
-        c, _ = s.accept()
+        try:
+            c, _ = s.accept()
+        except ConnectionAbortedError:      # reset while queued (FreeBSD, OpenBSD): the port goes on
+            continue
         threading.Thread(target=handle, args=(c, kind), daemon=True).start()
 
 

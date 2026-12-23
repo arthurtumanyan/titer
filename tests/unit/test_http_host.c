@@ -94,6 +94,67 @@ int main(void)
     CHECK_EQ(L(""), HTTP_LIKE_NO);
     CHECK_EQ(L("x HTTP/1.1"), HTTP_LIKE_YES);
     CHECK_EQ(L("x\n HTTP/1.1"), HTTP_LIKE_NO);         /* after the first line: another protocol */
+    /* a tab or other whitespace as a separator: servers that split the request line on any
+     * whitespace (Python's http.server: str.split() of the latin-1 line) read it, titer does not */
+    CHECK_EQ(P("GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n"), HTTP_HOST_NOT_HTTP);   /* why the caller asks */
+    CHECK_EQ(L("GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / \tHTTP/1.1\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET /\tHTTP/1.1\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET  /  HTTP/1.1\r\n"), HTTP_LIKE_YES);
+    {
+        static const uint8_t ws[] = { '\t', 0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x1f, 0x85, 0xa0 };
+        for (size_t k = 0; k < sizeof ws; k++) {
+            uint8_t b[32];
+            int bl = snprintf((char *)b, sizeof b, "GET%c/%cHTTP/1.1\r\n", ws[k], ws[k]);
+            CHECK_EQ(http_request_like(b, (size_t)bl), HTTP_LIKE_YES);
+            bl = snprintf((char *)b, sizeof b, "%cGET / HTTP/1.1\r\n", ws[k]);
+            CHECK_EQ(http_request_like(b, (size_t)bl), HTTP_LIKE_YES);   /* dropped before the method */
+            b[0] = ws[k];
+            CHECK_EQ(http_request_like(b, 1), HTTP_LIKE_MAYBE);
+        }
+    }
+    CHECK_EQ(L(" GET / HTTP/1.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("  \r\nGET / HTTP/1.1\r\n"), HTTP_LIKE_YES);   /* CR is a separator too */
+    CHECK_EQ(L(" \nGET / HTTP/1.1\r\n"), HTTP_LIKE_YES);       /* a blank line first */
+    CHECK_EQ(L(" GE"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("GET\t/"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("GET\t"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("GET\t\thtt"), HTTP_LIKE_MAYBE);
+    /* still other protocols */
+    CHECK_EQ(L("hello\tthere"), HTTP_LIKE_NO);
+    CHECK_EQ(L(" hello there"), HTTP_LIKE_NO);
+    CHECK_EQ(L("GET\tHTTP/1.1"), HTTP_LIKE_YES);             /* a method and a version: read by a server as such */
+    CHECK_EQ(L("\x1f\x8b\x08"), HTTP_LIKE_NO);
+    /* versions other than HTTP/1.x and the HTTP/0.9 form, read by Python's http.server with the
+     * Host after them */
+    CHECK_EQ(P("GET / HTTP/01.1\r\nHost: a\r\n\r\n"), HTTP_HOST_NOT_HTTP);   /* why the caller asks */
+    CHECK_EQ(L("GET / HTTP/01.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / HTTP/0.9\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / HTTP/001.0000\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / http/1.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / HTTP/2.0\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET /\vHTTP/2.0\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET / HTTP/0"), HTTP_LIKE_YES);              /* the version's word is there already */
+    CHECK_EQ(L("GET / HTTP"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("GET /\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET\t/x\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET foo \r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("GET a b\r\n"), HTTP_LIKE_NO);                /* three words without a version: refused by servers */
+    CHECK_EQ(L("POST /x\r\n"), HTTP_LIKE_NO);                /* HTTP/0.9 is GET only */
+    CHECK_EQ(L("get /x\r\n"), HTTP_LIKE_NO);
+    /* a method without lower-case letters and any target: the line is read to its end */
+    CHECK_EQ(L("POST foo"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("GET foo"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("EHLO mail.example"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("POST foo HTTP/1.1\r\nHost: a\r\n\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("get foo"), HTTP_LIKE_NO);                    /* lower-case words stay another protocol */
+    CHECK_EQ(L("Get foo"), HTTP_LIKE_NO);
+    /* the HTTP/2 preface stays another protocol, and only it */
+    CHECK_EQ(L("PRI * HTTP/2"), HTTP_LIKE_MAYBE);
+    CHECK_EQ(L("PRI * HTTP/2.0\r\n"), HTTP_LIKE_NO);
+    CHECK_EQ(L("PRI * HTTP/1.1\r\n"), HTTP_LIKE_YES);
+    CHECK_EQ(L("PRI / HTTP/2.0\r\n"), HTTP_LIKE_YES);               /* gzip: 0x1f then a byte that is no method */
 #undef L
 
     /* smuggling-shaped input is rejected */

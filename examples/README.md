@@ -43,7 +43,7 @@ Rule conditions:
 | Condition | Example |
 |---|---|
 | `host` | every rule file |
-| `hostlist` with `list` (hosts, plain, adblock formats) | gateway.rules, dns.rules, sources.rules |
+| `hostlist` with `list` (hosts, plain, filter formats) | gateway.rules, dns.rules, sources.rules |
 | `nohost` | gateway.rules |
 | `client` | gateway.rules, forward.rules, quic.rules |
 | `listener` | reverse.rules, forward.rules, dns.rules, gateway.rules |

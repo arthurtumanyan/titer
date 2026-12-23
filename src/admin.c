@@ -9,7 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
 #include <pwd.h>
 #endif
 #include <pthread.h>
@@ -20,9 +20,14 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#ifdef __FreeBSD__
+#include <sys/param.h>
+#include <sys/ucred.h>                          /* struct xucred: LOCAL_PEERCRED */
+#endif
 #include <time.h>
 #include <unistd.h>
 
+#include "priv.h"
 #include "account.h"
 #include "admin.h"
 #include "clientaddr.h"
@@ -212,6 +217,8 @@ bool admin_command(const char *line, sbuf *out)
         sbuf_printf(out, "%s\n", add ? "added" : "removed");
     } else if (!strcmp(c, "status") && n == 1) {
         sbuf_printf(out, "version      titer %s\n", TITER_VERSION);
+        if (*titer_build_note())
+            sbuf_printf(out, "build        %s\n", titer_build_note());
     } else if (!strcmp(c, "rules") && n == 3 && !strcmp(w[1], "del")) {
         if (!num_arg(w[2], UINT32_MAX, &v) || !sources_overlay_del((uint32_t)v, err, sizeof err)) {
             sbuf_printf(out, "rule not removed: %.400s", num_arg(w[2], UINT32_MAX, &v) ? err : "expected a number");
@@ -308,6 +315,53 @@ static int authorized(const char *head, size_t len, const px_users *users)
     if (!users)
         return seen > 0;
     return seen == 0 ? 0 : seen == 1 && ok ? 1 : -1;
+}
+
+/* The login a request sends, for the login backoff (login_counted): "b:USER" for one Basic login (USER as sent), "t"
+ * for one login of another scheme (a token or a session: random, not found by guessing), "-" for none, "x" for
+ * several or a Basic one that does not decode. Only the head is read. */
+static void login_who(const char *head, size_t len, char *who, size_t cap)
+{
+    const char *p = memchr(head, '\n', len), *end = head + len;
+    int seen = 0;
+    snprintf(who, cap, "-");
+    for (p = p ? p + 1 : end; p < end;) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        const char *le = eol ? eol : end;
+        if (le > p && le[-1] == '\r')
+            le--;
+        if (le == p)
+            break;
+        const char *c = memchr(p, ':', (size_t)(le - p));
+        if (c && name_is(p, (size_t)(c - p), "authorization")) {
+            const char *v = c + 1, *ve = le;
+            while (v < ve && (*v == ' ' || *v == '\t'))
+                v++;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t'))
+                ve--;
+            snprintf(who, cap, "t");
+            if (ve - v > 6 && name_is(v, 6, "basic ")) {
+                char cred[PX_USER_MAX + PX_PASS_MAX + 2];
+                const char *tok = v + 6;
+                char *colon = NULL;
+                while (tok < ve && *tok == ' ')
+                    tok++;
+                if (px_base64_decode(tok, (size_t)(ve - tok), cred, sizeof cred) && (colon = strchr(cred, ':')) &&
+                    (size_t)(colon - cred) + 3 <= cap) {
+                    memcpy(who, "b:", 2);       /* a longer user is no login of admin_users: "x" */
+                    memcpy(who + 2, cred, (size_t)(colon - cred));
+                    who[2 + (colon - cred)] = '\0';
+                } else {
+                    snprintf(who, cap, "x");
+                }
+                explicit_bzero(cred, sizeof cred);
+            }
+            seen++;
+        }
+        p = eol ? eol + 1 : end;
+    }
+    if (seen > 1)
+        snprintf(who, cap, "x");
 }
 
 int admin_http_route(const char *head, size_t len, const px_users *users, size_t *top, sbuf *out)
@@ -468,7 +522,7 @@ static bool changes(const char *line)
 }
 
 /* The user of the process at the other end of the control socket, and its pid where the kernel tells it
- * (SO_PEERCRED; getpeereid(2) elsewhere gives the user only: -1). */
+ * (SO_PEERCRED on Linux and OpenBSD, LOCAL_PEERCRED on FreeBSD; getpeereid(2) elsewhere gives the user only: -1). */
 static bool peer_user(int fd, uid_t *uid, long *pid)
 {
     *pid = -1;
@@ -483,6 +537,15 @@ static bool peer_user(int fd, uid_t *uid, long *pid)
         return false;
     *uid = cr.uid;
     *pid = cr.pid;
+    return true;
+#elif defined(__FreeBSD__) && defined(LOCAL_PEERCRED)
+    struct xucred xu;                           /* its cr_pid: the process that connected */
+    socklen_t xl = sizeof xu;
+    memset(&xu, 0, sizeof xu);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &xu, &xl) != 0 || xu.cr_version != XUCRED_VERSION)
+        return false;
+    *uid = xu.cr_uid;
+    *pid = xu.cr_pid > 0 ? (long)xu.cr_pid : -1;
     return true;
 #else
     gid_t gid;
@@ -586,6 +649,9 @@ typedef struct {
     unsigned fails;                             /* failed logins in a row */
     uint64_t last_fail, blocked_until;
     uint64_t last_ok;                           /* the last good login (0: none) */
+    uint64_t fail_who;                          /* the login (login_who, hashed) of its failures since the first ... */
+    bool     fail_mixed;                        /* ... and whether they were of more than one login */
+    uint64_t net_row;                           /* the row of its network's failures it counts in (prefix_ent.row) */
 } client_ent;
 
 /* The failed logins of a network (IPv4 /24, IPv6 /48) together: an attacker with many addresses of one
@@ -598,6 +664,7 @@ typedef struct {
     unsigned fails;
     uint64_t last_fail, blocked_until;
     unsigned addrs;                             /* distinct addresses failing in this row of failures */
+    uint64_t row;                               /* the row's number (hstate.rows; 0: none yet) */
     unsigned checks;                            /* logins of untrusted addresses still checked in this backoff */
 } prefix_ent;
 
@@ -612,6 +679,8 @@ typedef struct {
     sbuf     out;                               /* the reply head, or a whole short reply */
     body_t  *body;                              /* then this body (NULL: none) */
     size_t   off;                               /* sent of out and body together */
+    uint64_t who;                               /* the login it sends, hashed (who_hash): its failure or success is
+                                                 * counted for this login */
 } hconn;
 
 /* The request read so far, overwritten and freed: it may hold a password (a login) or a token. */
@@ -643,8 +712,9 @@ typedef struct {
     client_ent cl[ADMIN_CLIENTS];
     prefix_ent pf[ADMIN_PREFIXES + ADMIN_SIDE]; /* after ADMIN_PREFIXES: the side table of the networks that
                                                  * found no place, a slot each by a keyed hash */
-    uint8_t    side_key[16];                    /* the hash's key (random_bytes at the first use) */
+    uint8_t    side_key[16];                    /* the hash's key (random_bytes at the first use), also of logins */
     bool       side_keyed;
+    uint64_t   rows;                            /* the rows of networks' failures numbered so far */
     cache_ent  cache[ADMIN_CACHE_N];
     uint64_t   window;                          /* the second the render count belongs to */
     unsigned   renders;
@@ -716,16 +786,33 @@ static bool prefix_failing(const prefix_ent *e, uint64_t now)
  * failure. When every entry has one, the new network gets a slot of the side table (after ADMIN_PREFIXES),
  * held by its own failures only: no network loses its count, and none holds another but by a rare
  * collision of the keyed hash with a failing one. */
-/* the side table's slot of a network: SipHash of its key under a secret key, so that an attacker
- * cannot choose networks that share one */
-static int side_slot(hstate *h, const uint8_t key[17])
+/* the secret key of the side table's slots and of the logins' hashes (who_hash) */
+static const uint8_t *side_key(hstate *h)
 {
     if (!h->side_keyed) {
         if (!random_bytes(h->side_key, sizeof h->side_key))
             memset(h->side_key, 0x5a, sizeof h->side_key);  /* never: the slots are still bounded */
         h->side_keyed = true;
     }
-    return ADMIN_PREFIXES + (int)(siphash24(h->side_key, key, 17) % ADMIN_SIDE);
+    return h->side_key;
+}
+
+/* the side table's slot of a network: SipHash of its key under a secret key, so that an attacker
+ * cannot choose networks that share one */
+static int side_slot(hstate *h, const uint8_t key[17])
+{
+    return ADMIN_PREFIXES + (int)(siphash24(side_key(h), key, 17) % ADMIN_SIDE);
+}
+
+/* The login a request sends (login_who; "s:USER" for a password login sent in its body), hashed under the secret key:
+ * no attacker picks a user whose hash is another's */
+static uint64_t who_hash(hstate *h, const char *req, size_t len)
+{
+    char who[2 + (PX_USER_MAX > 65 ? PX_USER_MAX : 65)];
+    login_who(req, len, who, sizeof who);
+    uint64_t v = siphash24(side_key(h), who, strlen(who));
+    explicit_bzero(who, sizeof who);
+    return v;
 }
 
 static int prefix_find(hstate *h, const uint8_t key[17], uint64_t now)
@@ -986,6 +1073,7 @@ static void hconn_request(hstate *h, hconn *c, uint64_t now)
         sbuf_add(&c->out, msg, (size_t)n);
         return;
     }
+    c->who = who_hash(h, c->req, c->len);       /* its failure or success is counted for this login */
     const config *lc = live_acquire();          /* admin_users as reloaded */
     size_t top = 0;
     int kind = admin_http_route(c->req, c->len, lc ? live_admin_users(lc) : NULL, &top, &c->out);
@@ -998,14 +1086,25 @@ static void hconn_request(hstate *h, hconn *c, uint64_t now)
         /* One address guessing is held by its own backoff. Once ADMIN_NET_ADDRS addresses of a network
          * fail in one row, every failure from it steps the network's backoff, and the failing address
          * waits as long as the network: new addresses neither clear it nor guess faster. */
-        bool first = !e->fails || now - e->last_fail >= ADMIN_BACKOFF_RESET_MS;
-        fail_step(&e->fails, &e->last_fail, &e->blocked_until, now);
-        if (now - pe->last_fail >= ADMIN_BACKOFF_RESET_MS) {
-            pe->addrs = 0;                      /* a new row of the network's failures */
+        if (!pe->row || now - pe->last_fail >= ADMIN_BACKOFF_RESET_MS) {
+            pe->addrs = 0;                      /* a new row of the network's failures: no address counted in it */
             pe->fails = 0;
+            pe->row = ++h->rows;
         }
-        if (first && pe->addrs < UINT32_MAX)
-            pe->addrs++;
+        /* the logins this address failed with since its first failure that still counts (its own count, or its
+         * place among the network's failing addresses): a good login of the same login alone clears them */
+        bool counted = e->net_row == pe->row;
+        if (!counted && (!e->fails || now - e->last_fail >= ADMIN_BACKOFF_RESET_MS)) {
+            e->fail_who = c->who;
+            e->fail_mixed = false;
+        } else if (e->fail_who != c->who) {
+            e->fail_mixed = true;
+        }
+        fail_step(&e->fails, &e->last_fail, &e->blocked_until, now);
+        if (!counted && pe->addrs < UINT32_MAX) {
+            pe->addrs++;                        /* once in a row, however often it fails or logs in between */
+            e->net_row = pe->row;
+        }
         if (pe->addrs >= ADMIN_NET_ADDRS) {
             if (now >= pe->blocked_until)
                 pe->checks = ADMIN_NET_CHECKS;  /* a new backoff of the network: its budget of checks */
@@ -1020,7 +1119,18 @@ static void hconn_request(hstate *h, hconn *c, uint64_t now)
         }
 
     } else if (kind == ADMIN_HTTP_METRICS || kind == ADMIN_HTTP_STATS) {
-        e->fails = 0;
+        /* A good login ends the address's count and takes it out of its network's failing addresses, when its
+         * failures were all of this login (a user who mistyped a password); not when it failed with another
+         * user: a login of one account does not reset the backoff of guesses at another. The network's backoff
+         * that is running stays, as does every other address's place in it. */
+        bool counted = e->net_row && e->net_row == pe->row;
+        bool pending = (e->fails && now - e->last_fail < ADMIN_BACKOFF_RESET_MS) || counted;
+        if (!pending || (!e->fail_mixed && e->fail_who == c->who)) {
+            e->fails = 0;
+            if (counted && pe->addrs)
+                pe->addrs--;
+            e->net_row = 0;
+        }
         e->last_ok = now;
         if (!(c->body = cache_get(h, kind, top, now)))
             too_many(h, &c->out, ADMIN_REFUSED_RATE);
@@ -1154,17 +1264,17 @@ static bool unix_at(int fd, const void *arg)
     int v = -1;
     socklen_t vl = sizeof v;
     size_t n = strlen(arg);
-    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &vl) != 0 || v != 1 ||
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &vl) != 0 || v == 0 ||   /* nonzero: 2 on OpenBSD */
         getsockname(fd, (struct sockaddr *)&a, &l) != 0 || a.sun_family != AF_UNIX)
         return false;
     size_t m = l - offsetof(struct sockaddr_un, sun_path);
     return strnlen(a.sun_path, m) == n && !memcmp(a.sun_path, arg, n);
 }
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
 /* bind(2) of the admin socket as the user titer switches to (titer.conf user), when that user may write the
  * socket's directory (/var/run/titer of rc.d): the socket is the user's from the start, so priv_drop has
- * nothing to hand over by name, which is not safe without O_PATH in a directory the user may change. -1 when
+ * nothing to hand over by name, which is not safe in a directory the user may change. -1 when
  * not done (no user, not root, or the user may not write the directory): the caller binds as root. */
 static int bind_as_user(const config *c, int fd, const struct sockaddr_un *a)
 {
@@ -1209,7 +1319,7 @@ static bool open_unix(const config *c, char *err, size_t errlen)
         return false;
     }
     mode_t old = umask(0177);                   /* 0600: titer's user; root passes anyway */
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
     int rc = bind_as_user(c, g_unix, &a);
     if (rc != 0)
         rc = bind(g_unix, (struct sockaddr *)&a, sizeof a);
@@ -1238,7 +1348,7 @@ static int open_listener(const struct sockaddr_storage *sa, socklen_t len, const
     if ((fd = upgrade_take(sysd_listens_at, sa)) < 0 &&      /* the previous titer's */
         ((fd = socket(sa->ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
-        bind(fd, (const struct sockaddr *)sa, len) != 0 || listen(fd, SOMAXCONN) != 0)) {
+        priv_bind(fd, (const struct sockaddr *)sa, len) != 0 || listen(fd, SOMAXCONN) != 0)) {
         snprintf(err, errlen, "%s %s: %s", who, a, strerror(errno));
         if (fd >= 0)
             close(fd);

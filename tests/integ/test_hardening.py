@@ -197,7 +197,7 @@ check("titer -t as root without 'user': a deny_page of user titer is refused, na
       r.returncode == 1 and "owned by another user than root or titer's (titer runs as root without 'user' here; a "
       "configuration for a service that runs as titer is checked as it: runuser -u titer -- titer -t, or with "
       "'user titer')" in r.stderr, (r.returncode, r.stderr))
-r = subprocess.run(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", TITER, "-t", "-c", CONF],
+r = subprocess.run(netlab.as_user(1000) + [TITER, "-t", "-c", CONF],
                    capture_output=True, text=True, timeout=10)
 check("... checked as titer, as the hint says, it is accepted", r.returncode == 0, (r.returncode, r.stderr))
 os.unlink(page)
@@ -207,7 +207,7 @@ if MORE:
     TITER = os.path.join(work, "titer-bin")
     os.chmod(TITER, 0o755)
     open(CONF, "w").write(BASE + "user other\n")
-    r = subprocess.run(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", TITER, "-t", "-c", CONF],
+    r = subprocess.run(netlab.as_user(1000) + [TITER, "-t", "-c", CONF],
                        capture_output=True, text=True, timeout=10)
     check("titer running as a user other than root cannot switch to another user",
           r.returncode == 1 and r.stderr == "titer: user other: titer runs as uid 1000 and can switch to another "
@@ -245,12 +245,12 @@ if MORE:
         ctl = os.path.join(work, "titerctl")
         if not os.path.exists(ctl):
             os.symlink(TITER, ctl)
-        r = subprocess.run(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", ctl, "-s", CTL, "stats", "0"],
+        r = subprocess.run(netlab.as_user(1000) + [ctl, "-s", CTL, "stats", "0"],
                            capture_output=True, text=True, timeout=10)
         check("titerctl as the user may use the admin socket", r.returncode == 0, (r.returncode, r.stderr))
         r = subprocess.run([ctl, "-s", CTL, "stats", "0"], capture_output=True, text=True, timeout=10)
         check("... and root too", r.returncode == 0, (r.returncode, r.stderr))
-        r = subprocess.run(["setpriv", "--reuid=1001", "--regid=1001", "--clear-groups", ctl, "-s", CTL, "stats", "0"],
+        r = subprocess.run(netlab.as_user(1001) + [ctl, "-s", CTL, "stats", "0"],
                            capture_output=True, text=True, timeout=10)
         check("... another user may not", r.returncode != 0, (r.returncode, r.stderr))
 
@@ -544,7 +544,7 @@ int bind(int fd, const struct sockaddr *a, socklen_t l)
 }
 """.replace("#include <unistd.h>", "#include <fcntl.h>\n#include <unistd.h>"))
     SWAP = os.path.join(work, "swap.so")
-    cc4 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-shared", "-fPIC", "-o", SWAP, SWAP_SRC, "-ldl"],
+    cc4 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-shared", "-fPIC", "-o", SWAP, SWAP_SRC, *(["-ldl"] if sys.platform.startswith("linux") else [])],
                          capture_output=True, text=True)
     if cc4.returncode != 0:
         skip("admin socket swapped for a link", f"no C compiler for the helper ({cc4.stderr.strip()[:80]})")

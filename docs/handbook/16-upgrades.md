@@ -20,7 +20,7 @@ A restart (`systemctl restart titer`) is none of these: it closes the listeners 
 
 **What a binary upgrade keeps and what it does not.** titer starts the binary at the path it was started from, with the same arguments, and hands it every listening socket, the admin sockets, the access log and its connection to systemd. The new process reads titer.conf and the rules; once its workers run, the old one stops accepting and exits with status 0 when its last connection has ended (or at `drain_timeout`). Both accept on the same sockets in between. A listener that stays keeps its sockets, one that is gone closes with the old process, a new one is opened by the new process. What the old process had in memory starts empty in the new one: the counters of `/metrics` and `/stats` (Prometheus' `rate()` and `increase()` take that as a counter reset), the accounting tables, rules and list entries added with `titerctl rules add` and `list add`, upstream health (checked again at once), rate-limit buckets. The connection ids are not in that list either: the new process numbers its connections from 2^24 above the last id the old one gave, so that the ids of `titerctl conns`, `titerctl kill` and the access log's `conn` keep growing across the upgrade and those of the two processes stay apart while the old one drains (more than 2^24 new connections in the old process after the handover give a warning, as ids may then repeat).
 
-**The sandbox stays.** The system call filter (`seccomp`) and the Landlock rules of the old process hold for every process it starts, the new one included, and cannot be lifted; the new process adds its own only where they are stricter ([15](15-service.md)). A filter in mode `yes` that is not the one the new binary makes (another version or build, which makes other system calls) would end the new process at the first call it does not allow, so the new process ends before it serves (`seccomp: the system call filter of the titer before the binary upgrade is not this binary's`), the old one goes on, and a restart starts the new binary; the upgrade scripts of the packages report that the new binary did not take over.
+**The sandbox stays.** On OpenBSD and FreeBSD the new process is started by titer-supervise and sets up its own pledge(2) and unveil(2) or capability mode, as at a start. On FreeBSD titer-supervise itself runs in capability mode; a small launcher, made by it before and outside capability mode, starts the binary at the path of the package each time, so the new file after `pkg upgrade`. On Linux the system call filter (`seccomp`) and the Landlock rules of the old process hold for every process it starts, the new one included, and cannot be lifted; the new process adds its own only where they are stricter ([15](15-service.md)). A directory that the old process had no rule for stays out of reach after the upgrade too: a `list` line added since the start that names a directory outside those of the start needs a restart, except below `/var/lib/titer/lists` (`/var/titer/lists` on OpenBSD), which is read beneath from the start when it is there ([12](12-host-lists.md)). A filter in mode `yes` that is not the one the new binary makes (another version or build, which makes other system calls) would end the new process at the first call it does not allow, so the new process ends before it serves (`seccomp: the system call filter of the titer before the binary upgrade is not this binary's`), the old one goes on, and a restart starts the new binary; the upgrade scripts of the packages report that the new binary did not take over.
 
 **A new process that cannot run changes nothing**: the old one logs the reason and goes on with its pid file and its admin socket (an error in the new titer.conf, a binary that is not there, a start longer than `upgrade_timeout`).
 
@@ -79,6 +79,34 @@ systemctl enable --now titer.socket titer.service
 ```
 
 The workers then share one socket from systemd (instead of one `SO_REUSEPORT` socket each), whose backlog is the socket unit's `Backlog=`. A socket that matches no `listen`, or differs from it, stops the start with the reason (`titer: socket 0.0.0.0:9443 from systemd: a tproxy listener needs a transparent socket (Transparent=yes)`); dns and quic listeners open their own sockets always. tests/integ/test_systemd.py runs the shipped units with systemd, tests/integ/test_hardening.py the socket handover with the test in systemd's role.
+
+### Updating the package by hand
+
+Each system takes a new release with its own package manager; a package upgrade on Linux hands the running titer the new binary without dropping connections (the section above); on FreeBSD `pkg upgrade` does the same: the package's post-install script runs `service titer upgrade` for each titer of the rc(8) script that runs, which waits up to 30 s for the new titer to write its pid file and says whether it took over (`titer: the new titer (pid N) serves`; otherwise the titer before goes on and `service titer restart` starts the new binary). The package has no file in `/usr/local/etc/titer`, which titer's user owns: its examples are in `/usr/local/share/examples/titer` and its samples and the blocklists' sources in `/usr/local/share/titer`, so no upgrade writes or removes anything there as root; the first upgrade from a package of the former layout holds the directory as root's while pkg(8) removes that package's files from it, and is refused when `examples` or `blocklists` there is not a directory of root's own. The steps of titer's user in the rc(8) script and the package scripts run through `titer system run-as`, away from the administrator's terminal and environment (docs/INSTALL.md, FreeBSD). On OpenBSD `pkg_add -u` does the same: the last line of the package's packing list runs `/etc/rc.d/titer upgrade` (an action of the script, not of rcctl(8)) for each rc.d script of titer, with the same 30 s wait and the same messages (`rcctl restart titer` starts the new binary when it did not take over); after a package made before 18 December 2026, `titerctl upgrade` does it by hand. Both go through titer-supervise, which starts the new binary there, since titer under pledge(2) or in capability mode starts no program. The configuration in /etc/titer is kept by every package manager (changed files are not replaced), and a copy made first serves for the undo:
+
+```sh
+tar czf /var/backups/titer-etc-$(date +%Y%m%d-%H%M%S).tgz -C / etc/titer
+```
+
+| System | From | Command |
+|---|---|---|
+| Debian, Ubuntu | files of the release | `apt install ./titer_VERSION_ARCH.deb` (and `./titer-doc_VERSION_all.deb`) |
+| Fedora, RHEL | files of the release | `dnf upgrade ./titer-VERSION-1.fcN.ARCH.rpm` |
+| Fedora, RHEL | COPR | `dnf upgrade --refresh titer` |
+| Alpine | files of the release | `apk add --allow-untrusted ./titer-VERSION-r0.ARCH.apk ./titer-openrc-VERSION-r0.ARCH.apk` |
+| OpenWrt 24.10 | the feed (docs/INSTALL.md "OpenWrt") | `opkg update && opkg upgrade titer` |
+| OpenWrt 25.12 | the feed | `apk update && apk upgrade titer` |
+
+The files of a release are checked before the upgrade (docs/INSTALL.md "Getting the packages": the signature of `SHA256SUMS`, then `sha256sum -c --ignore-missing SHA256SUMS`).
+
+After the upgrade, on every system, the build line shows the new release revision, the same text whatever the package format (titer(8) `-V`):
+
+```
+$ titer -V | grep build
+build: 1.0.0-56, commit 0e020f6a
+```
+
+`titerctl status` has the same line, and `titer_build_info{revision="56"}` changes in Prometheus. The service is checked with `systemctl is-active titer`, `rc-service titer status` (Alpine) or `/etc/init.d/titer status` (OpenWrt).
 
 ## Client side
 
@@ -276,7 +304,7 @@ titer[error]: upgrade: the new titer was not ready within 60000 ms and was stopp
 | Metric | Shows |
 |---|---|
 | `titer_uptime_seconds` | starts at 0 in the new process: `resets(titer_uptime_seconds[1h])` counts upgrades and restarts |
-| `titer_build_info{version}` | the version of the process that answers the scrape: the new one after an upgrade |
+| `titer_build_info{version,commit,package,revision}` | the version, commit, package and revision of the process that answers the scrape: the new ones after an upgrade, also when only the package revision changed |
 | `titer_connections_active` | of the process that answers: the old one's connections are not in it while it drains |
 | `titer_connections_ended_total{result="drained"}` | connections closed at a drain's deadline |
 
@@ -311,6 +339,8 @@ titer: once the cause is fixed, systemctl restart titer.service starts the new b
 ```
 
 A restart prints one line (`titer: titer.service was started from other unit files (or before their record): restarted, systemd applies a unit's sandbox only at a start`). Both outputs are from packaging/test-unit-restart.sh (Debian 13, systemd 257.13, dpkg; the deb of this tree and variants of it made by `dpkg-deb`). On RPM systems the scripts run from the package being replaced (`%postun`), so the rule holds for upgrades from a version that has it; the upgrade to that version itself is a binary upgrade, and a unit change it brings takes effect at `systemctl restart titer`. Under OpenRC the post-upgrade script always runs `rc-service titer upgrade`: a changed /etc/init.d/titer (its `capabilities`, `command_user`) takes effect at `rc-service titer restart`. OpenWrt restarts titer at every upgrade.
+
+**Unit files loaded first.** The scripts of the packages load the unit files the package installed or changed (`systemctl daemon-reload`, only under a running systemd) before they start, restart or compare a unit: the deb's postinst right after debhelper's section, that of titer-monitoring before its `try-restart` of Prometheus and Grafana; the rpm's `systemctl enable`, `%posttrans` and `%postun` reload before a start, and systemd's file trigger after the transaction. Earlier packages restarted a running Prometheus of titer-monitoring from the definition loaded before the upgrade, which then kept `NeedDaemonReload=yes`, and printed `The unit file, source configuration file or drop-ins of titer-prometheus.service changed on disk`; now `systemctl show -p NeedDaemonReload UNIT` says `no` after every installation, upgrade and removal. OpenRC and OpenWrt's procd read the service script at each call and keep no unit definitions; the same holds for the rc.d scripts of OpenBSD and FreeBSD.
 
 | How titer runs | Upgrade | Rollback |
 |---|---|---|

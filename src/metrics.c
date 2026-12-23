@@ -165,8 +165,9 @@ void metrics_prometheus(sbuf *b)
     events_stats_t e;
     proxy_get_stats(&s);
     events_stats(&e);
-    prom_head(b, "titer_build_info", "gauge", "Version of titer.");
-    sbuf_printf(b, "titer_build_info{version=\"%s\"} 1\n", TITER_VERSION);
+    prom_head(b, "titer_build_info", "gauge", "Version of titer, the commit, the package and its release revision.");
+    sbuf_printf(b, "titer_build_info{version=\"%s\",commit=\"%s\",package=\"%s\",revision=\"%d\"} 1\n", TITER_VERSION,
+                titer_build_commit, titer_build_package, titer_build_revision());
     prom_head(b, "titer_uptime_seconds", "gauge", "Seconds since titer started.");
     sbuf_printf(b, "titer_uptime_seconds %llu\n", (unsigned long long)uptime());
     prom_head(b, "titer_connections_accepted_total", "counter", "Connections accepted.");
@@ -189,6 +190,18 @@ void metrics_prometheus(sbuf *b)
     static const char *const ea[EA_N] = { "page", "alert", "reply" };
     for (int i = 0; i < EA_N; i++)
         sbuf_printf(b, "titer_error_answers_total{answer=\"%s\"} %llu\n", ea[i], (unsigned long long)s.error_answer[i]);
+    prom_head(b, "titer_internal_pages_total", "counter",
+              "Answers of the router's own hosts by page and scheme, before any rule.");
+    for (int i = 0; i < PG_N; i++)
+        for (int t = 0; t < 2; t++)
+            sbuf_printf(b, "titer_internal_pages_total{page=\"%s\",scheme=\"%s\"} %llu\n", PAGES_NAME[i],
+                        t ? "https" : "http", (unsigned long long)s.ipages[i][t]);
+    prom_head(b, "titer_internal_page_failures_total", "counter",
+              "The router's own hosts asked for over TLS without a session of titer's: the alert unrecognized_name.");
+    static const char *const ipf[DPF_N] = { "unable", "limit", "refused", "timeout", "failed" };
+    for (int i = 0; i < DPF_N; i++)
+        sbuf_printf(b, "titer_internal_page_failures_total{reason=\"%s\"} %llu\n", ipf[i],
+                    (unsigned long long)s.ipage_fail[i]);
     prom_head(b, "titer_connections_refused_total", "counter", "Connections refused before any rule.");
     sbuf_printf(b, "titer_connections_refused_total{reason=\"limit\"} %llu\ntiter_connections_refused_total{reason=\"loop\"} %llu\n",
                 (unsigned long long)s.refused_limit, (unsigned long long)s.refused_loop);
@@ -303,8 +316,8 @@ void metrics_json(sbuf *b, size_t top)
     events_stats_t e;
     proxy_get_stats(&s);
     events_stats(&e);
-    sbuf_printf(b, "{\"version\":\"%s\",\"uptime\":%llu,\"rules\":%zu", TITER_VERSION, (unsigned long long)uptime(),
-                rule_count());
+    sbuf_printf(b, "{\"version\":\"%s\",\"commit\":\"%s\",\"package\":\"%s\",\"revision\":%d,\"uptime\":%llu,\"rules\":%zu",
+                TITER_VERSION, titer_build_commit, titer_build_package, titer_build_revision(), (unsigned long long)uptime(), rule_count());
     const char *roles[PROXY_ROLES];
     size_t nr;
     proxy_roles(roles, &nr);

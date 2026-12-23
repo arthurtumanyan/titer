@@ -9,6 +9,10 @@ void hostset_free(hostset *s) { (void)s; }
 bool hostset_match(const hostset *s, const char *host) { (void)s; (void)host; return false; }
 bool hostset_finish(hostset *s) { (void)s; return true; }
 size_t hostset_count(const hostset *s) { (void)s; return 0; }
+size_t hostset_exceptions(const hostset *s) { (void)s; return 0; }
+uint64_t hostset_digest(const hostset *s) { (void)s; return 0; }
+size_t hostset_longest_run(const hostset *s) { (void)s; return 0; }
+void hostset_set_key(const uint8_t key[16]) { (void)key; }
 bool hostset_add_text(hostset *s, const char *text, enum hs_format fmt, hs_stats *st)
 {
     (void)s; (void)text; (void)fmt; (void)st;

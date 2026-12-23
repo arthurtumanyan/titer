@@ -16,6 +16,10 @@
 
 #include "feature.h"
 #include "landlock.h"
+#if defined(__OpenBSD__) && FEAT_quic
+#include "opener.h"
+#endif
+#include "capsicum.h"
 #include "log.h"
 #include "upgrade.h"
 
@@ -108,11 +112,32 @@ static const char *const name_files[] = { "/etc/resolv.conf", "/etc/hosts", "/et
                                           "/etc/gai.conf", NULL };
 const char *const *landlock_name_files = name_files;
 
+size_t landlock_lists_dirs(char out[2][CFG_PATH_MAX])
+{
+    char cand[2][CFG_PATH_MAX];
+    size_t nc = 0, n = 0;
+    const char *sd = getenv("STATE_DIRECTORY");    /* systemd's StateDirectory=: the first one */
+    size_t sl = sd ? strcspn(sd, ":") : 0;
+    if (sd && sd[0] == '/' && sl + 7 < sizeof cand[0])
+        snprintf(cand[nc++], sizeof cand[0], "%.*s/lists", (int)sl, sd);
+    snprintf(cand[nc++], sizeof cand[0], "%s", TITER_LISTS_DIR);
+    for (size_t i = 0; i < nc; i++) {
+        char real[PATH_MAX];
+        struct stat st;
+        if (!realpath(cand[i], real) || stat(real, &st) != 0 || !S_ISDIR(st.st_mode) || strlen(real) >= CFG_PATH_MAX)
+            continue;
+        if (n == 1 && !strcmp(out[0], real))
+            continue;
+        snprintf(out[n++], CFG_PATH_MAX, "%s", real);
+    }
+    return n;
+}
+
 size_t landlock_rules(const config *c, const char *conf_path, const char *exe, ll_rule *out, size_t max)
 {
     uint64_t lib = exe[0] ? LL_R | LL_EXECUTE : LL_R;   /* an upgrade starts titer, its loader and libraries */
     size_t n = 0;
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
     /* titer as root (keep_client_ip: SO_BINDANY; or no user): the files of /etc that name resolution, the time zone
      * and the user and group databases read, not the directory (master.passwd, spwd.db, the private keys) */
     static const char *const etc_root[] = { "/etc/resolv.conf", "/etc/hosts", "/etc/services", "/etc/protocols",
@@ -133,7 +158,22 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
                 k = n;                              /* that directory has its rule already */
         n = k;
     }
+#ifdef __FreeBSD__
+    /* not /usr itself: the ports keep their configuration and keys in /usr/local/etc, which a titer that runs as
+     * root would read through the sandbox helper; libraries, time zones, the trust stores (/usr/share/certs,
+     * /usr/local/share/certs, which /etc/ssl/cert.pem leads to) and the panel */
+    static const char *const usr[] = { "/usr/lib", "/usr/local/lib", "/usr/share", "/usr/local/share", NULL };
+    for (const char *const *u = usr; *u; u++)
+        n = add(out, n, max, *u, lib, false);
+#else
     n = add(out, n, max, "/usr", lib, false);       /* libraries that name resolution loads; time zones */
+#endif
+#ifdef TITER_EXAMPLES_DIR
+    n = add(out, n, max, TITER_EXAMPLES_DIR, LL_R, false);  /* the example catalog, built in */
+#endif
+#ifdef TITER_BL_SOURCES
+    n = add(out, n, max, TITER_BL_SOURCES, LL_R, true);     /* the blocklists' sources file, built in: its directory */
+#endif
 #ifdef __linux__
     n = add(out, n, max, "/lib", lib, false);
     n = add(out, n, max, "/lib64", lib, false);
@@ -155,21 +195,35 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
         n = add_read(out, n, max, c->rule_files[i]);
     for (uint32_t i = 0; i < c->n_lists; i++)
         n = add_read(out, n, max, c->lists[i].path);
+    /* the lists directory of the state directory, read beneath: a category directory made there after the start
+     * (titer-fetch-lists) and named by a list line later is read by a reload, without a restart */
+    char ldirs[2][CFG_PATH_MAX];
+    for (size_t i = 0, k = landlock_lists_dirs(ldirs); i < k; i++)
+        n = add(out, n, max, ldirs[i], LL_R, false);
     n = add_read(out, n, max, c->proxy_users);
     n = add_read(out, n, max, c->proxy_user_features);
     n = add_read(out, n, max, c->admin_users);
     n = add_read(out, n, max, c->deny_page);
     n = add_read(out, n, max, c->error_page);
+    n = add_read(out, n, max, c->auth_page);
+    n = add_read(out, n, max, c->limit_page);
     n = add_read(out, n, max, c->client_key);
     for (uint32_t i = 0; i < c->n_pwfiles; i++)     /* password_file= of the redis URLs: read again by every reload */
         n = add_read(out, n, max, c->pwfiles[i]);
     /* reopened after a rotation: maybe a new file; a reload may name one in a new directory beneath */
     if (strcmp(c->access_log, "syslog"))
         n = add(out, n, max, c->access_log, LL_WRITE_FILE | LL_MAKE_REG | LL_MAKE_DIR, true);
-#ifdef __OpenBSD__
-    /* the unix sockets titer sends to: connect(2) and sendto(2) need "w" on the socket under unveil (Landlock does
-     * not restrict them) */
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
+    /* the unix sockets titer sends to: connect(2) and sendto(2) need "w" on the socket under unveil and the sandbox
+     * helper of FreeBSD (Landlock does not restrict them) */
     n = add(out, n, max, c->classifier, LL_WRITE_FILE, false);
+#if defined(__OpenBSD__) && FEAT_quic
+    for (uint32_t i = 0; i < c->n_listeners; i++)       /* titer-opener's socket (src/opener.c), once */
+        if (c->listeners[i].mode == LM_QUIC) {
+            n = add(out, n, max, OPENER_SOCK, LL_WRITE_FILE, false);
+            break;
+        }
+#endif
     for (uint32_t i = 0; i < c->n_events; i++)
         if (!strncmp(c->events[i], "unix:", 5))
             n = add(out, n, max, c->events[i] + 5, LL_WRITE_FILE, false);
@@ -179,6 +233,23 @@ size_t landlock_rules(const config *c, const char *conf_path, const char *exe, l
     /* removed at the stop; the new titer of an upgrade that names another one creates it */
     n = add(out, n, max, c->admin_unix, LL_REMOVE_FILE | LL_MAKE_SOCK, true);
     return n;
+}
+
+void landlock_inherit(ll_rule *r, size_t n)
+{
+    /* in place: the rights a rule takes come from the directories above it, which are above every path below it as
+     * well, so that a rule's rights grown here give a path below it nothing its own walk would not (no array of n,
+     * which -Wvla refuses) */
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < n; j++) {
+            size_t l = strlen(r[j].path);
+            while (l > 1 && r[j].path[l - 1] == '/')
+                l--;
+            if (j != i && l && !strncmp(r[i].path, r[j].path, l) &&
+                (r[i].path[l] == '/' || (l == 1 && r[j].path[0] == '/' && r[i].path[1])))
+                r[i].access |= r[j].access;
+        }
+    }
 }
 
 size_t landlock_merge(ll_rule *r, size_t n)
@@ -204,9 +275,9 @@ size_t landlock_merge(ll_rule *r, size_t n)
 static int restrict_self(const config *c, const char *conf_path, int abi, size_t *rules, char *err, size_t errlen)
 {
     struct ll_ruleset_attr attr = { .fs = landlock_handled(abi), .scoped = landlock_scoped(abi) };
-    /* +1 port range, +1 deny_page, +1 error_page; every file read again (one per rules file and list) may add
+    /* +2 the lists directories of the state directory, +1 port range, +1 deny_page, +1 error_page, +1 auth_page, +1 limit_page; every file read again (one per rules file and list) may add
      * the directory a link leads to */
-    ll_rule r[46 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 2 * CFG_MAX_PWFILES] = { 0 };
+    ll_rule r[52 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 2 * CFG_MAX_PWFILES] = { 0 };
     size_t n = landlock_rules(c, conf_path, upgrade_exe(), r, sizeof r / sizeof r[0]);
     int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof attr, 0), e;
     if (rs < 0) {
@@ -271,24 +342,43 @@ static bool perms_refuse(const char *path, size_t len)
     return stat(p, &st) == 0 && mode_refuses(&st, S_ISDIR(st.st_mode) ? 5 : 4);
 }
 
-/* A "PATH: Permission denied" of a reload or start under Landlock gets the hint that the path lies outside the
- * rules, unless the permissions of the path explain it (a rules file only root may read). */
+/* A "PATH: Permission denied" of a reload or start under Landlock (or the rules of the sandbox helper on FreeBSD)
+ * gets the hint that the path lies outside the rules, unless the permissions of the path explain it (a rules file
+ * only root may read). unveil(2) answers ENOENT outside its paths: on OpenBSD a "PATH: No such file or directory"
+ * gets the hint when PATH is there as a symbolic link (its target is what is outside). */
 void landlock_explain(char *err, size_t errlen)
 {
     size_t n = strlen(err);
     const char *d = getenv("TITER_LANDLOCK") ? strstr(err, strerror(EACCES)) : NULL;
+#ifdef __OpenBSD__
+    bool link_out = false;
+    if (!d && getenv("TITER_LANDLOCK") && (d = strstr(err, strerror(ENOENT))))
+        link_out = true;
+#endif
     if (!d || n >= errlen)
         return;
     const char *end = d >= err + 2 && d[-2] == ':' && d[-1] == ' ' ? d - 2 : NULL, *start = end;
     while (start && start > err && start[-1] != ' ')
         start--;
+#ifdef __OpenBSD__
+    if (link_out) {
+        char p[PATH_MAX];
+        struct stat st;
+        if (!end || (size_t)(end - start) >= sizeof p)
+            return;
+        memcpy(p, start, (size_t)(end - start));
+        p[end - start] = '\0';
+        if (lstat(p, &st) != 0 || !S_ISLNK(st.st_mode))
+            return;
+    }
+#endif
     if (end && perms_refuse(start, (size_t)(end - start)))
         return;
     snprintf(err + n, errlen - n, " (titer.conf(5) landlock: outside the file system rules; "
              "a directory new since the start needs a restart)");
 }
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
 /* The same rules as unveil(2) permissions: reading, writing (truncating), creating or removing, executing. */
 static void unveil_perms(uint64_t a, char out[5])
 {
@@ -303,18 +393,21 @@ static void unveil_perms(uint64_t a, char out[5])
         out[k++] = 'x';
     out[k] = '\0';
 }
+#endif
 
+#ifdef __OpenBSD__
 /* unveil(2) of every path of landlock_rules, then locked: titer sees nothing else of the file system. A path
  * whose directory does not exist, or that titer's user may not reach (EACCES, EPERM: a directory of another
  * user), is left out: nothing to allow, as under Landlock. */
 static bool unveil_all(const config *c, const char *conf_path, char *err, size_t errlen)
 {
     /* as many as restrict_self's, and the unix sockets and the files of /etc of root */
-    static ll_rule r[50 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 3 * CFG_MAX_MSGLOG + 2 * CFG_MAX_PWFILES +
-                     CFG_MAX_EVENTS + 1 + 8];
+    /* +1 the upgrade helper's socket */
+    static ll_rule r[57 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 2 * CFG_MAX_PWFILES + CFG_MAX_EVENTS + 1 + 8];
     memset(r, 0, sizeof r);
     size_t n = landlock_rules(c, conf_path, "", r, sizeof r / sizeof r[0]), done = 0;
     n = landlock_merge(r, n);                   /* one unveil per path: a second call replaces the first */
+    landlock_inherit(r, n);                     /* the rights of the directories above, as Landlock grants them */
     for (size_t i = 0; i < n; i++) {
         char perms[5];
         unveil_perms(r[i].access, perms);
@@ -338,6 +431,31 @@ static bool unveil_all(const config *c, const char *conf_path, char *err, size_t
 }
 #endif
 
+#ifdef __FreeBSD__
+/* The rules of unveil_all for the sandbox helper (src/capsicum.c): in capability mode titer reaches a path only
+ * through it; without capability mode (seccomp no or log) nothing holds titer to them. */
+static bool helper_rules(const config *c, const char *conf_path)
+{
+    if (c->seccomp != SC_YES) {
+        log_warn("landlock: on FreeBSD the file rules are kept by capability mode (seccomp yes); with seccomp %s "
+                 "titer runs without file system rules", c->seccomp == SC_NO ? "no" : "log");
+        return true;
+    }
+    /* +1 the upgrade helper's socket */
+    static ll_rule r[57 + 4 * CFG_MAX_RULE_FILES + 3 * CFG_MAX_LISTS + 2 * CFG_MAX_PWFILES + CFG_MAX_EVENTS + 1 + 8];
+    memset(r, 0, sizeof r);
+    size_t n = landlock_merge(r, landlock_rules(c, conf_path, "", r, sizeof r / sizeof r[0])), done = 0;
+    for (size_t i = 0; i < n; i++) {
+        char perms[5];
+        unveil_perms(r[i].access, perms);
+        done += perms[0] && capsicum_allow(r[i].path, perms);
+    }
+    capsicum_allow("", "");                         /* no rule at all is still the rules: nothing allowed */
+    log_info("landlock: file system access restricted to %zu paths (capability mode, the sandbox helper)", done);
+    return true;
+}
+#endif
+
 bool landlock_apply(bool on, const config *c, const char *conf_path, bool inherited, char *err, size_t errlen)
 {
     if (!inherited)
@@ -349,6 +467,10 @@ bool landlock_apply(bool on, const config *c, const char *conf_path, bool inheri
     }
 #ifdef __OpenBSD__
     return unveil_all(c, conf_path, err, errlen);
+#elif defined(__FreeBSD__)
+    (void)err;
+    (void)errlen;
+    return helper_rules(c, conf_path);
 #elif defined(__NR_landlock_create_ruleset)
     int abi = (int)syscall(__NR_landlock_create_ruleset, NULL, 0, LL_CREATE_RULESET_VERSION);
     if (!landlock_handled(abi)) {

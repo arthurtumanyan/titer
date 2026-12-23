@@ -18,7 +18,7 @@ bad() { printf 'FAIL %s\n' "$1"; }
 check() { name=$1; shift; if "$@" > /tmp/check.out 2>&1; then ok "$name"; else bad "$name"; sed 's/^/    /' /tmp/check.out | head -10; fi; }
 wait_for() { n=$1; shift; i=0; until "$@" > /dev/null 2>&1; do i=$((i + 1)); [ $i -lt "$n" ] || return 1; sleep 0.1; done; }
 fwd() { cat /proc/sys/net/ipv4/ip_forward; }
-J=/var/lib/titer/changes.json
+J=/var/lib/titer-system/changes.json
 
 if command -v dpkg > /dev/null 2>&1 && ls /out/titer_*.deb > /dev/null 2>&1; then
     kind=deb

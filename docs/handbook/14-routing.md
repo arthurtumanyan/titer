@@ -10,8 +10,8 @@ titer knows the name a connection is for before it connects, so a rule can choos
 
 | Action | Effect | Needs |
 |---|---|---|
-| `mark N` | a firewall mark on the connection to the destination; an `ip rule fwmark` sends it through another routing table | `CAP_NET_ADMIN` |
-| `dev IFNAME` | the connection bound to an interface (a VPN, a second uplink) | a route over that interface, `CAP_NET_RAW` |
+| `mark N` | a firewall mark on the connection to the destination; an `ip rule fwmark` sends it through another routing table (FreeBSD: N is the routing table itself, a FIB below `net.fibs`, docs/INSTALL.md "FreeBSD"; OpenBSD: N is the routing table, SO_RTABLE, a table that exists) | `CAP_NET_ADMIN` (FreeBSD, OpenBSD: none) |
+| `dev IFNAME` | the connection bound to an interface (a VPN, a second uplink); FreeBSD: the routing table (FIB) of the interface, OpenBSD: the routing table of the interface's rdomain, whose route to the destination must leave through it, docs/INSTALL.md "FreeBSD" and "OpenBSD" | a route over that interface, `CAP_NET_RAW` (FreeBSD, OpenBSD: none) |
 | `bind IP` | the connection made from this local address (an `ip rule from` routes it) | the address on this host |
 | `bind classifier` | the address a classifier service names for the host | `classifier` in titer.conf |
 | `upstream A,B,... lb rr\|weighted\|hash\|leastconn` | the connection sent to one of several servers instead of its destination | |
@@ -202,7 +202,7 @@ listener public host legacy.example   => 5
 listener public host other.example    => 6
 ```
 
-Upstreams that are down are skipped; when every one left is down they are tried anyway. A connection whose attempt fails (refused, unreachable, `connect_timeout`) moves on to the next upstream before any of the client's data is sent, so the client does not notice. Up and down state is kept per upstream address (upstream state: 4096 addresses) and shared by every rule that names it; health checks: 256 at a time, so a large fleet is checked in rounds. A name as upstream is resolved for every connection and has no up or down state; upstreams reached through `via` have none either (the proxy in between may reach what titer cannot).
+Upstreams that are down are skipped; when every one left is down they are tried anyway. A connection whose attempt fails (refused, unreachable, `connect_timeout`) moves on to the next upstream before any of the client's data is sent, so the client does not notice. When no upstream of the rule can be reached, the connection ends (`connect-failed`): it never falls back to the destination's own addresses, which the rule did not send it to. Up and down state is kept per upstream address (upstream state: 4096 addresses) and shared by every rule that names it; health checks: 256 at a time, so a large fleet is checked in rounds. A name as upstream is resolved for every connection and has no up or down state; upstreams reached through `via` have none either (the proxy in between may reach what titer cannot).
 
 **Bandwidth.** `ratelimit RATE` limits each direction to RATE (`10mbit`, `500kbit`, `2MB`; `MB` is 2^20 bytes): `per conn` (the default) each connection, `per client` all connections of one client address that match the rule together, `per rule` all connections of the rule together. A connection may run 0.1 s ahead (at least 16 KiB), so short transfers are not slowed; over longer times the rate is exact. A guest network, each guest at 10 Mbit/s and all guests together at 2 Mbit/s to a backup service, and each connection of a lab network at 1 MB/s:
 
@@ -330,11 +330,13 @@ An alert for a server that stays down: `min_over_time(titer_backend_up[5m]) == 0
 |---|---|---|
 | `connect-failed` for every connection of a `mark` rule | titer lacks `CAP_NET_ADMIN` | the capability in a drop-in (chapter 15); `titer -t` names it too |
 | `connect-failed` for a `dev` rule | no route over the interface, or no `CAP_NET_RAW` | a route over it (as the default route with metric 1000 above), the capability |
+| `connect-failed` for a `dev` rule on FreeBSD, titer's log says `dev: ...` | the interface is missing or down, has no address of the destination's family, or the routing table (FIB) of the interface has no route to the destination or one through another interface | `ifconfig IFNAME fib N` and a route over the interface in that table (`route -F N add ...`), or `mark` for a table without `dev` |
 | a `mark` rule leaves by uplink 1 | no `ip rule fwmark` for the mark, or the table has no route | `ip rule show`, `ip route show table 2` |
 | a `bind` rule leaves by uplink 1 | no `ip rule from ADDRESS` | the rule `ip rule add from 100.64.0.2 lookup 2` |
 | `bind classifier` takes the default route for every name | the service does not answer within `classifier_timeout`, is not running, or its socket lay in /run/titer (removed with every stop of titer) | `ls -l /run/titer-classifier/classifier.sock`; `printf 'GET /cc HTTP/1.0\r\nHost: www.netflix.com\r\n\r\n' \| socat - UNIX-CONNECT:/run/titer-classifier/classifier.sock` |
 | a classifier change takes minutes | answers are kept for `classifier_ttl` | a shorter `classifier_ttl`, or `titerctl upgrade` |
 | one upstream gets no connections | it is down (`titer_backend_up` 0), or a `hash` that maps no client to it | the server; `log_level debug` shows why the checks fail |
+| a CONNECT to a name ends with `connect-failed` although the name's own addresses answer | its rule has an `upstream` (or `via`) and none of them could be reached: titer never connects to the name's addresses directly instead | the upstreams; `titer_backend_up` |
 | an upstream is never marked down | it is given as a name, through `via`, or beyond 4096 addresses | an address in the list |
 | a rate limit seems not to apply to short transfers | 0.1 s of traffic (at least 16 KiB) may go ahead | nothing: over a longer time the rate is exact |
 

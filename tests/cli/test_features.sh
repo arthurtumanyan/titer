@@ -15,7 +15,7 @@ tmp=$(mktemp -d "${TITER_TEST_TMP:-/tmp}/titer-feat.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 ok()  { pass=$((pass + 1)); }
-bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; [ -n "$TITER_FAIL_FAST" ] && exit 1; }
+bad() { fail=$((fail + 1)); printf 'FAIL: %s\n' "$*"; [ -n "${TITER_FAIL_FAST:-}" ] && exit 1; }
 
 want=$(echo $2 | tr ' ' '\n' | sort | paste -sd' ' -)
 got=$("$T" -V | sed -n 's/^features: //p' | tr ' ' '\n' | sort | paste -sd' ' -)
@@ -39,6 +39,7 @@ cases=(
   "upgrade|upgrade_timeout 30s|* -> allow"
   "dns|dns_upstream 10.0.0.53|* -> allow"
   "firewall|forwarding ipv4|* -> allow"
+  "pages|pages_host pages.example.internal|* -> allow"
 )
 echo "u:p" > "$tmp/users"
 for c in "${cases[@]}"; do

@@ -18,7 +18,7 @@ Wants=titer-system@%i.service
 Type=notify
 ExecStartPre=/usr/sbin/titer -t -c /etc/titer/%i.conf
 # the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
-# CHANGES"), made as root ("+") and recorded in /var/lib/titer/changes.json; taken back by titer-system@%i.service
+# CHANGES"), made as root ("+") and recorded in /var/lib/titer-system/changes.json; taken back by titer-system@%i.service
 ExecStartPre=+/usr/sbin/titer system apply -c /etc/titer/%i.conf
 ExecStart=/usr/sbin/titer -c /etc/titer/%i.conf
 # the unit files this start was made from (FragmentPath and DropInPaths, hashed, with the invocation), in

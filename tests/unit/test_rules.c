@@ -10,8 +10,27 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <time.h>
+/* FreeBSD: mark is the routing table (FIB) of a connection, checked against net.fibs when the rules are read (2 on
+ * the test hosts), and dev is not combined with mark there; OpenBSD: mark and dev both choose the routing table as
+ * well, and a rule takes one of them */
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
+#define A_ACT "bind 203.0.113.7 dev wg0 log"
+#define A_HAS_MARK false
+#define A_MARK 0u
+#define MARK_SMALL "mark 0x1"
+#define MARK_UDP "mark 1"
+#else
+#define A_ACT "bind 203.0.113.7 dev wg0 mark 0x10 log"
+#define A_HAS_MARK true
+#define A_MARK 16u
+#define MARK_SMALL "mark 0x2"
+#define MARK_UDP "mark 7"
+#endif
 #include "t.h"
 #include "rules.h"
 #include "util.h"
@@ -303,6 +322,31 @@ static void dst_condition(void)
     }
     rules_free(rs);
 
+    rs = R("listener lanquic proto udp udp_port 443 -> deny\n* -> allow\n");
+    CHECK(rs != NULL);
+    if (rs) {
+        f = F("x.com");
+        f.listener = "lanquic";
+        f.proto = P_UDP;
+        CHECK_EQ(line_of(rs, &f), 2);
+        f.udp_port = 443;
+        CHECK_EQ(line_of(rs, &f), 1);
+        f.proto = P_QUIC;
+        CHECK_EQ(line_of(rs, &f), 2);
+        f.proto = P_UDP;
+        f.udp_port = 32100;
+        CHECK_EQ(line_of(rs, &f), 2);
+        rules_free(rs);
+    }
+    BAD("proto udp udp_port 0 -> deny", "udp_port");
+    BAD("proto udp udp_port 65536 -> deny", "udp_port");
+    BAD("proto tcp udp_port 443 -> deny", "proto");
+    BAD("udp_port 443 -> deny", "proto udp");
+    /* the free build took these, so that a QUIC flow was matched as well or the rule matched nothing */
+    BAD("proto quic udp_port 443 -> deny", "proto udp");
+    BAD("proto udp,quic udp_port 443 -> deny", "proto udp");
+    BAD("proto tls udp_port 443 -> deny", "proto udp");
+    BAD("proto http udp_port 443 -> deny", "proto udp");
     BAD("dst -> deny", "needs");
     BAD("dst 10.0.0.1/8 -> deny", "dst '10.0.0.1/8' is not an address or network");
     BAD("dst example.com -> deny", "is not an address or network");
@@ -367,7 +411,7 @@ static void actions(void)
 {
     /* proves: F-RULE-ACTIONS */
     ruleset *rs = R(
-        "host a.com -> bind 203.0.113.7 dev wg0 mark 0x10 log\n"
+        "host a.com -> " A_ACT "\n"
         "host b.com -> upstream 10.0.0.5:443@3,[2001:db8::1]:8443@1,backend.local:443 lb weighted proxy_protocol v2\n"
         "host c.com -> via socks5://127.0.0.1:1080 ratelimit 10mbit per client\n"
         "host d.com -> via http://proxy.corp:3910 ratelimit 64KB\n"
@@ -380,7 +424,7 @@ static void actions(void)
     conn_facts f = F("a.com");
     const rule_t *r = rules_match(rs, &f);
     CHECK(r && r->verdict == V_ALLOW && r->has_bind && r->bind->ss_family == AF_INET);
-    CHECK(r && !strcmp(r->dev, "wg0") && r->has_mark && r->mark == 16 && r->log);
+    CHECK(r && !strcmp(r->dev, "wg0") && r->has_mark == A_HAS_MARK && r->mark == A_MARK && r->log);
     f.host = "b.com"; r = rules_match(rs, &f);
     CHECK(r && r->n_upstreams == 3 && r->lb == LB_WEIGHTED && r->proxy_protocol == 2);
     CHECK(r && !strcmp(r->upstreams[0].host, "10.0.0.5") && r->upstreams[0].port == 443 && r->upstreams[0].weight == 3);
@@ -727,7 +771,7 @@ static void hostlists(void)
         /* proves: F-CLASSIFIER */
         rule_t cr = { 0 };
         char act[256];
-        CHECK(rule_parse_line("host a.example -> bind classifier mark 0x2", &cr, err, sizeof err));
+        CHECK(rule_parse_line("host a.example -> bind classifier " MARK_SMALL, &cr, err, sizeof err));
         CHECK(cr.bind_classifier && !cr.has_bind && !cr.bind);
         rule_describe_actions(&cr, act, sizeof act);
         CHECK(strstr(act, "bind classifier") != NULL);
@@ -861,7 +905,7 @@ static void describe_and_origin(void)
     ruleset *rs = rules_new();
     CHECK(rs != NULL);
     CHECK(rules_add_text(rs, "* -> allow\n", "first.rules", err, sizeof err));
-    CHECK(rules_add_text(rs, "\n# c\nhost a.com -> bind 203.0.113.7 dev wg0 mark 0x10 log\n"
+    CHECK(rules_add_text(rs, "\n# c\nhost a.com -> " A_ACT "\n"
                              "host b.com -> upstream 10.0.0.5:443@3,[2001:db8::1]:8443@1 lb weighted proxy_protocol v2\n"
                              "host c.com -> via socks5://127.0.0.1:1080 ratelimit 10mbit per client\n"
                              "host d.com -> deny reset log\n"
@@ -874,7 +918,7 @@ static void describe_and_origin(void)
                              "host k.com -> ratelimit 8bit\n", "second.rules", err, sizeof err));
     CHECK(rules_finish(rs, err, sizeof err));
     const struct { const char *host; const char *desc; const char *origin; uint32_t pos; } W[] = {
-        { "a.com", "bind 203.0.113.7 dev wg0 mark 0x10 log", "second.rules:3", 2 },
+        { "a.com", A_ACT, "second.rules:3", 2 },
         { "b.com", "upstream 10.0.0.5:443@3,[2001:db8::1]:8443@1 lb weighted proxy_protocol v2", "second.rules:4", 3 },
         { "c.com", "via socks5://127.0.0.1:1080 ratelimit 1250000B per client", "second.rules:5", 4 },
         { "d.com", "deny reset log", "second.rules:6", 5 },
@@ -904,7 +948,7 @@ static void describe_and_origin(void)
     /* same rules without the catch-all: each host reaches its own rule */
     rs = rules_new();
     CHECK(rules_add_text(rs, "\n", "first.rules", err, sizeof err));
-    CHECK(rules_add_text(rs, "\n# c\nhost a.com -> bind 203.0.113.7 dev wg0 mark 0x10 log\n"
+    CHECK(rules_add_text(rs, "\n# c\nhost a.com -> " A_ACT "\n"
                              "host b.com -> upstream 10.0.0.5:443@3,[2001:db8::1]:8443@1 lb weighted proxy_protocol v2\n"
                              "host c.com -> via socks5://127.0.0.1:1080 ratelimit 10mbit per client\n"
                              "host d.com -> deny reset log\n"
@@ -968,7 +1012,7 @@ static void facts(void)
     CHECK(facts_parse("proto tls", 0, &fb, err, sizeof err)); CHECK_EQ(fb.f.proto, P_TLS);
     CHECK(facts_parse("proto udp", 0, &fb, err, sizeof err)); CHECK_EQ(fb.f.proto, P_UDP); CHECK_EQ(fb.f.tls_version, 0);
     {   /* proves: F-SOCKS-UDP */
-        ruleset *rs = rules_parse("proto udp host dns.example -> deny\nproto udp,tls -> mark 7\n"
+        ruleset *rs = rules_parse("proto udp host dns.example -> deny\nproto udp,tls -> " MARK_UDP "\n"
                                   "proto udp -> bind 10.0.0.1\n* -> allow\n", "t", err, sizeof err);
         CHECK(rs != NULL);
         if (rs) {

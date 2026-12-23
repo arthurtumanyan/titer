@@ -98,7 +98,7 @@ make_ca("oca", "titer test origin CA")
 ossl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "origin.key",
      "-out", "origin.csr", "-subj", "/CN=origin.test")
 open(P("origin.ext"), "w").write("subjectAltName=DNS:origin.test\nbasicConstraints=CA:FALSE\n")
-ossl("x509", "-req", "-in", "origin.csr", "-CA", "oca.pem", "-CAkey", "oca.key", "-CAcreateserial", "-days", "2",
+ossl("x509", "-req", "-sha256", "-in", "origin.csr", "-CA", "oca.pem", "-CAkey", "oca.key", "-CAcreateserial", "-days", "2",
      "-extfile", "origin.ext", "-out", "origin.crt")
 
 # ---- servers -----------------------------------------------------------------------------------------

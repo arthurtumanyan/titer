@@ -2,9 +2,31 @@
  * Copyright (c) 2026 Arthur Tumanyan */
 #include <arpa/inet.h>
 #include <errno.h>
+#ifdef __linux__
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_log.h>
 #include <linux/netlink.h>
+/* NLMSG_OK with a signed length: a length NLMSG_NEXT took below zero (NLMSG_ALIGN past the last message) ends the walk
+ * instead of reading as a huge unsigned value */
+#define NL_OK(h, len) ((len) >= (int)sizeof(struct nlmsghdr) && NLMSG_OK((h), (unsigned)(len)))
+#else                                       /* FreeBSD, OpenBSD: pf logs to pflog0, read through bpf(4) */
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <net/bpf.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <net/pfvar.h>
+#include <net/if_pflog.h>
+#ifdef __FreeBSD__
+#include <sys/capsicum.h>
+#define PFLOG_NO_LOG_HINT "sysrc pflog_enable=YES; service pflog start"
+#else
+/* OpenBSD: no capability mode: BIOCLOCK alone holds the descriptor to pflog0 */
+#define ECAPMODE EPERM
+#define PFLOG_NO_LOG_HINT "ifconfig pflog0 create; rcctl enable pflogd"
+#endif
+#define FW_PFLOG_IF "pflog0"
+#endif
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -13,15 +35,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <sys/eventfd.h>
+#ifdef __linux__
 #include <sys/random.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "clientaddr.h"
+#include "evq.h"
 #include "fwlog.h"
 #include "live.h"
 #include "log.h"
+#include "syschange.h"
 #include "upgrade.h"
 #include "util.h"
 
@@ -44,9 +69,10 @@ static const char *const R_NAME[] = { "off", "counting", "restart_needed", "busy
 
 static pthread_t g_th;
 static bool g_running;
-static int g_wake = -1;
+static int g_wake[2] = { -1, -1 };     /* evq_wake: an eventfd, or a pipe where there is none */
 static atomic_bool g_stop;
 
+#ifdef __linux__
 static uint32_t g_seq;
 
 /* one configuration request for the group with an acknowledgement: 0 or the negative errno */
@@ -78,7 +104,7 @@ static int cfg_request(int fd, uint16_t type, const void *data, uint16_t dlen)
         if (k <= 0)
             return k < 0 ? -errno : -EIO;
         int left = (int)k;                      /* signed: a last message padded past the end ends the walk */
-        for (struct nlmsghdr *r = (struct nlmsghdr *)buf; NLMSG_OK(r, left); r = NLMSG_NEXT(r, left))
+        for (struct nlmsghdr *r = (struct nlmsghdr *)buf; NL_OK(r, left); r = NLMSG_NEXT(r, left))
             if (r->nlmsg_type == NLMSG_ERROR && r->nlmsg_seq == g_seq &&
                 r->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr)))
                 return ((struct nlmsgerr *)NLMSG_DATA(r))->error;
@@ -187,6 +213,71 @@ void fwlog_open(const config *c)
         try_bind(true);
     }
 }
+#else
+/* bpf(4) on pflog0, which pf logs the drops of the anchor titer to (block ... log): opened as root at the start, read
+ * in capability mode; 0 or the negative errno (ENXIO: no pflog0, ENOENT: no /dev/bpf, EACCES: not root) */
+static int bind_group(void)
+{
+    int fd = open("/dev/bpf", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    u_int blen = 1u << 16, on = 1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", FW_PFLOG_IF);
+    /* BIOCLOCK: the interface and the settings fixed while root, so that the descriptor titer keeps after the user
+     * switch reads pflog0 alone and is never pointed at another interface; then only read and poll are left on it */
+#ifdef __FreeBSD__
+    cap_rights_t rights;
+#endif
+    if (ioctl(fd, BIOCSBLEN, &blen) < 0 || ioctl(fd, BIOCSETIF, &ifr) < 0 || ioctl(fd, BIOCIMMEDIATE, &on) < 0 ||
+        ioctl(fd, BIOCLOCK) < 0
+#ifdef __FreeBSD__
+        || cap_rights_limit(fd, cap_rights_init(&rights, CAP_READ, CAP_EVENT)) < 0
+#endif
+        ) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    g_fd = fd;
+    atomic_store(&g_bound, true);
+    return 0;
+}
+
+static void try_bind(bool at_start)
+{
+    int rc = bind_group();
+    if (!rc) {
+        log_info("firewall_forward deny: the drops are counted (pf log %s, the anchor " PF_ANCHOR ")", FW_PFLOG_IF);
+        atomic_store(&g_reason, R_COUNTING);
+        g_last_err = 0;
+        return;
+    }
+    bool nolog = rc == -ENXIO || rc == -EINVAL;
+    bool later = !at_start && (rc == -EACCES || rc == -EPERM || rc == -ECAPMODE);
+    atomic_store(&g_reason, later ? R_RESTART : nolog ? R_MODULE : rc == -EACCES || rc == -EPERM ? R_RESTART : R_ERROR);
+    if (rc == g_last_err)
+        return;
+    g_last_err = rc;
+    if (nolog)
+        log_warn("firewall_forward deny: the drops are not counted: no %s (" PFLOG_NO_LOG_HINT "); the packets are dropped all the same", FW_PFLOG_IF);
+    else if (later)
+        log_warn("firewall_forward deny: the drops are enforced but not counted until titer restarts: %s is opened "
+                 "at the start, as root, which titer has given up since", FW_PFLOG_IF);
+    else
+        log_warn("firewall_forward deny: the drops are not counted: /dev/bpf on %s: %s (titer starts as root to open "
+                 "it)", FW_PFLOG_IF, strerror(-rc));
+}
+
+void fwlog_open(const config *c)
+{
+    g_start_want = c->firewall && c->fw_forward_deny;
+    if (g_fd < 0 && g_start_want)
+        try_bind(true);
+}
+
+#endif
 
 int fwlog_fd(void)
 {
@@ -198,11 +289,8 @@ void fwlog_handover(void)
     if (g_fd < 0)
         return;
     atomic_store(&g_handed, true);              /* the reader stops polling it; the new process holds it */
-    if (g_running && g_wake >= 0) {
-        uint64_t one = 1;
-        ssize_t r = write(g_wake, &one, sizeof one);
-        (void)r;
-    }
+    if (g_running && g_wake[1] >= 0)
+        evq_wake(g_wake[1]);
 }
 
 bool fwlog_packet(const uint8_t *p, size_t len, uint8_t *proto, uint16_t *port)
@@ -396,7 +484,7 @@ static bool line_for(uint32_t i, uint64_t ms, jobs *js, bool force)
 static uint32_t flow_get(const flow_key *k, jobs *js, bool *fresh)
 {
     if (!g_hkey_set) {
-        if (getrandom(g_hkey, sizeof g_hkey, 0) != (ssize_t)sizeof g_hkey) {
+        if (getentropy(g_hkey, sizeof g_hkey) != 0) {
             uint64_t t = now_ms() ^ (uint64_t)(uintptr_t)&g_hkey;
             memcpy(g_hkey, &t, sizeof t);
         }
@@ -589,6 +677,7 @@ void fwlog_feed(const uint8_t *p, size_t len)
     count(p, len);
 }
 
+#ifdef __linux__
 static void drain(void)
 {
     static char buf[1 << 16];
@@ -606,7 +695,7 @@ static void drain(void)
         if (k == 0)
             return;
         int rest = (int)k;                      /* signed: a last message padded past the end ends the walk */
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, rest); h = NLMSG_NEXT(h, rest)) {
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NL_OK(h, rest); h = NLMSG_NEXT(h, rest)) {
             if (h->nlmsg_type != ((NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_PACKET) ||
                 h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nfgenmsg)))
                 continue;
@@ -627,6 +716,33 @@ static void drain(void)
         }
     }
 }
+#else
+/* the records bpf(4) hands from pflog0: a bpf header, the pf log header (the anchor, the action), the packet; only
+ * the drops of the anchor titer are counted (another ruleset's logged packets go past) */
+static void drain(void)
+{
+    static uint8_t buf[1 << 16] __attribute__((aligned(8)));
+    ssize_t k = read(g_fd, buf, sizeof buf);
+    if (k <= 0)
+        return;
+    for (size_t off = 0; off + sizeof(struct bpf_hdr) <= (size_t)k;) {
+        struct bpf_hdr bh;
+        memcpy(&bh, buf + off, sizeof bh);
+        size_t at = off + bh.bh_hdrlen, cap = bh.bh_caplen;
+        if (bh.bh_hdrlen < sizeof bh || at + cap > (size_t)k)
+            break;
+        struct pfloghdr ph;
+        if (cap >= sizeof ph) {
+            memcpy(&ph, buf + at, sizeof ph);
+            size_t hl = BPF_WORDALIGN(ph.length);
+            ph.ruleset[sizeof ph.ruleset - 1] = '\0';
+            if (ph.length >= PFLOG_REAL_HDRLEN && hl <= cap && ph.action == PF_DROP && !strcmp(ph.ruleset, PF_ANCHOR))
+                count(buf + at + hl, cap - hl);
+        }
+        off += BPF_WORDALIGN(bh.bh_hdrlen + bh.bh_caplen);
+    }
+}
+#endif
 
 static void *fwlog_main(void *arg)
 {
@@ -650,13 +766,10 @@ static void *fwlog_main(void *arg)
         }
         if (!want && g_fd < 0)
             atomic_store(&g_reason, R_OFF);
-        struct pollfd pf[2] = { { .fd = g_wake, .events = POLLIN }, { .fd = g_fd, .events = POLLIN } };
+        struct pollfd pf[2] = { { .fd = g_wake[0], .events = POLLIN }, { .fd = g_fd, .events = POLLIN } };
         int n = poll(pf, g_fd >= 0 ? 2 : 1, 1000);
-        if (n > 0 && pf[0].revents) {
-            uint64_t v;
-            ssize_t r = read(g_wake, &v, sizeof v);
-            (void)r;
-        }
+        if (n > 0 && pf[0].revents)
+            evq_wake_drain(g_wake[0]);
         if (n > 0 && g_fd >= 0 && pf[1].revents)
             drain();
         uint64_t ms = now_ms();
@@ -676,11 +789,10 @@ bool fwlog_start(void)
     long v = e ? strtol(e, &end, 10) : 0;
     if (e && *e && !*end && v >= 1 && v <= FWLOG_SUMMARY_S)
         g_summary_s = (unsigned)v;
-    if ((g_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0)
+    if (evq_wake_open(g_wake) != 0)
         return false;
     if (pthread_create(&g_th, NULL, fwlog_main, NULL) != 0) {
-        close(g_wake);
-        g_wake = -1;
+        evq_wake_close(g_wake);
         return false;
     }
     g_running = true;
@@ -692,12 +804,9 @@ void fwlog_stop(void)
     if (!g_running)
         return;
     atomic_store(&g_stop, true);
-    uint64_t one = 1;
-    ssize_t r = write(g_wake, &one, sizeof one);
-    (void)r;
+    evq_wake(g_wake[1]);
     pthread_join(g_th, NULL);
-    close(g_wake);
-    g_wake = -1;
+    evq_wake_close(g_wake);
     g_running = false;
     if (g_fd >= 0)
         close(g_fd);

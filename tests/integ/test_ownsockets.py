@@ -52,7 +52,12 @@ NFT = """table ip titer_own {
         iifname "c0" ip daddr 10.2.0.1 tcp dport 9180 tproxy to 10.1.0.1:3130 meta mark set 1 accept; }
 }
 """
-lab = netlab.Lab(NFT)
+if netlab.LINUX:
+    lab = netlab.Lab(NFT)
+else:       # a tproxy listener of the BSDs is the socket pf sends the connections to (rdr-to, divert-to)
+    lab = netlab.Lab("")
+    netlab.redirect("c0", "10.1.0.1", 9180, "10.1.0.1", 3129)
+    netlab.redirect("c0", "10.2.0.1", 9180, "10.1.0.1", 3130)
 ACCESS, ERR = os.path.join(work, "access.log"), os.path.join(work, "titer.err")
 ADMIN_USERS = os.path.join(work, "admin_users")
 open(ADMIN_USERS, "w").write("ops:pw\n")

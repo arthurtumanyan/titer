@@ -183,9 +183,14 @@ def run(c):
         return {"answers": answers, "errors": errors}
     if op == "close_many":
         mine = [k for k in held if isinstance(k, tuple) and k[0] == c["name"]]
-        for k in mine:
+        # by the clock: a sleep is rounded up to the system's tick (a 33 us sleep is 20 ms on OpenBSD), so that
+        # one only when the closes are ahead by a millisecond or more
+        t0 = time.monotonic()
+        for j, k in enumerate(mine):
             held.pop(k).close()
-            time.sleep(c.get("over", 0) / len(mine))
+            ahead = t0 + c.get("over", 0) * (j + 1) / len(mine) - time.monotonic()
+            if ahead >= 0.001:
+                time.sleep(ahead)
         return {"closed": len(mine)}
     if op == "stop":
         stops.setdefault(c["name"], threading.Event()).set()

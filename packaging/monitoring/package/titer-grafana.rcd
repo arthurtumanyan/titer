@@ -1,0 +1,26 @@
+#!/bin/ksh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# Grafana of titer-monitoring under rc.d(8) on OpenBSD (titer-monitoring(8)); disabled until titer-monitoring
+# enable. The daemon is titer-monitoring exec grafana (it selects the dashboard of the installed titer, sets the
+# address and the data source), which ends in the grafana program: rc.subr(8) finds the process by that command line.
+
+daemon="/usr/sbin/titer-monitoring"
+daemon_flags="exec grafana"
+daemon_user="_titermon"
+daemon_logger="daemon.info"
+
+. /etc/rc.d/rc.subr
+
+# after rc.subr, which sets pexp from the daemon and its flags
+pexp="/usr/local/bin/grafana server --homepath .*"
+
+rc_bg=YES
+rc_reload=NO
+
+rc_pre() {
+	install -d -m 755 -o root -g wheel /var/lib/titer-monitoring &&
+	install -d -m 750 -o _titermon -g _titermon /var/lib/titer-monitoring/grafana
+}
+
+rc_cmd $1

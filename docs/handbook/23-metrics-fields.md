@@ -44,12 +44,14 @@ From [MONITORING.md "/metrics"](../MONITORING.md#metrics):
 
 | metric | type | meaning |
 |---|---|---|
-| `titer_build_info{version}` | gauge | always 1; the version as a label |
+| `titer_build_info{version,commit,package,revision}` | gauge | always 1; the version, the commit of the build, the version of its package and the release revision as labels (`commit` and `package` empty and `revision` 0 when unknown) |
 | `titer_uptime_seconds` | gauge | seconds since this process started |
 | `titer_connections_accepted_total` | counter | connections accepted |
 | `titer_connections_active` | gauge | connections open now |
 | `titer_connections_closed_total` | counter | connections finished |
 | `titer_connections_denied_total` | counter | denied by a rule or the default |
+| `titer_internal_pages_total{page,scheme}` | counter | answers of the router's own host (`pages_host`), before any rule, by page (`index`, `denied`, `sign-in`, `not-found`, `method`, `misdirected`: a request in a tunnel to the host or a TLS session for it that names another host) and scheme (`http`, `https`) |
+| `titer_internal_page_failures_total{reason}` | counter | the router's own hosts asked for over TLS without a session of titer's, answered with the alert unrecognized_name: `unable` (the host is served over plain HTTP only there, or a CONNECT or SOCKS request to its port 443 was refused), `limit` (the sessions under way, the share of this client's address or of its IPv6 /64, or the pool of the host's sessions), `refused`, `timeout`, `failed` (the session ended) |
 | `titer_connections_ended_total{result}` | counter | finished TCP connections by the result of their access-log line (every result of "Access log" below, `other` for none of them) |
 | `titer_connection_duration_seconds`: `titer_connection_duration_seconds_bucket{le}`, `titer_connection_duration_seconds_sum`, `titer_connection_duration_seconds_count` | histogram | how long finished TCP connections lasted (`ms=`): buckets `le` 0.01, 0.1, 0.5, 1.0, 5.0, 30.0, 60.0, 300.0, 1800.0, 3600.0 and +Inf seconds, their sum and number |
 | `titer_socks_requests_total{version}` | counter | requests a socks listener served (CONNECT, UDP ASSOCIATE), by the version the client spoke: `4`, `4a` (SOCKS 4 with a host name), `5`; refused requests are not counted (build feature socks) |
@@ -62,10 +64,10 @@ From [MONITORING.md "/metrics"](../MONITORING.md#metrics):
 | `titer_forward_dropped_total{proto,port}` | counter | with feature firewall and `firewall_forward deny` (titer.conf(5)): forwarded packets of the clients of `firewall_interfaces` that titer did not take, dropped by the chain `forward_deny`, per protocol (`tcp` or `udp`, and with `firewall_forward deny strict` every other protocol but ICMP and ICMPv6: `gre`, `esp`, `sctp`, `ipv6` for IPv6 in IPv4, ... or the number) and destination port (a later IP fragment counts as port `0`); 128 protocol and port pairs apart, the rest of each protocol as `port="other"`; counted through NFLOG, at most 1000 drops a second (more are dropped but not counted) |
 | `titer_forward_drop_log{reason}` | gauge | 1 while titer reads the drops (NFLOG group 29801 bound, `reason="counting"`), 0 when it cannot: `restart_needed` (started without `CAP_NET_ADMIN`, or deny turned on by a reload: the group is bound only at a start, before the user switch, or handed over by a binary upgrade), `busy` (the group held by another process), `module_missing` (the kernel module nfnetlink_log is not loaded: `titer system apply` loads it; a titer that kept `CAP_NET_ADMIN` binds the group within a second, any other at its next restart), `sandbox` (a sandbox refuses netlink sockets: a unit's `RestrictAddressFamilies=` without `AF_NETLINK`), `error`, `off` (deny no longer asked for); present with `firewall yes` and `firewall_forward deny`, or after drops were counted |
 | `titer_forward_drop_log_lost_total` | counter | times the kernel discarded drop messages because titer read them too slowly (the drops themselves still happened) |
-| `titer_dns_queries_total{listener,answer}` | counter | with a dns listener: queries answered, per listener (its name, or its address) and answer kind (`answered`, `blocked`, `nodata`, `forwarded`, `servfail`, `refused`; see docs/ADMIN.md "Queries in the access log and the metrics") |
+| `titer_dns_queries_total{listener,answer}` | counter | with a dns listener: queries answered, per listener (its name, or its address) and answer kind (`answered`, `blocked`, `nodata`, `forwarded`, `servfail`, `refused`, `internal`: a name of the router's own (`pages_host`), answered before any rule; see docs/ADMIN.md "Queries in the access log and the metrics") |
 | `titer_dns_forward_failures_total` | counter | with a dns listener: tries of forwarded queries that got no usable reply; the next server of `dns_upstream` is asked, SERVFAIL after the last |
 | `titer_rules` | gauge | rules in use, `titerctl rules add` included |
-| `titer_backend_up{backend}` | gauge | 1 when an upstream of a list is up, 0 while health checks or failed connections mark it down |
+| `titer_backend_up{backend}` | gauge | 1 when an upstream of a list is up, 0 while health checks or failed connections mark it down; an upstream a reload took out is no longer listed |
 | `titer_backend_active{backend}` | gauge | connections open to that upstream |
 | `titer_host_connections_total{host}` | counter | finished connections per host name |
 | `titer_host_denied_total{host}` | counter | denied connections per host name: the 10000 hosts with the most denials, hosts without a denial left out (a denied host moves no bytes, so it is chosen apart from the byte families) |
@@ -96,6 +98,9 @@ From [MONITORING.md "/stats"](../MONITORING.md#stats):
 | key | type | meaning |
 |---|---|---|
 | `version` | string | titer's version, as `titer -V` prints it |
+| `commit` | string | the commit of the build, `""` when unknown |
+| `package` | string | the version of the build's package (`1.0.0-56`, `1.0.0p56`), `""` when unknown |
+| `revision` | number | the release revision of the package version (`1.0.0-54` and `1.0.0p54` alike: 54), 0 when unknown or another form |
 | `uptime` | number | seconds since this process started |
 | `rules` | number | rules in use, `titerctl rules add` included |
 | `proxy_name` | string | the name titer writes into `Via`: `proxy_name`, or a random `titer-` and 8 hex digits, new at each start |
@@ -141,7 +146,7 @@ From [MONITORING.md "/stats"](../MONITORING.md#stats):
 | `clients[].denied` | number | denied connections of that client |
 | `clients[].up` | number | bytes client to server |
 | `clients[].down` | number | bytes server to client |
-| `backends[].addr` | string | an upstream address of an `upstream` list, as address and port (as for `titer_backend_up`, from its first health check or connection) |
+| `backends[].addr` | string | an upstream address of an `upstream` list, as address and port (as for `titer_backend_up`, from its first health check or connection); only the addresses the rules in force name: one a reload took out leaves the list |
 | `backends[].up` | boolean | it is up (`titer_backend_up`) |
 | `backends[].active` | number | connections open to it |
 | `events.queued` | number | deny events put in the queue |
@@ -230,6 +235,6 @@ From [MONITORING.md "Limits"](../MONITORING.md#limits):
 | `/stats?top=N` | N up to 1000 | N counts as 1000 |
 | rendering a body (`/metrics`; `/stats` per N) | once a second; the requests in between get the same body | |
 | bodies rendered in all | 8 a second | 429, `rate` |
-| after a failed login (`admin_users`) | the logins of the client address are not checked for 250 ms, doubled with each further failure up to 8 s; a successful login or a minute without failure starts again. Per network (IPv4 /24, IPv6 /48), once two of its addresses failed in a row: each failure steps the network's backoff and holds the failing address as long; in each backoff two logins of its untrusted addresses are checked (a right one served), the others not. Trusted: an address that logged in well in the last day | 401 `login refused` with `Retry-After`, `backoff` |
+| after a failed login (`admin_users`) | the logins of the client address are not checked for 250 ms, doubled with each further failure up to 8 s; a minute without failure starts again, as does a successful login when every failure of the address since its count began was of the same user (a login of another user clears nothing). Per network (IPv4 /24, IPv6 /48), once two of its addresses failed in a row (an address counted once, and no longer once it cleared its count): each failure steps the network's backoff and holds the failing address as long; in each backoff two logins of its untrusted addresses are checked (a right one served), the others not. Trusted: an address that logged in well in the last day | 401 `login refused` with `Retry-After`, `backoff` |
 | logins of untrusted addresses checked | 5 a second, 10 at once in all; of it networks with recent failures (in a side-table slot shared by a collision: addresses with recent failures) 3 a second, 6 at once (trusted addresses not counted) | 429, `auth-rate` |
 | client addresses remembered | 256 (the one seen longest ago is replaced) | |

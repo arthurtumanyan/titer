@@ -69,9 +69,9 @@ Each `listen` line has an address, a mode and optionally a name that rules can m
 On every mode except `dns`, a rule can replace the destination with `upstream` or send the connection through another proxy with `via`. The transparent modes refuse a connection whose destination is titer itself, so a client pointed at a transparent port directly ends as a loop instead of reaching titer again. A configuration may mix modes; every listener is served by the same workers and the same rules:
 
 ```titer-conf
-listen 0.0.0.0:8443 transparent name=lan
+listen 0.0.0.0:299 transparent name=lan
 listen 0.0.0.0:9443 tproxy keep_client_ip name=guests
-listen 0.0.0.0:4433 quic name=q
+listen 0.0.0.0:299 quic name=q
 listen 0.0.0.0:443 reverse name=public
 listen 10.0.0.2:443 sni name=internal
 listen 10.0.0.2:3910 proxy name=http

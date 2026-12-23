@@ -58,13 +58,13 @@ def wait_for(cond, timeout, step=0.1):
 
 hosts = os.path.join(work, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
+netlab.etc_file(hosts, "/etc/hosts")
 nss = os.path.join(work, "nsswitch.conf")
 open(nss, "w").write("hosts: files dns\n")
-netlab.sh("mount", "--bind", nss, "/etc/nsswitch.conf")
+netlab.etc_file(nss, "/etc/nsswitch.conf")
 rconf = os.path.join(work, "resolv.conf")
 open(rconf, "w").write("nameserver 10.1.0.1\noptions timeout:2 attempts:1\n")
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 
 lab = netlab.Lab("")
 atexit.register(lab.close)

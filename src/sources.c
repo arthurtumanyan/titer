@@ -292,12 +292,18 @@ static hostset *load_list(const config *c, uint32_t idx, enum fetch_mode mode, b
         snprintf(err, errlen, "list %s: out of memory", l->name);
         goto bad;
     }
+    char exc[96] = "";                      /* exception rules and $badfilter, when the list has them */
+    size_t ne = hostset_exceptions(s);
+    int k = ne ? snprintf(exc, sizeof exc, ", %zu exception(s)", ne) : 0;
+    if (st.disabled)
+        snprintf(exc + k, sizeof exc - (size_t)k, ", %llu rule(s) turned off by $badfilter",
+                 (unsigned long long)st.disabled);
     if (st.skipped)
-        log_info("list %s: %zu name(s) from %u %s, %llu line(s) skipped (first: %s)", l->name,
-                 hostset_count(s), files, u.kind == SRC_FILE ? "file(s)" : "source", (unsigned long long)st.skipped, first);
+        log_info("list %s: %zu name(s) from %u %s%s, %llu line(s) skipped (first: %s)", l->name, hostset_count(s),
+                 files, u.kind == SRC_FILE ? "file(s)" : "source", exc, (unsigned long long)st.skipped, first);
     else
-        log_info("list %s: %zu name(s) from %u %s", l->name, hostset_count(s), files,
-                 u.kind == SRC_FILE ? "file(s)" : "source");
+        log_info("list %s: %zu name(s) from %u %s%s", l->name, hostset_count(s), files,
+                 u.kind == SRC_FILE ? "file(s)" : "source", exc);
     return s;
 bad:
     hostset_free(s);
@@ -451,6 +457,9 @@ typedef struct {
     int  fd;                          /* the file itself, open, for writes in place (-1: none) */
     struct stat sig;                  /* the file as last seen: a change of the directory that leaves it
                                        * alike is another file's */
+    uint64_t dsig;                    /* a list directory ("" name): its visible names (dir_sig) as last seen */
+    bool lsig;                        /* sig is the link's own: its target cannot be reached (outside the sandbox's
+                                       * paths: capability mode, unveil), a reload says why */
 #endif
 } watch;
 
@@ -663,7 +672,8 @@ static bool reload(const char *why, char *note, size_t notelen, char *err, size_
     pthread_mutex_unlock(&g_build_lock);
     live_release(old);
     if (note[0])
-        log_warn("%s: %s changed; kept as they are until titerctl upgrade or a restart", g_conf, note);
+        log_warn("%s: %s changed; kept as they are until %sa restart", g_conf, note,
+                 FEAT_upgrade ? "titerctl upgrade or " : "");
     priv_warn_files(nc, geteuid());
     log_info("configuration and rules reloaded (%s): %zu rule(s), %zu list(s) with %zu name(s)", why, n, nl, nn);
     users_revoke();                               /* the logins may be others now */
@@ -834,15 +844,19 @@ bool sources_list_change(const char *name, const char *entry, bool add, char *er
         }
     }
     pthread_mutex_lock(&g_build_lock);
-    bool known = false;
+    bool known = false, other = false;
     for (uint32_t i = 0; g_c && i < g_c->n_lists; i++)
-        known |= !strcmp(g_c->lists[i].name, name);
+        if (!strcmp(g_c->lists[i].name, name)) {
+            known = true;
+            other = g_c->lists[i].format > HSF_FILTER;   /* not host names: no entries added here */
+        }
     list_overlay *ov = lov_find(name);
     uint32_t total = 0;
     for (uint32_t i = 0; i < g_n_lov; i++)
         total += g_lov[i].n;
     char *line = ov && ov->text ? lov_line(ov->text, entry) : NULL;
-    const char *why = !known ? "no list of that name in titer.conf" : add && line ? "the entry was added already" :
+    const char *why = !known ? "no list of that name in titer.conf" :
+                      other ? "a list of another format than host names is changed in its own source" : add && line ? "the entry was added already" :
                       !add && !line ? "no such entry added with list add (entries of the list's own source are "
                                       "changed there)" :
                       add && total >= LIST_OVERLAY_MAX ? "too many entries added with list add" :
@@ -894,7 +908,8 @@ bool sources_list_change(const char *name, const char *entry, bool add, char *er
 
 void sources_lists_show(sbuf *out)
 {
-    static const char *const fmt[] = { "auto", "hosts", "plain", "adblock" };
+    static const char *const fmt[] = { "auto", "hosts", "plain", "filter",
+    };
     pthread_mutex_lock(&g_build_lock);
     for (uint32_t i = 0; g_c && i < g_c->n_lists; i++) {
         const list_cfg *l = &g_c->lists[i];
@@ -907,7 +922,7 @@ void sources_lists_show(sbuf *out)
             snprintf(where, sizeof where, "%s", l->path);
         const list_overlay *ov = lov_find(l->name);
         sbuf_printf(out, "list %s %s format %s: %u entr%s added with list add\n", l->name, where,
-                    l->format < 4 ? fmt[l->format] : "?", ov ? ov->n : 0, ov && ov->n == 1 ? "y" : "ies");
+                    l->format < sizeof fmt / sizeof fmt[0] ? fmt[l->format] : "?", ov ? ov->n : 0, ov && ov->n == 1 ? "y" : "ies");
         for (const char *p = ov && ov->text ? ov->text : ""; *p;) {
             size_t k = strcspn(p, "\n");
             sbuf_printf(out, "  %.*s\n", (int)k, p);
@@ -940,6 +955,33 @@ void sources_rules_show(sbuf *out)
 #endif
 #define DIR_NOTES (NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)
 
+/* The names of a list directory that count (not hidden, not an editor's backup, as the inotify watcher filters
+ * them) with their inode numbers, as one sum that does not depend on the order readdir gives them in: a file added,
+ * removed or renamed among them changes it, a hidden file or a backup does not. Their contents are watched one
+ * by one (watch_dir). 0 when the directory cannot be read. */
+static uint64_t dir_sig(int wd)
+{
+    int dfd = openat(wd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
+    if (!d) {
+        if (dfd >= 0)
+            close(dfd);
+        return 0;
+    }
+    uint64_t sum = 1;
+    for (struct dirent *e; (e = readdir(d));) {
+        size_t n = strlen(e->d_name);
+        if (!n || e->d_name[0] == '.' || e->d_name[n - 1] == '~')
+            continue;
+        uint64_t h = 1469598103934665603ULL ^ (uint64_t)e->d_fileno;        /* FNV-1a over the inode and name */
+        for (size_t k = 0; k < n; k++)
+            h = (h ^ (unsigned char)e->d_name[k]) * 1099511628211ULL;
+        sum += h * 0x9e3779b97f4a7c15ULL | 1;
+    }
+    closedir(d);
+    return sum;
+}
+
 static bool vnode_add(int fd, uint32_t notes, uint32_t i)
 {
     struct kevent k;
@@ -954,8 +996,18 @@ static void watch_reopen(watch *w, uint32_t i)
         close(w->fd);                       /* (its filter goes with it) */
     w->fd = -1;
     memset(&w->sig, 0, sizeof w->sig);
-    if (!w->name[0] || fstatat(w->wd, w->name, &w->sig, 0) != 0)
+    if (!w->name[0]) {
+        w->dsig = dir_sig(w->wd);
         return;
+    }
+    w->lsig = false;
+    if (fstatat(w->wd, w->name, &w->sig, 0) != 0) {
+        if (fstatat(w->wd, w->name, &w->sig, AT_SYMLINK_NOFOLLOW) == 0)
+            w->lsig = true;
+        else
+            memset(&w->sig, 0, sizeof w->sig);
+        return;
+    }
     if (S_ISREG(w->sig.st_mode) && (w->fd = openat(w->wd, w->name, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) >= 0 &&
         !vnode_add(w->fd, FILE_NOTES, i)) {
         close(w->fd);
@@ -966,8 +1018,14 @@ static void watch_reopen(watch *w, uint32_t i)
 static bool sig_differs(const watch *w)
 {
     struct stat sb;
-    if (fstatat(w->wd, w->name, &sb, 0) != 0)
-        return w->sig.st_ino != 0;          /* gone (or still missing) */
+    if (fstatat(w->wd, w->name, &sb, 0) != 0) {
+        if (fstatat(w->wd, w->name, &sb, AT_SYMLINK_NOFOLLOW) != 0)
+            return w->sig.st_ino != 0;      /* gone (or still missing) */
+        if (!w->lsig)
+            return true;                    /* a link whose target cannot be reached: a reload says why */
+    } else if (w->lsig) {
+        return true;                        /* the link's target reached now */
+    }
     return sb.st_ino != w->sig.st_ino || sb.st_dev != w->sig.st_dev || sb.st_size != w->sig.st_size ||
            sb.st_mtim.tv_sec != w->sig.st_mtim.tv_sec || sb.st_mtim.tv_nsec != w->sig.st_mtim.tv_nsec ||
            sb.st_ctim.tv_sec != w->sig.st_ctim.tv_sec || sb.st_ctim.tv_nsec != w->sig.st_ctim.tv_nsec;
@@ -1095,20 +1153,50 @@ static void add_watches(void)
 }
 
 #ifdef TITER_KQUEUE
+static bool g_rewatch_hit;          /* rewatch found a watched file other than last seen: a change to act on */
+
 /* The watches set again after a reload: the new ones opened before the old ones are closed (closing a
  * descriptor removes its filter and the events it has queued; an event that names an index whose watch has
- * changed meanwhile is told apart by its descriptor). */
+ * changed meanwhile is told apart by its descriptor). The events queued on the old descriptors go with them: a
+ * file replaced while the reload ran (after its own read of the file, a licence or a rules file) would not be
+ * seen, as the new watch takes the file as it is now. So each new watch is compared with the old one of the same
+ * directory and name: a file (or a list directory's names) other than the old watch last saw is a change, acted on
+ * as an event's (Linux keeps the queued inotify event instead). */
 static void rewatch(void)
 {
+    static watch was[sizeof g_w / sizeof g_w[0]];
+    static struct stat wdir[sizeof g_w / sizeof g_w[0]];
     int old[2 * (sizeof g_w / sizeof g_w[0])];
-    uint32_t nold = 0;
+    uint32_t nold = 0, nwas = g_nw;
     for (uint32_t i = 0; i < g_nw; i++) {
+        was[i] = g_w[i];
+        if (fstat(g_w[i].wd, &wdir[i]) != 0)
+            memset(&wdir[i], 0, sizeof wdir[i]);
         old[nold++] = g_w[i].wd;
         if (g_w[i].fd >= 0)
             old[nold++] = g_w[i].fd;
     }
     g_nw = 0;
     add_watches();
+    for (uint32_t j = 0; j < g_nw; j++) {
+        const watch *w = &g_w[j];
+        struct stat d;
+        if (fstat(w->wd, &d) != 0)
+            continue;
+        for (uint32_t i = 0; i < nwas; i++) {
+            const watch *o = &was[i];
+            if (wdir[i].st_ino != d.st_ino || wdir[i].st_dev != d.st_dev || strcmp(o->name, w->name))
+                continue;
+            const struct stat *a = &o->sig, *b = &w->sig;
+            if (w->name[0] ? o->lsig != w->lsig || a->st_ino != b->st_ino || a->st_dev != b->st_dev ||
+                                 a->st_size != b->st_size || a->st_mtim.tv_sec != b->st_mtim.tv_sec ||
+                                 a->st_mtim.tv_nsec != b->st_mtim.tv_nsec || a->st_ctim.tv_sec != b->st_ctim.tv_sec ||
+                                 a->st_ctim.tv_nsec != b->st_ctim.tv_nsec
+                           : o->dsig != w->dsig)
+                g_rewatch_hit = true;
+            break;
+        }
+    }
     for (uint32_t i = 0; i < nold; i++)
         close(old[i]);
 }
@@ -1141,8 +1229,12 @@ static bool watch_events(void)
                 hit = true;
                 if (kv[k].fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE))
                     watch_reopen(w, i);         /* the name may have another file now */
-            } else if (fd == w->wd && (!w->name[0] || sig_differs(w))) {
-                hit = true;
+                else if (fstatat(w->wd, w->name, &w->sig, 0) != 0) { /* written in place: the file as it is */
+                    memset(&w->sig, 0, sizeof w->sig);              /* now, or a change of the directory */
+                    w->lsig = false;
+                }
+            } else if (fd == w->wd && (w->name[0] ? sig_differs(w) : dir_sig(w->wd) != w->dsig)) {   /* would */
+                hit = true;                                              /* look like its own */
                 watch_reopen(w, i);
             }
         }
@@ -1379,6 +1471,10 @@ static void *sources_main(void *arg)
                 wake = g_sub[i].retry_at;
         now = mono_ms();
         int timeout = wake ? (wake > now ? (int)(wake - now) : 0) : -1;
+#ifdef TITER_KQUEUE
+        if (g_rewatch_hit)
+            timeout = 0;                              /* a change rewatch found: no wait for another */
+#endif
         if (poll(pf, nf, timeout) < 0 && errno != EINTR)
             break;
         now = mono_ms();
@@ -1412,6 +1508,12 @@ static void *sources_main(void *arg)
         }
         if (g_in >= 0 && (pf[1].revents & POLLIN))
             changed = watch_events();
+#ifdef TITER_KQUEUE
+        if (g_rewatch_hit) {                          /* a file replaced while the last reload ran */
+            g_rewatch_hit = false;
+            changed = true;
+        }
+#endif
         for (uint32_t j = 0; j < ns; j++)
             if (pf[2 + j].revents && sub_read(&g_sub[sidx[j]]))
                 changed = true;

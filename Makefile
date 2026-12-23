@@ -5,8 +5,21 @@
 # the test and release recipes are bash's (pipefail, PIPESTATUS, substitutions); building titer needs only sh
 # (OpenBSD: bash is a package, /usr/local/bin/bash)
 SHELL := $(or $(wildcard /bin/bash),$(wildcard /usr/local/bin/bash),/bin/sh)
-# the system titer is built for: Linux, or OpenBSD (docs/INSTALL.md)
+# the system titer is built for: Linux, or OpenBSD (docs/INSTALL.md); FreeBSD builds as a BSD like OpenBSD (the features,
+# the system call file, the tests and the reading of make's environment), its transparent modes and packaging not yet
+# written
 UNAME_S ?= $(shell uname -s)
+BSD_OS   := $(filter OpenBSD FreeBSD,$(UNAME_S))
+# the scripts of the tests run "make" for this Makefile, which is GNU make's; FreeBSD's make(1) is BSD make and
+# GNU make is gmake: a directory with make as a link to gmake goes first in PATH of every recipe
+ifeq ($(shell uname -s),FreeBSD)
+GNU_MAKE_BIN := $(shell command -v gmake 2> /dev/null)
+ifneq ($(GNU_MAKE_BIN),)
+GNU_MAKE_DIR := $(CURDIR)/build/gnu-make
+$(shell mkdir -p '$(GNU_MAKE_DIR)' && ln -sf '$(GNU_MAKE_BIN)' '$(GNU_MAKE_DIR)/make')
+export PATH := $(GNU_MAKE_DIR):$(PATH)
+endif
+endif
 
 CC       ?= cc
 CFLAGS   ?= -O2 -g
@@ -21,11 +34,25 @@ SYSCONFDIR ?= /etc
 DOCDIR   ?= $(PREFIX)/share/doc/titer
 UNITDIR  ?= $(PREFIX)/lib/systemd/system
 SYSUSERSDIR ?= $(PREFIX)/lib/sysusers.d
+LIBEXECDIR ?= $(PREFIX)/libexec
+# the lists directory of the state directory (titer's TITER_LISTS_DIR, src/landlock.h): the category directories of the
+# blocklists that titer-fetch-lists fills
+ifeq ($(UNAME_S),OpenBSD)
+LISTSDIR ?= /var/titer/lists
+else ifeq ($(UNAME_S),FreeBSD)
+LISTSDIR ?= /var/db/titer/lists
+else
+LISTSDIR ?= /var/lib/titer/lists
+endif
 VERSION  := $(shell sed -n 's/.*TITER_VERSION "\(.*\)"/\1/p' src/titer.h)
 
 STD      := -std=c11
 WARN     := -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Wmissing-prototypes \
             -Wformat=2 -Wvla -Wundef -Wwrite-strings -Wimplicit-fallthrough -Wcast-qual
+# The directive texts made from man/titer.conf.5 are compiled as one string each, some
+# longer than the 4095 bytes the language standard requires a compiler to take (gcc and clang take any length): -Wpedantic warns of
+# that for that object only, which a -Werror build (WERROR=-Werror, make features-matrix) refused
+%/directives.o: WARN += -Wno-overlength-strings
 THREADS  := -pthread
 CPPFLAGS += -D_GNU_SOURCE -Isrc
 # Hardening is on by default; distributions may pass their own flags on top.
@@ -59,11 +86,21 @@ endif
 # A feature that is not built is replaced by src/off/NAME.c (stubs);
 # its configuration lines are refused with "built without NAME". titer -V lists what was built.
 FULL_FEATURES := ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers \
-                 upgrade dns quic firewall
+                 upgrade dns quic firewall pages
 PRESET_forward := httpproxy headers lists via
-# Linux-only features: OpenBSD builds without them (full there means the others), and refuses them by name
-LINUX_FEATURES := upgrade quic firewall
+# Linux-only features: OpenBSD and FreeBSD build without them (full there means the others), and refuse them by name;
+# FreeBSD has firewall (titer system apply: the pf anchor titer) and quic (pf rdr-to of UDP, the original destination
+# from pf's state); upgrade is built on both, made through titer-supervise (src/supervise/titer-supervise.c)
+LINUX_FEATURES := quic firewall
+ifeq ($(UNAME_S),FreeBSD)
+LINUX_FEATURES :=
+endif
+# OpenBSD has firewall (titer system apply: the pf anchor titer with divert-to) and quic (pf divert-to of UDP, the
+# original destination in each datagram's ancillary data, the replies' sockets made by titer-opener)
 ifeq ($(UNAME_S),OpenBSD)
+LINUX_FEATURES :=
+endif
+ifneq ($(BSD_OS),)
   SYS_FEATURES := $(filter-out $(LINUX_FEATURES),$(FULL_FEATURES))
   $(if $(filter $(LINUX_FEATURES),$(FEATURES)),$(error feature(s) $(filter $(LINUX_FEATURES),$(FEATURES)) are Linux-only))
 else
@@ -94,8 +131,9 @@ files_socks      := src/socks.c
 files_headers    := src/headers.c
 files_upgrade    := src/upgrade.c
 files_dns        := src/dns.c
+files_pages      := src/pages.c
 files_firewall   := src/syschange.c src/fwlog.c src/json.c src/vendor/sha256.c
-files_quic       := src/quic.c src/quicrelay.c src/vendor/aes128.c src/vendor/gcm.c src/vendor/hkdf.c src/vendor/sha256.c
+files_quic       := src/quic.c src/quicrelay.c src/opener.c src/vendor/aes128.c src/vendor/gcm.c src/vendor/hkdf.c src/vendor/sha256.c
 FEAT_FILES := $(foreach f,$(FULL_FEATURES),$(files_$(f)))
 FEAT_DEFS  := $(foreach f,$(FULL_FEATURES),-DFEAT_$(f)=$(if $(filter $(f),$(FEAT_ON)),1,0)) \
               -DTITER_FEATURES='"$(or $(FEAT_ON),minimal)"'
@@ -110,18 +148,27 @@ FEAT_STAMP := $(OBJDIR)/features.$(subst $(space),-,$(or $(strip $(FEAT_ON)),non
 CPPFLAGS += $(FEAT_DEFS)
 
 # the system calls of each system: seccomp-bpf on Linux, pledge(2) on OpenBSD (titer.conf(5) seccomp)
-ifeq ($(UNAME_S),OpenBSD)
+ifneq ($(BSD_OS),)
   SYS_OUT := src/seccomp.c
 else
   SYS_OUT := src/pledge.c
 endif
+# FreeBSD: seccomp yes is capability mode; the calls of titer's own code that it refuses go to the sandbox helper
+# (src/capsicum.c) through these wrappers (src/capwrap.c, linked into titer alone); uname(3) is an inline function over
+# __xuname there, which is wrapped in its place
+ifeq ($(UNAME_S),FreeBSD)
+  CAP_WRAP := open openat fopen opendir scandir stat lstat fstatat access eaccess faccessat realpath readlink unlink \
+              unlinkat rmdir mkdir mkdirat chmod fchmod rename renameat statfs statvfs connect bind sendto sendmsg getaddrinfo \
+              getifaddrs __xuname sysctl sysctlbyname if_nametoindex kenv
+  CAP_LD := $(foreach w,$(CAP_WRAP),-Xlinker --wrap=$(w))
+endif
 # sort: a file shared by two features (sha256.c: ja4 and quic) is built once
 SRC      := $(sort $(filter-out $(FEAT_FILES) $(SYS_OUT),$(wildcard src/*.c) $(wildcard src/vendor/*.c)) \
             $(foreach f,$(FEAT_ON),$(files_$(f))) $(foreach f,$(FEAT_OFF),src/off/$(f).c))
-LIBSRC   := $(filter-out src/main.c,$(SRC))
+LIBSRC   := $(filter-out src/main.c src/capwrap.c,$(SRC))
 HDR      := $(wildcard src/*.h) $(wildcard src/vendor/*.h)
 OBJ      := $(SRC:src/%.c=$(OBJDIR)/%.o)
-LIBOBJ   := $(filter-out $(OBJDIR)/main.o,$(OBJ))
+LIBOBJ   := $(filter-out $(OBJDIR)/main.o $(OBJDIR)/capwrap.o,$(OBJ))
 # unit tests that need features: built and run only when those features are
 needs_test_account    := account
 needs_test_admin      := admin account events netsrc balance
@@ -144,14 +191,16 @@ needs_test_quic       := quic
 needs_test_quicrelay  := quic
 needs_test_fwlog      := firewall
 needs_test_journal_json := firewall
+needs_test_pfrules    := firewall
 needs_test_oom        := $(SYS_FEATURES)
 needs_test_rules      := $(FULL_FEATURES)
 needs_test_config     := $(FULL_FEATURES)
 TESTS_ALL := $(patsubst tests/unit/%.c,%,$(wildcard tests/unit/test_*.c))
-# tests of Linux interfaces (seccomp-bpf, Landlock, epoll, eventfd, capabilities, namespaces): Linux only
-LINUX_TESTS := test_seccomp test_landlock test_dns_thread test_priv test_util
+# tests of Linux interfaces (seccomp-bpf, Landlock, capabilities): Linux only; FreeBSD's capability mode has
+# tests/freebsd/test_capsicum.sh
+LINUX_TESTS := test_seccomp test_landlock test_priv
 TESTS    := $(foreach t,$(TESTS_ALL),$(if $(filter-out $(FEAT_ON),$(needs_$(t))),,$(t)))
-ifeq ($(UNAME_S),OpenBSD)
+ifneq ($(BSD_OS),)
   TESTS  := $(filter-out $(LINUX_TESTS),$(TESTS))
 endif
 SANFLAGS := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -159,12 +208,31 @@ SANFLAGS := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-san
 all: titer
 
 $(BIN): $(OBJ)
-	$(CC) $(THREADS) $(CFLAGS) $(HARDEN_LD) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(THREADS) $(CFLAGS) $(HARDEN_LD) $(LDFLAGS) $(CAP_LD) -o $@ $^ $(LDLIBS)
 
 $(FEAT_STAMP):
 	@mkdir -p $(OBJDIR)
 	@rm -f $(OBJDIR)/features.*
 	@touch $@
+
+# the build beside TITER_VERSION (src/build.c; titer -V, GET /api/v1/status, /stats, titer_build_info, the panel):
+# TITER_BUILD_COMMIT and TITER_BUILD_PACKAGE when given; else the file .titer-build of a tree without git, written by
+# the packaging (the commit on its first line, the package version on its second); else, in a work tree, the commit,
+# with -dirty when tracked files have changes not committed. Letters, digits and . _ + - only, 40 at most each.
+# build.o alone is built again when they change (the stamp file's name holds them, as FEAT_STAMP's the features).
+BUILD_FILE    := $(wildcard .titer-build)
+build_clean    = $(shell printf '%s' '$(subst ','',$(1))' | tr -cd 'A-Za-z0-9._+-' | cut -c1-40)
+BUILD_COMMIT  := $(call build_clean,$(or $(TITER_BUILD_COMMIT),$(if $(BUILD_FILE),$(shell sed -n 1p $(BUILD_FILE)),$(shell \
+                   [ -e .git ] && c=$$(git rev-parse --short=8 HEAD 2> /dev/null) && { git diff --quiet HEAD -- 2> /dev/null \
+                   && echo $$c || echo $$c-dirty; }))))
+BUILD_PACKAGE := $(call build_clean,$(or $(TITER_BUILD_PACKAGE),$(if $(BUILD_FILE),$(shell sed -n 2p $(BUILD_FILE)))))
+BUILD_STAMP   := $(OBJDIR)/buildid.$(or $(BUILD_COMMIT),none).$(or $(BUILD_PACKAGE),none)
+$(BUILD_STAMP):
+	@mkdir -p $(OBJDIR)
+	@rm -f $(OBJDIR)/buildid.*
+	@touch $@
+$(OBJDIR)/build.o: $(BUILD_STAMP)
+$(OBJDIR)/build.o: CPPFLAGS += -DTITER_BUILD_COMMIT='"$(BUILD_COMMIT)"' -DTITER_BUILD_PACKAGE='"$(BUILD_PACKAGE)"'
 
 $(OBJDIR)/%.o: src/%.c $(HDR) $(FEAT_STAMP)
 	@mkdir -p $(dir $@)
@@ -192,9 +260,11 @@ $(TESTDIR)/test_oom: tests/unit/test_oom.c $(filter-out $(OBJDIR)/rules.o,$(LIBO
 # titer with timer insertions and epoll_ctl calls failing on request (tests/unit/faults.c, tests/integ/test_faults.py).
 # --wrap works because theap_set is called across object files; not with SMALL=1 (link-time
 # optimization may resolve the call inside one unit).
+# the event queue's changes: epoll on Linux, titer's evq functions over kqueue elsewhere (tests/unit/faults.c)
+FAULT_WRAP = $(if $(filter Linux,$(UNAME_S)),--wrap=epoll_ctl$(comma)--wrap=epoll_create1,--wrap=evq_open$(comma)--wrap=evq_add$(comma)--wrap=evq_mod)
 $(TESTDIR)/titer-faults: tests/unit/faults.c $(OBJ) $(HDR)
 	@mkdir -p $(TESTDIR)
-	$(CC) $(CPPFLAGS) $(STD) $(THREADS) $(WARN) $(WERROR) $(HARDEN) $(CFLAGS) $(HARDEN_LD) $(LDFLAGS) $(WRAP_LD) -Wl,--wrap=theap_set,--wrap=epoll_ctl,--wrap=epoll_create1 -o $@ $< $(OBJ) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(STD) $(THREADS) $(WARN) $(WERROR) $(HARDEN) $(CFLAGS) $(HARDEN_LD) $(LDFLAGS) $(CAP_LD) $(WRAP_LD) -Wl,--wrap=theap_set,$(FAULT_WRAP) -o $@ $< $(OBJ) $(LDLIBS)
 
 # test_users: users.c is built into the test itself (with a counter in the constant-time compare)
 $(TESTDIR)/test_users: tests/unit/test_users.c src/users.c $(filter-out $(OBJDIR)/users.o,$(LIBOBJ)) $(HDR) tests/unit/t.h
@@ -216,6 +286,11 @@ $(TESTDIR)/test_dns_thread: tests/unit/test_dns_thread.c src/dns.c $(filter-out 
 	@mkdir -p $(TESTDIR)
 	$(CC) $(CPPFLAGS) $(STD) $(THREADS) $(WARN) $(WERROR) $(CFLAGS) -o $@ $< $(filter-out $(OBJDIR)/dns.o,$(LIBOBJ)) $(TEST_LDFLAGS) $(LDLIBS)
 
+# test_pfrules: syschange.c is built into the test itself with the pf anchor's text (TITER_PF_TEXT), on every system
+$(TESTDIR)/test_pfrules: tests/unit/test_pfrules.c src/syschange.c $(filter-out $(OBJDIR)/syschange.o,$(LIBOBJ)) $(HDR) tests/unit/t.h
+	@mkdir -p $(TESTDIR)
+	$(CC) $(CPPFLAGS) $(STD) $(THREADS) $(WARN) $(WERROR) $(CFLAGS) -o $@ $< $(filter-out $(OBJDIR)/syschange.o,$(LIBOBJ)) $(TEST_LDFLAGS) $(LDLIBS)
+
 # test_priv: priv.c is built into the test itself
 $(TESTDIR)/test_priv: tests/unit/test_priv.c src/priv.c $(filter-out $(OBJDIR)/priv.o,$(LIBOBJ)) $(HDR) tests/unit/t.h
 	@mkdir -p $(TESTDIR)
@@ -230,6 +305,27 @@ $(TESTDIR)/test_climit: tests/unit/test_climit.c src/climit.c $(filter-out $(OBJ
 $(TESTDIR)/test_resolve: tests/unit/test_resolve.c src/resolve.c $(filter-out $(OBJDIR)/resolve.o,$(LIBOBJ)) $(HDR) tests/unit/t.h
 	@mkdir -p $(TESTDIR)
 	$(CC) $(CPPFLAGS) $(STD) $(THREADS) $(WARN) $(WERROR) $(CFLAGS) -o $@ $< $(filter-out $(OBJDIR)/resolve.o,$(LIBOBJ)) $(TEST_LDFLAGS) $(LDLIBS)
+
+# test_supervise: titer-supervise built with tests/unit/supervise-child.sh in place of titer (libc only); both paths
+# relative to the top of the tree, where the tests run (the cross build compiles under /src, runs on the host), and
+# TEST_LDFLAGS as for every test (the loader of the cross build)
+$(TESTDIR)/titer-supervise: src/supervise/titer-supervise.c tests/unit/supervise-child.sh
+	@mkdir -p $(TESTDIR)
+	$(CC) $(STD) $(WARN) $(WERROR) $(CFLAGS) -DTITER_BIN='"tests/unit/supervise-child.sh"' -DSUP_LOG_FROM_ENV -o $@ $< $(TEST_LDFLAGS)
+$(TESTDIR)/test_supervise: tests/unit/test_supervise.c $(TESTDIR)/titer-supervise tests/unit/t.h
+	@mkdir -p $(TESTDIR)
+	$(CC) $(STD) $(WARN) $(WERROR) $(CFLAGS) -DSUP_BIN='"$(TESTDIR)/titer-supervise"' -o $@ $< $(TEST_LDFLAGS)
+
+# titer-supervise of rc.d on OpenBSD and FreeBSD (packaging/openbsd/titer.rc, packaging/freebsd/titer.rc): titer
+# started again after a crash, and the new binary of an upgrade started as its child
+titer-supervise: src/supervise/titer-supervise.c
+	$(CC) $(STD) $(WARN) $(WERROR) $(HARDEN) $(CFLAGS) $(HARDEN_LD) $(LDFLAGS) -DTITER_BIN='"$(SBINDIR)/titer"' -o $@ $<
+
+# titer-opener of rc.d on OpenBSD (packaging/openbsd/titeropener.rc): the root daemon that makes the reply sockets of
+# QUIC flows for titer running as its user (titer-opener(8)); the records of src/opener.c, not its client
+titer-opener: src/opener/titer-opener.c src/opener.c src/opener.h
+	$(CC) $(CPPFLAGS) $(STD) $(WARN) $(WERROR) $(HARDEN) $(CFLAGS) $(HARDEN_LD) $(LDFLAGS) -DOPENER_RECORDS_ONLY -o $@ \
+	  src/opener/titer-opener.c src/opener.c
 
 # the CLI and documentation tests use every feature: they run with the full build; every build
 # runs the feature test (what is built is accepted, what is not is refused by name)
@@ -295,7 +391,7 @@ config-tarball:
 	mkdir -p $(RELEASE_DIR)
 	set -e; d=$$(mktemp -d build/etc-tarball.XXXXXX); trap 'rm -rf "$$d"' EXIT; \
 	  $(MAKE) --no-print-directory install-config DESTDIR=$(CURDIR)/$$d SYSCONFDIR=/etc; \
-	  tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@$$(git log -1 --format=%ct 2> /dev/null || echo 0) \
+	  $(DIST_TAR) --sort=name --owner=0 --group=0 --numeric-owner --mtime=@$$(git log -1 --format=%ct 2> /dev/null || echo 0) \
 	    -C $$d -czf $(RELEASE_DIR)/titer-$(VERSION)-etc.tar.gz etc
 
 # the same checks with the glibc cross compilers of Debian/Ubuntu (gcc-TARGET), dynamically linked: each
@@ -331,6 +427,7 @@ integ: titer
 	python3 tests/integ/test_keepalive.py ./titer
 	python3 tests/integ/test_keepalive_window.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
+	python3 tests/integ/test_connect_alternates.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
 	python3 tests/integ/test_sni.py ./titer
@@ -346,6 +443,7 @@ integ: titer
 	$(MAKE) --no-print-directory integ-faults
 	@$(MIN)
 	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer
+	python3 tests/integ/test_upgrade_supervised.py ./titer
 	python3 tests/integ/test_systemd.py ./titer || [ $$? = 77 ]
 
 # quick integration run, after the unit, CLI and documentation tests (judges mutants of src/proxy.c)
@@ -365,6 +463,7 @@ integ-quick: check
 	python3 tests/integ/test_keepalive.py ./titer
 	python3 tests/integ/test_keepalive_window.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
+	python3 tests/integ/test_connect_alternates.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
 	python3 tests/integ/test_sni.py ./titer
@@ -377,6 +476,7 @@ integ-quick: check
 	python3 tests/integ/test_hardening.py ./titer
 	@$(MIN)
 	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer
+	python3 tests/integ/test_upgrade_supervised.py ./titer
 	python3 tests/integ/test_systemd.py ./titer || [ $$? = 77 ]
 
 # upstream lists, health checks, via and rate limits only (judges mutants of src/health.c)
@@ -406,6 +506,7 @@ integ-admin: check
 	python3 tests/integ/test_admin.py ./titer
 	@$(MIN)
 	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer
+	python3 tests/integ/test_upgrade_supervised.py ./titer
 
 # the switch to an unprivileged user and the capabilities kept, systemd notifications, socket
 # activation and binary upgrades (judges mutants of src/priv.c, src/sysd.c and src/upgrade.c; the quic
@@ -415,11 +516,13 @@ integ-hardening: check
 	python3 tests/integ/test_quic.py ./titer || [ $$? = 77 ]
 	@$(MIN)
 	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer
+	python3 tests/integ/test_upgrade_supervised.py ./titer
 
 # binary upgrades only
 integ-upgrade: check
 	@$(MIN)
 	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer
+	python3 tests/integ/test_upgrade_supervised.py ./titer
 
 # the shipped systemd units with the user's own service manager (skipped without one)
 integ-systemd: titer
@@ -522,6 +625,7 @@ integ-proxy: check
 	python3 tests/integ/test_keepalive.py ./titer
 	python3 tests/integ/test_keepalive_window.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
+	python3 tests/integ/test_connect_alternates.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_answers.py ./titer
 	python3 tests/integ/test_ownsockets.py ./titer
 	python3 tests/integ/test_sni.py ./titer
@@ -553,10 +657,16 @@ check: titer test-only $(if $(FEAT_OFF),,check-min)
 	@tests/cli/test_features.sh ./titer "$(FEAT_ON)"
 	@packaging/test-openwrt-dirs.sh > build/test-openwrt-dirs.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-openwrt-dirs.out; exit 1; }; tail -1 build/test-openwrt-dirs.out
+	@packaging/test-openrc-running.sh > build/test-openrc-running.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
+	  { cat build/test-openrc-running.out; exit 1; }; tail -1 build/test-openrc-running.out
+	@packaging/test-freebsd-rc-signal.sh > build/test-freebsd-rc-signal.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
+	  { cat build/test-freebsd-rc-signal.out; exit 1; }; tail -1 build/test-freebsd-rc-signal.out
 	@tests/cli/test_syschange.sh ./titer > build/test-syschange.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-syschange.out; exit 1; }; tail -1 build/test-syschange.out
 	@tests/cli/test_unit_distros.sh > build/test-unit-distros.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-unit-distros.out; exit 1; }; tail -1 build/test-unit-distros.out
+	@tests/cli/test_i386_align.sh > build/test-i386-align.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
+	  { cat build/test-i386-align.out; exit 1; }; tail -1 build/test-i386-align.out
 	$(call FULL_ONLY,@tests/cli/test_cli.sh ./titer)
 	$(call DEFAULT_ONLY,@python3 tests/doctest.py ./titer)
 	@tests/cli/test_dist.sh > build/test-dist.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
@@ -565,6 +675,8 @@ check: titer test-only $(if $(FEAT_OFF),,check-min)
 	  { cat build/test-ci.out; exit 1; }; tail -1 build/test-ci.out
 	@tests/cli/test_feedsign.sh > build/test-feedsign.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-feedsign.out; exit 1; }; tail -1 build/test-feedsign.out
+	@tests/cli/test_build_id.sh > build/test-build-id.out 2>&1 || { cat build/test-build-id.out; exit 1; }; \
+	  tail -1 build/test-build-id.out
 	@tests/cli/test_monitoring_pkg.sh > build/test-monitoring-pkg.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
 	  { cat build/test-monitoring-pkg.out; exit 1; }; tail -1 build/test-monitoring-pkg.out
 	@tests/cli/test_cross_binfmt.sh > build/test-cross-binfmt.out 2>&1; r=$$?; [ $$r = 0 ] || [ $$r = 77 ] || \
@@ -573,6 +685,12 @@ check: titer test-only $(if $(FEAT_OFF),,check-min)
 	  { cat build/test-config-set.out; exit 1; }; tail -1 build/test-config-set.out
 	@python3 tests/test_mutate_runner.py > build/test-mutate-runner.out 2>&1 || \
 	  { cat build/test-mutate-runner.out; exit 1; }; tail -1 build/test-mutate-runner.out
+	@python3 tests/test_netlab_bridge.py > build/test-netlab-bridge.out 2>&1 || \
+	  { cat build/test-netlab-bridge.out; exit 1; }; tail -1 build/test-netlab-bridge.out
+	@python3 tests/test_ports.py > build/test-ports.out 2>&1 || \
+	  { cat build/test-ports.out; exit 1; }; tail -1 build/test-ports.out
+	@tests/cli/test_stop_titer.sh > build/test-stop-titer.out 2>&1 || \
+	  { cat build/test-stop-titer.out; exit 1; }; tail -1 build/test-stop-titer.out
 	@python3 tests/test_doctest.py ./titer > build/test-doctest.out 2>&1 || \
 	  { cat build/test-doctest.out; exit 1; }; tail -1 build/test-doctest.out
 	@python3 tests/test_handbook_check.py > build/test-handbook-check.out 2>&1 || \
@@ -590,10 +708,12 @@ asan:
 	$(MAKE) --no-print-directory clean-test
 	rm -rf build/obj titer
 
+# ThreadSanitizer needs the address space without randomization: setarch -R on Linux, proccontrol -m aslr on FreeBSD
+NO_ASLR = $(if $(filter FreeBSD,$(UNAME_S)),proccontrol -m aslr -s disable,setarch $$(uname -m) -R)
 tsan:
 	$(MAKE) --no-print-directory clean-test
 	rm -rf build/obj titer
-	setarch $$(uname -m) -R $(MAKE) --no-print-directory test-only CFLAGS="-g -O1 -fsanitize=thread"
+	$(NO_ASLR) $(MAKE) --no-print-directory test-only CFLAGS="-g -O1 -fsanitize=thread"
 	$(MAKE) --no-print-directory clean-test
 	rm -rf build/obj titer
 
@@ -648,18 +768,51 @@ install-systemd:
 
 # OpenBSD (docs/INSTALL.md "OpenBSD"): titer, titerctl and the manual pages, the rc.d(8) script, and titer.conf
 # with its sockets in /var/run/titer and the user _titer (an existing titer.conf or rules.conf is kept)
-install-openbsd: titer
+install-openbsd: titer titer-supervise titer-opener
 	install -d -m 755 $(DESTDIR)$(SBINDIR) $(DESTDIR)$(MANDIR)/man5 $(DESTDIR)$(MANDIR)/man8 \
-	  $(DESTDIR)$(SYSCONFDIR)/rc.d $(DESTDIR)$(SYSCONFDIR)/titer
+	  $(DESTDIR)$(SYSCONFDIR)/rc.d $(DESTDIR)$(SYSCONFDIR)/titer $(DESTDIR)$(PREFIX)/share/examples/titer
 	install -m 755 titer $(DESTDIR)$(SBINDIR)/titer
+	install -m 755 titer-supervise $(DESTDIR)$(SBINDIR)/titer-supervise
+	install -d -m 755 $(DESTDIR)$(PREFIX)/libexec/titer
+	install -m 755 titer-opener $(DESTDIR)$(PREFIX)/libexec/titer/titer-opener
+	sed 's,/usr/local/libexec/titer/titer-opener,$(PREFIX)/libexec/titer/titer-opener,g' packaging/openbsd/titeropener.rc \
+	  > $(DESTDIR)$(SYSCONFDIR)/rc.d/titeropener
+	chmod 555 $(DESTDIR)$(SYSCONFDIR)/rc.d/titeropener
+	install -m 644 packaging/openbsd/newsyslog.conf $(DESTDIR)$(PREFIX)/share/examples/titer/newsyslog.conf
 	ln -sf titer $(DESTDIR)$(SBINDIR)/titerctl
-	install -m 644 man/titer.8 man/titerctl.8 $(DESTDIR)$(MANDIR)/man8/
+	install -m 644 man/titer.8 man/titerctl.8 man/titer-opener.8 $(DESTDIR)$(MANDIR)/man8/
 	install -m 644 man/titer.conf.5 $(DESTDIR)$(MANDIR)/man5/
 	sed 's,/usr/local/sbin/titer,$(SBINDIR)/titer,g' packaging/openbsd/titer.rc > $(DESTDIR)$(SYSCONFDIR)/rc.d/titer
 	chmod 555 $(DESTDIR)$(SYSCONFDIR)/rc.d/titer
 	test -e $(DESTDIR)$(SYSCONFDIR)/titer/titer.conf || { sed 's,/run/titer/,/var/run/titer/,g' packaging/etc/titer.conf; \
 	  printf '\n# the user titer switches to once its listeners are open\nuser _titer\n# titer'"'"'s own messages (rc.d puts it in the background)\nerror_log syslog\n'; } > $(DESTDIR)$(SYSCONFDIR)/titer/titer.conf
 	test -e $(DESTDIR)$(SYSCONFDIR)/titer/rules.conf || install -m 644 packaging/etc/rules.conf $(DESTDIR)$(SYSCONFDIR)/titer/rules.conf
+# FreeBSD (docs/INSTALL.md "FreeBSD"): titer, titerctl and the manual pages, the rc(8) script under daemon(8), and
+# titer.conf in PREFIX/etc/titer (hier(7): the configuration of a program not of the base system) with its sockets in
+# /var/run/titer and its messages to syslog (an existing titer.conf or rules.conf is kept)
+FREEBSD_ETC ?= $(PREFIX)/etc
+# titer.conf and rules.conf are installed only where neither a file nor a link has the name (the directory may be
+# titer's user's, docs/INSTALL.md), by install(1), which puts a new file in place by a rename: no link is written
+# through. The FreeBSD titer.conf is made in the build tree first.
+build/freebsd/titer.conf: packaging/etc/titer.conf
+	mkdir -p build/freebsd
+	{ sed 's,/run/titer/,/var/run/titer/,g' packaging/etc/titer.conf; \
+	  printf '\n# titer'"'"'s own messages (daemon(8) and titer-supervise keep it in the background)\nerror_log syslog\n'; } > $@
+install-freebsd: titer titer-supervise build/freebsd/titer.conf
+	install -d -m 755 $(DESTDIR)$(SBINDIR) $(DESTDIR)$(MANDIR)/man5 $(DESTDIR)$(MANDIR)/man8 \
+	  $(DESTDIR)$(FREEBSD_ETC)/rc.d $(DESTDIR)$(FREEBSD_ETC)/titer
+	install -m 755 titer $(DESTDIR)$(SBINDIR)/titer
+	install -m 755 titer-supervise $(DESTDIR)$(SBINDIR)/titer-supervise
+	ln -sf titer $(DESTDIR)$(SBINDIR)/titerctl
+	install -m 644 man/titer.8 man/titerctl.8 $(DESTDIR)$(MANDIR)/man8/
+	install -m 644 man/titer.conf.5 $(DESTDIR)$(MANDIR)/man5/
+	sed -e 's,/usr/local/sbin/titer,$(SBINDIR)/titer,g' -e 's,/usr/local/etc/titer,$(FREEBSD_ETC)/titer,g' \
+	  -e 's,/usr/local/etc/rc.d,$(FREEBSD_ETC)/rc.d,g' packaging/freebsd/titer.rc > $(DESTDIR)$(FREEBSD_ETC)/rc.d/titer
+	chmod 555 $(DESTDIR)$(FREEBSD_ETC)/rc.d/titer
+	test -e $(DESTDIR)$(FREEBSD_ETC)/titer/titer.conf || test -L $(DESTDIR)$(FREEBSD_ETC)/titer/titer.conf || \
+	  install -m 644 build/freebsd/titer.conf $(DESTDIR)$(FREEBSD_ETC)/titer/titer.conf
+	test -e $(DESTDIR)$(FREEBSD_ETC)/titer/rules.conf || test -L $(DESTDIR)$(FREEBSD_ETC)/titer/rules.conf || \
+	  install -m 644 packaging/etc/rules.conf $(DESTDIR)$(FREEBSD_ETC)/titer/rules.conf
 
 # the OpenRC script and its settings (Alpine; docs/INSTALL.md "Alpine")
 install-openrc:
@@ -709,29 +862,37 @@ EXAMPLES := chain-edge=via,httpproxy,socks chain-hq=via,httpproxy dns=lists,rate
             gateway=ja4,lists,classifier,ratelimit,admin quic=ja4,admin,quic reverse=balance,ratelimit,proxyproto,admin \
             sources=lists,netsrc,account,admin,events titer=ja4,balance,proxyproto,admin
 EXAMPLE_RULES_titer := rules.conf
-EXAMPLE_FILES_forward := users.example pages/deny.html pages/error.html
+EXAMPLE_FILES_forward := users.example pages/auth.html pages/deny.html pages/error.html pages/limit.html
 EXAMPLE_FILES_dns := lists/ads.hosts
 EXAMPLE_FILES_gateway := lists/ads.hosts lists/work.txt
 comma := ,
 EXAMPLES_ON := $(foreach e,$(EXAMPLES),$(if $(filter-out $(FEAT_ON),$(subst $(comma), ,$(lastword $(subst =, ,$(e))))),,$(firstword $(subst =, ,$(e)))))
 EXAMPLE_SET := $(sort $(foreach n,$(EXAMPLES_ON),$(n).conf $(or $(EXAMPLE_RULES_$(n)),$(n).rules) $(EXAMPLE_FILES_$(n))))
+# FreeBSD and OpenBSD: no systemd units among the examples (the fetcher's schedule is cron(8) there)
+ifneq ($(filter FreeBSD OpenBSD,$(UNAME_S)),)
+EXAMPLE_SET := $(filter-out %.service %.timer,$(EXAMPLE_SET))
+endif
 
 list-examples:
 	@$(if $(EXAMPLE_SET),printf '%s\n' $(EXAMPLE_SET),:)
 
 # the examples of FEATURES into $(SYSCONFDIR)/titer/examples, the directories mode 0755 (titer refuses a pages
 # directory others may write to); an existing file is kept
+# EXAMPLESDIR: where install-examples puts them (a package may name a directory of root's outside that of titer.conf,
+# such as /usr/local/share/examples/titer of hier(7))
+EXAMPLESDIR ?= $(SYSCONFDIR)/titer/examples
 install-examples:
-	$(if $(EXAMPLE_SET),install -d -m 755 $(sort $(dir $(EXAMPLE_SET:%=$(DESTDIR)$(SYSCONFDIR)/titer/examples/%))))
-	for f in $(EXAMPLE_SET); do test -e $(DESTDIR)$(SYSCONFDIR)/titer/examples/$$f \
-	  || install -m 644 examples/$$f $(DESTDIR)$(SYSCONFDIR)/titer/examples/$$f; done
+	$(if $(EXAMPLE_SET),install -d -m 755 $(sort $(dir $(EXAMPLE_SET:%=$(DESTDIR)$(EXAMPLESDIR)/%))))
+	for f in $(EXAMPLE_SET); do test -e $(DESTDIR)$(EXAMPLESDIR)/$$f \
+	  || install -m 644 examples/$$f $(DESTDIR)$(EXAMPLESDIR)/$$f; done
 
 # /etc/titer/titer.conf and rules.conf as the packages install them, and the examples (an existing file is kept)
 install-config: install-examples
 	install -d -m 755 $(DESTDIR)$(SYSCONFDIR)/titer
 	for f in titer.conf rules.conf; do test -e $(DESTDIR)$(SYSCONFDIR)/titer/$$f \
 	  || install -m 644 packaging/etc/$$f $(DESTDIR)$(SYSCONFDIR)/titer/$$f; done
-	install -D -m 644 packaging/logrotate/titer $(DESTDIR)$(SYSCONFDIR)/logrotate.d/titer
+	install -d -m 755 $(DESTDIR)$(SYSCONFDIR)/logrotate.d
+	install -m 644 packaging/logrotate/titer $(DESTDIR)$(SYSCONFDIR)/logrotate.d/titer
 
 # the documentation for administrators (the handbook, its chapters and diagrams, the references it links to) and
 # the example configurations
@@ -749,7 +910,7 @@ install-doc:
 	install -m 644 $(filter docs/%,$(DOC_FILES)) $(DESTDIR)$(DOCDIR)/docs/
 	install -m 644 docs/handbook/[0-9][0-9]-*.md $(DESTDIR)$(DOCDIR)/docs/handbook/
 	install -m 644 docs/img/*.svg $(DESTDIR)$(DOCDIR)/docs/img/
-	install -m 644 $$({ if $(IN_GIT); then git ls-files examples; else find examples -maxdepth 1 -type f; fi; } \
+	install -m 644 $$({ if $(IN_GIT); then git ls-files examples | grep -v '^examples/.*/'; else find examples -maxdepth 1 -type f; fi; } \
 	  | grep -v $(DOC_EXAMPLES_SKIP) | sort) $(DESTDIR)$(DOCDIR)/examples/
 	install -m 644 examples/lists/* $(DESTDIR)$(DOCDIR)/examples/lists/
 	install -m 644 examples/pages/* $(DESTDIR)$(DOCDIR)/examples/pages/
@@ -768,20 +929,22 @@ install-package: install install-systemd install-config install-doc install-lice
 # directories and the top-level files, without build outputs
 DIST_DIRS  := src tests docs man debian packaging tools examples .github .copr
 DIST_FILES := Makefile README.md CHANGELOG.md CONTRIBUTING.md LICENSE SECURITY.md THIRD-PARTY-NOTICES \
-              TRADEMARKS.md .gitignore .dockerignore
+              TRADEMARKS.md .gitignore .dockerignore .titer-build
 DIST_SKIP  := -e '^debian/titer/' -e '^debian/titer-doc/' -e '^debian/titer-monitoring/' -e '^debian/\.debhelper/' \
               -e '^debian/files$$' -e '\.substvars$$' -e '\.debhelper\.log$$' -e '^debian/debhelper-build-stamp$$' \
               -e '^access\.log$$' -e '/__pycache__/' -e '\.pyc$$'
 # With SOURCE_DATE_EPOCH in the environment (the time of the released commit) the tarball does not depend on the
 # checkout it is made from: every member has that time, owner and group 0 and the modes 644 or 755, the members are
 # in the order of their names, and the gzip header holds neither a name nor a time.
+# GNU tar's options (--transform, --mtime, --owner, --mode): tar on Linux, gtar (the package gtar) on FreeBSD
+DIST_TAR   := $(if $(filter FreeBSD,$(shell uname -s)),gtar,tar)
 DIST_FIXED = $(if $(SOURCE_DATE_EPOCH),--mtime=@$(SOURCE_DATE_EPOCH) --owner=0 --group=0 --numeric-owner --mode=u+rw$(comma)go+r-w)
 dist:
 	mkdir -p build
 	{ if $(IN_GIT); then git ls-files --cached; \
 	  else find $(DIST_DIRS) -type f; ls -d $(DIST_FILES) 2> /dev/null; fi; } | LC_ALL=C sort -u \
 	  | grep -v $(DIST_SKIP) \
-	  | tar --transform 's,^,titer-$(VERSION)/,' $(DIST_FIXED) -I 'gzip -n' -cf build/titer-$(VERSION).tar.gz -T -
+	  | $(DIST_TAR) --transform 's,^,titer-$(VERSION)/,' $(DIST_FIXED) -I 'gzip -n' -cf build/titer-$(VERSION).tar.gz -T -
 	@echo build/titer-$(VERSION).tar.gz
 
 # native packages for this system (docs/INSTALL.md "Building the packages"); binary packages only, no source
@@ -846,6 +1009,6 @@ test-unit-restart:
 	packaging/test-unit-restart.sh $(UNITRESTART_DIR)
 
 clean:
-	rm -rf build titer
+	rm -rf build titer titer-supervise titer-opener
 
-.PHONY: gate servers-images integ-servers integ-handbook monitoring-tools integ-dashboard integ-cloud integ-kube integ-proxyproto-servers integ-units integ-dhcp integ-messages monitoring-password monitoring-up monitoring-down all features-matrix features-labs sizes sizes-measure cross cross-glibc check-min test-bins test check integ integ-quick integ-balance integ-sources integ-main integ-admin integ-headers integ-proxy integ-dns integ-quic integ-faults integ-hardening integ-upgrade integ-systemd asan tsan valgrind test-only clean-test mutate static install install-systemd install-openbsd install-openrc install-monitoring install-monitoring-systemd install-monitoring-openrc install-examples list-examples config-tarball install-config install-doc install-licences install-package dist rpm deb apk container container-test docker-test openwrt openwrt-test clean
+.PHONY: gate servers-images integ-servers integ-handbook monitoring-tools integ-dashboard integ-cloud integ-kube integ-proxyproto-servers integ-units integ-dhcp integ-messages monitoring-password monitoring-up monitoring-down all features-matrix features-labs sizes sizes-measure cross cross-glibc check-min test-bins test check integ integ-quick integ-balance integ-sources integ-main integ-admin integ-headers integ-proxy integ-dns integ-quic integ-faults integ-hardening integ-upgrade integ-systemd asan tsan valgrind test-only clean-test mutate static install install-systemd install-openbsd install-freebsd install-openrc install-monitoring install-monitoring-systemd install-monitoring-openrc install-examples list-examples config-tarball install-config install-doc install-licences install-package dist rpm deb apk container container-test docker-test openwrt openwrt-test clean

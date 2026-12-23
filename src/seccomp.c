@@ -241,6 +241,13 @@ static void prog_id(const struct sock_filter *f, size_t n, char id[17])
     snprintf(id, 17, "%016llx", (unsigned long long)h);
 }
 
+/* the routing table of OpenBSD's pledge (src/pledge.c); on Linux a mark is SO_MARK, kept by CAP_NET_ADMIN (priv.c) */
+void seccomp_route(bool on) { (void)on; }
+bool seccomp_route_ok(void) { return true; }
+void seccomp_route_dev(bool on) { (void)on; }
+bool seccomp_route_dev_ok(void) { return true; }
+void seccomp_recvfd(bool on) { (void)on; }
+
 bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen)
 {
     if (!inherited)
@@ -264,7 +271,7 @@ bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen)
     /* a filter that ends the process stays with every process it starts: one that allows other calls than this
      * binary's (another version or build, or other filter settings) would end this process at the first
      * call it does not allow, so this binary does not take over */
-    if (had && !strcmp(had, "yes") && had_id && SC_ARCH) {
+    if (had && !strcmp(had, "yes") && had_id && SC_ARCH != 0) {
         size_t n = seccomp_build(SC_YES, f, sizeof f / sizeof f[0]);
         prog_id(f, n, id);
         if (n && strcmp(had_id, id)) {

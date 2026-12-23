@@ -8,7 +8,7 @@
 # System changes still recorded (titer system apply without the OpenRC service, whose titer-openrc takes them back
 # itself): taken back once the apk transaction is over, unless a titer is at /usr/sbin/titer again then (the binary
 # of a package that provides titer-bin keeps them); a copy of this binary does it (bounded: 600 s for apk to end).
-if [ -s /var/lib/titer/changes.json ] && cp /usr/sbin/titer /run/titer.undo 2> /dev/null; then
+if { [ -s /var/lib/titer-system/changes.json ] || [ -s /var/lib/titer/changes.json ]; } && cp /usr/sbin/titer /run/titer.undo 2> /dev/null; then
 	setsid sh -c '
 		i=0
 		while kill -0 "$1" 2> /dev/null && [ $i -lt 6000 ]; do i=$((i + 1)); sleep 0.1; done

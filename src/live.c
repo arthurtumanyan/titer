@@ -21,6 +21,8 @@ typedef struct {
     px_users   *admin_users;
     denypage   *page;             /* deny_page, read for this version (NULL: the built-in page) */
     denypage   *epage;            /* error_page, the same */
+    denypage   *apage;            /* auth_page, the same */
+    denypage   *lpage;            /* limit_page, the same */
     atomic_uint refs;
 } parts;
 
@@ -48,6 +50,8 @@ static void parts_release(parts *p)
     px_users_free(p->admin_users);
     dp_free(p->page);
     dp_free(p->epage);
+    dp_free(p->apage);
+    dp_free(p->lpage);
     free(p);
 }
 
@@ -79,7 +83,9 @@ const config *live_new(const config *c, char *err, size_t errlen)
         return NULL;
     }
     if ((c->deny_page[0] && !(p->page = dp_load(c->deny_page, priv_uid(c), err, errlen))) ||
-        (c->error_page[0] && !(p->epage = dp_load_as("error_page", c->error_page, priv_uid(c), err, errlen)))) {
+        (c->error_page[0] && !(p->epage = dp_load_as("error_page", c->error_page, priv_uid(c), err, errlen))) ||
+        (c->auth_page[0] && !(p->apage = dp_load_as("auth_page", c->auth_page, priv_uid(c), err, errlen))) ||
+        (c->limit_page[0] && !(p->lpage = dp_load_as("limit_page", c->limit_page, priv_uid(c), err, errlen)))) {
         live_release_parts(l);
         return NULL;
     }
@@ -171,6 +177,8 @@ void live_users_drop(const px_users *u) { px_users_free((px_users *)(uintptr_t)u
 const px_users *live_admin_users(const config *cfg) { return of(cfg)->p->admin_users; }
 const denypage *live_deny_page(const config *cfg) { return cfg ? of(cfg)->p->page : NULL; }
 const denypage *live_error_page(const config *cfg) { return cfg ? of(cfg)->p->epage : NULL; }
+const denypage *live_auth_page(const config *cfg) { return cfg ? of(cfg)->p->apage : NULL; }
+const denypage *live_limit_page(const config *cfg) { return cfg ? of(cfg)->p->lpage : NULL; }
 
 /* off, syslog or a file: a reload may name another file, not change the kind */
 static int log_kind(const char *path) { return !path[0] ? 0 : !strcmp(path, "syslog") ? 1 : 2; }

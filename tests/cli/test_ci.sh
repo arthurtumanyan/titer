@@ -42,17 +42,23 @@ command -v python3 > /dev/null 2>&1 && python3 -c 'import yaml' 2> /dev/null || 
 top=$(cd "$(dirname "$0")/../.." && pwd)
 sc=$top/.github/scripts
 tmp=$(mktemp -d) || exit 1
-trap 'gpgconf --homedir "$tmp/gpg" --kill all 2> /dev/null; rm -rf "$tmp"' EXIT
+# the gpg homes in a short directory of their own: gpg-agent's sockets are in the home where there is no /run/user
+# (FreeBSD), and a unix socket path holds 103 bytes there, less than $tmp's path in a deep tree (tests/mutate.py)
+gh=$(mktemp -d /tmp/tci-gpg.XXXXXX) || exit 1
+trap 'gpgconf --homedir "$gh/gpg" --kill all 2> /dev/null; rm -rf "$tmp" "$gh"' EXIT
 fail=0
 ok() { echo "ok   $*"; }
 no() { echo "FAIL $*"; fail=1; }
+# sed -i of GNU and BSD sed differ (BSD takes the next word as the suffix): an in-place edit both accept, the
+# file's mode kept
+sedi() { sed "$1" "$2" > "$2.sedi" && cat "$2.sedi" > "$2" && rm -f "$2.sedi"; }
 
 # ---- the rules of the workflows
 python3 "$top/tests/workflows_check.py" "$top" > "$tmp/wf.out" 2>&1 && ok "workflows: the rules hold in this tree" \
     || no "workflows of this tree: $(cat "$tmp/wf.out")"
 plant() {   # plant NAME FILE SED-EXPRESSION WORDS-OF-THE-FAULT
     rm -rf "$tmp/wf" && mkdir -p "$tmp/wf/.github" && cp -r "$top/.github/workflows" "$tmp/wf/.github/" || exit 1
-    sed -i "$3" "$tmp/wf/.github/workflows/$2"
+    sedi "$3" "$tmp/wf/.github/workflows/$2"
     if cmp -s "$tmp/wf/.github/workflows/$2" "$top/.github/workflows/$2"; then no "workflows: $1 was not planted in $2"; return; fi
     python3 "$top/tests/workflows_check.py" "$tmp/wf" > "$tmp/wf.out" 2>&1
     [ $? = 1 ] && grep -q "^$2: .*$4" "$tmp/wf.out" && ok "workflows: $1 is found" || no "workflows: $1 not found: $(cat "$tmp/wf.out")"
@@ -63,7 +69,8 @@ plant "a workflow whose token writes" ci.yml 's/^  contents: read$/  contents: w
 plant "the trigger pull_request_target" ci.yml 's/^  pull_request:$/  pull_request_target:/' "pull_request_target"
 plant "an expression inside a script" ci.yml 's|^          "\$CC" --version$|          echo "${{ github.head_ref }}"|' "expression inside the script"
 plant "a secret outside the environment" release.yml '/^    environment: release$/d' "secret is read outside"
-plant "a second job of the environment release" release.yml '/^  version:$/a\    environment: release' "more than one job of the environment"
+plant "a second job of the environment release" release.yml '/^  version:$/a\
+\    environment: release' "more than one job of the environment"
 plant "a job without a time limit" latest.yml '/^    timeout-minutes:/d' "no timeout-minutes"
 
 # ---- version.sh
@@ -87,14 +94,14 @@ refused() {     # refused WHAT WORDS [TAG]
 refused "the tag of another version" "the tag is v2.3.5" v2.3.5
 refused "a tag without the v" "not vX.Y.Z" 2.3.4
 refused "a tag with a suffix" "not vX.Y.Z" v2.3.4-rc1
-sed -i 's/^Version:.*/Version: 2.3.5/' "$tmp/v/packaging/titer.spec"; refused "a spec of another version" "titer.spec has Version 2.3.5"
-tree 2.3.4; sed -i 's/^pkgver=.*/pkgver=2.3/' "$tmp/v/packaging/alpine/APKBUILD"; refused "an APKBUILD of another version" "APKBUILD has pkgver 2.3"
-tree 2.3.4; sed -i 's/^PKG_VERSION:=.*/PKG_VERSION:=2.3.5/' "$tmp/v/packaging/openwrt/net/titer/Makefile"
+sedi 's/^Version:.*/Version: 2.3.5/' "$tmp/v/packaging/titer.spec"; refused "a spec of another version" "titer.spec has Version 2.3.5"
+tree 2.3.4; sedi 's/^pkgver=.*/pkgver=2.3/' "$tmp/v/packaging/alpine/APKBUILD"; refused "an APKBUILD of another version" "APKBUILD has pkgver 2.3"
+tree 2.3.4; sedi 's/^PKG_VERSION:=.*/PKG_VERSION:=2.3.5/' "$tmp/v/packaging/openwrt/net/titer/Makefile"
 refused "an OpenWrt Makefile of another version" "Makefile has PKG_VERSION 2.3.5"
-tree 2.3.4; sed -i '1s/2.3.4/2.3.40/' "$tmp/v/debian/changelog"; refused "a debian/changelog of another version" "debian/changelog starts with 2.3.40"
-tree 2.3.4; sed -i '1s/2.3.4/2.3.4-2/' "$tmp/v/debian/changelog"
+tree 2.3.4; sedi '1s/2.3.4/2.3.40/' "$tmp/v/debian/changelog"; refused "a debian/changelog of another version" "debian/changelog starts with 2.3.40"
+tree 2.3.4; sedi '1s/2.3.4/2.3.4-2/' "$tmp/v/debian/changelog"
 [ "$(ver)" = 2.3.4 ] && ok "version: a package revision in debian/changelog is taken" || no "version with a package revision: $(cat "$tmp/err")"
-tree 2.3.4; sed -i 's/^## 2.3.4$/## Unreleased/' "$tmp/v/CHANGELOG.md"; refused "a changelog without the section" 'no section "## 2.3.4"'
+tree 2.3.4; sedi 's/^## 2.3.4$/## Unreleased/' "$tmp/v/CHANGELOG.md"; refused "a changelog without the section" 'no section "## 2.3.4"'
 # the version files of this tree (its changelog apart: a scratch one with the section)
 tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD packaging/openwrt/net/titer/Makefile debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
 real=$(sed -n 's/.*TITER_VERSION "\(.*\)"/\1/p' "$top/src/titer.h")
@@ -137,11 +144,11 @@ echo two > "$a/deb-arm64/titer_1.0.0_arm64.deb"; echo doc > "$a/deb-arm64/titer-
 echo src > "$a/source/titer-1.0.0.tar.gz"
 sh "$sc/assets.sh" "$a" "$tmp/rel" > /dev/null 2> "$tmp/err" && (cd "$tmp/rel" && sha256sum -c --quiet --strict SHA256SUMS) \
     && [ "$(names "$tmp/rel")" = "SHA256SUMS titer-1.0.0.tar.gz titer-doc_1.0.0_all.deb titer_1.0.0_amd64.deb titer_1.0.0_arm64.deb " ] \
-    && [ "$(wc -l < "$tmp/rel/SHA256SUMS")" = 4 ] && ok "assets: the files of every job once, SHA256SUMS over them" \
+    && [ "$(wc -l < "$tmp/rel/SHA256SUMS")" -eq 4 ] && ok "assets: the files of every job once, SHA256SUMS over them" \
     || no "assets: $(names "$tmp/rel") $(cat "$tmp/err")"
 echo later > "$tmp/rel/titer-1.0.0.spdx.json"; echo sig > "$tmp/rel/SHA256SUMS.asc"
 sh "$sc/assets.sh" --sums "$tmp/rel" && (cd "$tmp/rel" && sha256sum -c --quiet --strict SHA256SUMS) \
-    && [ "$(wc -l < "$tmp/rel/SHA256SUMS")" = 5 ] && grep -q ' titer-1.0.0.spdx.json$' "$tmp/rel/SHA256SUMS" \
+    && [ "$(wc -l < "$tmp/rel/SHA256SUMS")" -eq 5 ] && grep -q ' titer-1.0.0.spdx.json$' "$tmp/rel/SHA256SUMS" \
     && ! grep -q SHA256SUMS "$tmp/rel/SHA256SUMS" && ok "assets: --sums takes a file added later, the list and its signature apart" \
     || no "assets --sums: $(cat "$tmp/rel/SHA256SUMS")"
 echo other > "$a/deb-arm64/titer-doc_1.0.0_all.deb"
@@ -197,7 +204,7 @@ out=$(snap 20261201 0123456); r=$?
     || no "snapshot a second time: status $r $(cat "$tmp/err")"
 tree 0; for f in src/titer.h packaging/titer.spec packaging/alpine/APKBUILD packaging/openwrt/net/titer/Makefile debian/changelog; do cp "$top/$f" "$tmp/v/$f"; done
 printf '## %s\n\n- x\n' "$real" > "$tmp/v/CHANGELOG.md"; mkdir -p "$tmp/v/.github"; cp -r "$sc" "$tmp/v/.github/"
-sed -i 's/^source="\$pkgname-\$pkgver.tar.gz"$/source="titer.tar.gz"/' "$tmp/v/packaging/alpine/APKBUILD"
+sedi 's/^source="\$pkgname-\$pkgver.tar.gz"$/source="titer.tar.gz"/' "$tmp/v/packaging/alpine/APKBUILD"
 out=$(snap 20261201 0123456); r=$?
 [ $r = 1 ] && grep -q "APKBUILD was not changed as expected" "$tmp/err" && ok "snapshot: an APKBUILD without the source line it rewrites is refused" \
     || no "snapshot of another APKBUILD: status $r $(cat "$tmp/err")"
@@ -246,7 +253,7 @@ plantpin() {    # plantpin NAME FILE SED-EXPRESSION WORD
     rm -rf "$tmp/pin" && mkdir -p "$tmp/pin/packaging/openwrt" "$tmp/pin/.github/workflows" || exit 1
     cp "$top/packaging/openwrt-build.sh" "$top/packaging/openwrt-feed.sh" "$tmp/pin/packaging/"
     cp "$top/packaging/openwrt/sdk.digests" "$tmp/pin/packaging/openwrt/"; cp "$top/.github/workflows/release.yml" "$tmp/pin/.github/workflows/"
-    sed -i "$3" "$tmp/pin/$2"
+    sedi "$3" "$tmp/pin/$2"
     if cmp -s "$tmp/pin/$2" "$top/$2"; then no "openwrt pins: $1 was not planted"; return; fi
     case $(pins "$tmp/pin") in *"$4"*) ok "openwrt pins: $1 is found" ;; *) no "openwrt pins: $1 not found" ;; esac
 }
@@ -334,17 +341,17 @@ PY
 
 # ---- key.sh
 if command -v gpg > /dev/null 2>&1; then
-    g=$tmp/gpg; mkdir -m 700 "$g"
+    g=$gh/gpg; mkdir -m 700 "$g"
     gen() { gpg --homedir "$g" --batch --quiet --pinentry-mode loopback --passphrase '' "$@" 2>> "$tmp/gpg.err"; }
     gen --quick-generate-key "titer test <test@example.org>" ed25519 cert never
     fpr=$(gpg --homedir "$g" --batch --list-keys --with-colons 2> /dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
     gen --quick-add-key "$fpr" ed25519 sign never
     gen --quick-add-key "$fpr" cv25519 encr never
     key() {     # key EXPORT-OPTION [RELEASE_KEY]: key.sh on that export, in a keyring of its own
-        rm -rf "$tmp/k" && mkdir -m 700 "$tmp/k"
+        rm -rf "$gh/k" && mkdir -m 700 "$gh/k"
         RELEASE_SIGNING_KEY=$(gpg --homedir "$g" --batch --armor --pinentry-mode loopback --passphrase '' "$1" "${3:-$fpr}" 2>> "$tmp/gpg.err") \
-            GNUPGHOME=$tmp/k RELEASE_KEY=${2-$fpr} sh "$sc/key.sh" 2> "$tmp/err"
-        r=$?; gpgconf --homedir "$tmp/k" --kill all 2> /dev/null; return $r
+            GNUPGHOME=$gh/k RELEASE_KEY=${2-$fpr} sh "$sc/key.sh" 2> "$tmp/err"
+        r=$?; gpgconf --homedir "$gh/k" --kill all 2> /dev/null; return $r
     }
     if [ -z "$fpr" ]; then no "key: no test key was made: $(cat "$tmp/gpg.err")"; else
     out=$(key --export-secret-subkeys) && [ "$out" = "$fpr" ] && ok "key: the export of the subkeys alone is taken and signs" \
@@ -362,7 +369,7 @@ if command -v gpg > /dev/null 2>&1; then
     [ $r = 1 ] && [ -z "$out" ] && grep -q "no usable secret subkey that signs" "$tmp/err" && ok "key: a key without a signing subkey is refused" \
         || no "key without a signing subkey: status $r $(cat "$tmp/err")"
     fi
-    mkdir -m 700 "$tmp/k2"; RELEASE_SIGNING_KEY='' GNUPGHOME=$tmp/k2 sh "$sc/key.sh" > /dev/null 2> "$tmp/err"
+    mkdir -m 700 "$gh/k2"; RELEASE_SIGNING_KEY='' GNUPGHOME=$gh/k2 sh "$sc/key.sh" > /dev/null 2> "$tmp/err"
     [ $? = 2 ] && ok "key: an empty RELEASE_SIGNING_KEY is refused" || no "key without the variable: $(cat "$tmp/err")"
 else
     echo "skip key.sh: no gpg"

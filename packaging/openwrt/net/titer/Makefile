@@ -106,9 +106,9 @@ MAKE_FLAGS += \
 # the example configurations of /etc/titer/examples (not active) whose features the variant has: what
 # "make list-examples FEATURES=..." of titer's Makefile prints (tests/test_config_set.py holds the two equal)
 TITER_EXAMPLES_full:=chain-edge.conf chain-edge.rules chain-hq.conf chain-hq.rules dns.conf dns.rules elite.conf \
-	elite.rules forward.conf forward.rules gateway.conf gateway.rules lists/ads.hosts lists/work.txt pages/deny.html \
-	pages/error.html quic.conf quic.rules reverse.conf reverse.rules rules.conf sources.conf sources.rules titer.conf \
-	users.example
+	elite.rules forward.conf forward.rules gateway.conf gateway.rules lists/ads.hosts lists/work.txt pages/auth.html \
+	pages/deny.html pages/error.html pages/limit.html quic.conf quic.rules reverse.conf reverse.rules rules.conf \
+	sources.conf sources.rules titer.conf users.example
 TITER_EXAMPLES_forward:=chain-hq.conf chain-hq.rules
 TITER_EXAMPLES_mini:=
 
@@ -124,7 +124,7 @@ define Package/titer/conffiles
 /etc/config/titer
 /etc/titer/titer.conf
 /etc/titer/rules.conf
-$(subst $(TITER_SPACE),$(TITER_NEWLINE),$(strip $(addprefix /etc/titer/examples/,$(TITER_EXAMPLES_$(BUILD_VARIANT)))))
+$(subst $(TITER_SPACE),$(TITER_NEWLINE),$(strip $(addprefix /etc/titer/examples/,$(TITER_EXAMPLES_$(BUILD_VARIANT))) $(TITER_BLOCKLISTS_$(BUILD_VARIANT))))
 endef
 Package/titer-forward/conffiles=$(Package/titer/conffiles)
 Package/titer-mini/conffiles=$(Package/titer/conffiles)
@@ -146,7 +146,7 @@ define Package/titer/postrm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || [ "$${PKG_UPGRADE}" = 1 ] || {
 	rm -rf /var/lib/titer /var/lib/titer-system /var/log/titer
-	rmdir /etc/titer/examples/* /etc/titer/examples /etc/titer /usr/share/doc/titer /usr/share/titer /usr/share/doc 2> /dev/null
+	rmdir /etc/titer/examples/* /etc/titer/examples /etc/titer/blocklists /etc/titer /usr/libexec/titer /usr/share/doc/titer /usr/share/titer /usr/share/doc 2> /dev/null
 }
 exit 0
 endef

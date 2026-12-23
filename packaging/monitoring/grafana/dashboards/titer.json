@@ -440,6 +440,66 @@
     {
       "id": 11,
       "type": "timeseries",
+      "title": "The router's own pages",
+      "description": "answers of the router's own hosts (pages_host) before any rule, by page and scheme; TLS requests for them answered with the alert unrecognized_name",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (page, scheme) (((rate(titer_internal_pages_total[1m]) and titer_internal_pages_total offset 1m) or (((titer_internal_pages_total unless titer_internal_pages_total offset 1m) and on (instance, job) (up offset 1m)) / 60) or rate(titer_internal_pages_total[1m])))",
+          "legendFormat": "{{page}} ({{scheme}})",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum by (reason) (((rate(titer_internal_page_failures_total[1m]) and titer_internal_page_failures_total offset 1m) or (((titer_internal_page_failures_total unless titer_internal_page_failures_total offset 1m) and on (instance, job) (up offset 1m)) / 60) or rate(titer_internal_page_failures_total[1m])))",
+          "legendFormat": "over TLS, the alert: {{reason}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "cps",
+          "noValue": "No Data",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
       "title": "Refused before any rule",
       "description": "connections refused before a rule could decide: limits, loops, bad PROXY lines...",
       "datasource": {
@@ -447,7 +507,7 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 14,
         "w": 12,
         "h": 8
@@ -487,7 +547,7 @@
       }
     },
     {
-      "id": 12,
+      "id": 13,
       "type": "timeseries",
       "title": "Failures by answer",
       "description": "connections that failed before anything was relayed, by what the client got: the error page (502, 504, 508; also of a CONNECT), the TLS alert, a SOCKS reply",
@@ -496,8 +556,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 14,
+        "x": 0,
+        "y": 22,
         "w": 12,
         "h": 8
       },
@@ -536,7 +596,7 @@
       }
     },
     {
-      "id": 13,
+      "id": 14,
       "type": "timeseries",
       "title": "Throughput",
       "description": "",
@@ -545,7 +605,7 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 22,
         "w": 12,
         "h": 8
@@ -596,7 +656,7 @@
       }
     },
     {
-      "id": 14,
+      "id": 15,
       "type": "timeseries",
       "title": "Open connections over time",
       "description": "",
@@ -605,8 +665,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 22,
+        "x": 0,
+        "y": 30,
         "w": 12,
         "h": 8
       },
@@ -656,20 +716,20 @@
       }
     },
     {
-      "id": 15,
+      "id": 16,
       "type": "row",
       "title": "Hosts (in the time range)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 30,
+        "y": 38,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 16,
+      "id": 17,
       "type": "barchart",
       "title": "Top hosts by bytes",
       "description": "bytes both ways per host name in the time range",
@@ -679,7 +739,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 31,
+        "y": 39,
         "w": 8,
         "h": 10
       },
@@ -742,7 +802,7 @@
       ]
     },
     {
-      "id": 17,
+      "id": 18,
       "type": "barchart",
       "title": "Top hosts by connections",
       "description": "finished connections per host name in the time range",
@@ -752,7 +812,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 31,
+        "y": 39,
         "w": 8,
         "h": 10
       },
@@ -815,7 +875,7 @@
       ]
     },
     {
-      "id": 18,
+      "id": 19,
       "type": "barchart",
       "title": "Top denied hosts",
       "description": "denied connections per host name in the time range",
@@ -825,7 +885,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 31,
+        "y": 39,
         "w": 8,
         "h": 10
       },
@@ -888,20 +948,20 @@
       ]
     },
     {
-      "id": 19,
+      "id": 20,
       "type": "row",
       "title": "Upstreams",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 41,
+        "y": 49,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 20,
+      "id": 21,
       "type": "timeseries",
       "title": "Upstreams up",
       "description": "",
@@ -911,7 +971,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 42,
+        "y": 50,
         "w": 12,
         "h": 7
       },
@@ -950,7 +1010,7 @@
       }
     },
     {
-      "id": 21,
+      "id": 22,
       "type": "timeseries",
       "title": "Connections per upstream",
       "description": "",
@@ -960,7 +1020,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 42,
+        "y": 50,
         "w": 12,
         "h": 7
       },
@@ -999,20 +1059,20 @@
       }
     },
     {
-      "id": 22,
+      "id": 23,
       "type": "row",
       "title": "QUIC, DNS, events",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 49,
+        "y": 57,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 23,
+      "id": 24,
       "type": "timeseries",
       "title": "QUIC flows ended",
       "description": "",
@@ -1022,7 +1082,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 50,
+        "y": 58,
         "w": 8,
         "h": 7
       },
@@ -1061,7 +1121,7 @@
       }
     },
     {
-      "id": 24,
+      "id": 25,
       "type": "timeseries",
       "title": "DNS queries",
       "description": "",
@@ -1071,7 +1131,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 50,
+        "y": 58,
         "w": 8,
         "h": 7
       },
@@ -1121,7 +1181,7 @@
       }
     },
     {
-      "id": 25,
+      "id": 26,
       "type": "timeseries",
       "title": "Deny events and accounting pushes",
       "description": "",
@@ -1131,7 +1191,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 50,
+        "y": 58,
         "w": 8,
         "h": 7
       },
@@ -1181,7 +1241,7 @@
       }
     },
     {
-      "id": 26,
+      "id": 27,
       "type": "timeseries",
       "title": "Forwarded traffic dropped (firewall_forward deny)",
       "description": "packets of the LAN's clients that titer did not take, dropped by firewall_forward deny, per protocol and destination port (VPNs, DNS to outside servers, other ports); empty without firewall_forward deny",
@@ -1191,7 +1251,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 57,
+        "y": 65,
         "w": 24,
         "h": 7
       },
@@ -1252,7 +1312,7 @@
       }
     },
     {
-      "id": 27,
+      "id": 28,
       "type": "timeseries",
       "title": "Connections ended by result",
       "description": "the result of each finished connection's access-log line",
@@ -1262,7 +1322,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 64,
+        "y": 72,
         "w": 12,
         "h": 8
       },
@@ -1301,7 +1361,7 @@
       }
     },
     {
-      "id": 28,
+      "id": 29,
       "type": "timeseries",
       "title": "Finished connections by duration (since start)",
       "description": "titer_connection_duration_seconds: connections that lasted at most le seconds, counted since titer started",
@@ -1311,7 +1371,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 64,
+        "y": 72,
         "w": 12,
         "h": 8
       },
@@ -1350,7 +1410,7 @@
       }
     },
     {
-      "id": 29,
+      "id": 30,
       "type": "timeseries",
       "title": "Connections per second by login",
       "description": "",
@@ -1360,7 +1420,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 72,
+        "y": 80,
         "w": 12,
         "h": 8
       },
@@ -1399,7 +1459,7 @@
       }
     },
     {
-      "id": 30,
+      "id": 31,
       "type": "timeseries",
       "title": "Bytes per second by login",
       "description": "",
@@ -1409,7 +1469,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 72,
+        "y": 80,
         "w": 12,
         "h": 8
       },
@@ -1448,7 +1508,7 @@
       }
     },
     {
-      "id": 31,
+      "id": 32,
       "type": "timeseries",
       "title": "SOCKS requests per second by version",
       "description": "",
@@ -1458,7 +1518,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 80,
+        "y": 88,
         "w": 12,
         "h": 8
       },
@@ -1497,20 +1557,20 @@
       }
     },
     {
-      "id": 32,
+      "id": 33,
       "type": "row",
       "title": "Admin endpoint",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 88,
+        "y": 96,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 33,
+      "id": 34,
       "type": "timeseries",
       "title": "Admin endpoint",
       "description": "",
@@ -1520,7 +1580,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 89,
+        "y": 97,
         "w": 24,
         "h": 6
       },

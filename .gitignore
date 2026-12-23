@@ -1,5 +1,7 @@
 /build/
 /titer
+/titer-supervise
+/.titer-build
 *.o
 debian/titer/
 debian/titer-doc/

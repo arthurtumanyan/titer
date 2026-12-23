@@ -48,19 +48,32 @@ static const char *const PLACE[] = { "host", "rule", "client", "time", "id", "st
     "-1.2 2.6.6 5.4 3 5 2.6-.4 4.4-4.6 5.3-9ZM17 17.5c3.5.2 7 1.3 8.3 4 1.2 2.6-.6 5.4-3 5-2.6-.4-4.4-4.6-5.3-9Z"  \
     "\"/></g></svg>titer</header>\n"
 
+#define FACTS_END "<dt>Client</dt><dd>{{client}}</dd><dt>Time</dt><dd>{{time}}</dd><dt>Request</dt><dd>{{id}}</dd></dl>\n"
+
 static const char BUILTIN[] =
     HEAD("Access denied") STYLE("#cf222e", "#f85149")
     "</head>\n<body>" LOGO "<main><h1>Access denied</h1>\n"
     "<p>The connection to <code>{{host}}</code> is not allowed by the network policy.</p>\n"
-    "<dl><dt>Rule</dt><dd>{{rule}}</dd><dt>Client</dt><dd>{{client}}</dd><dt>Time</dt><dd>{{time}}</dd>"
-    "<dt>Request</dt><dd>{{id}}</dd></dl>\n</main></body></html>\n";
+    "<dl><dt>Rule</dt><dd>{{rule}}</dd>" FACTS_END "</main></body></html>\n";
 
 static const char BUILTIN_ERR[] =
     HEAD("Connection failed") STYLE("#9a6700", "#d29922")
     "</head>\n<body>" LOGO "<main><h1>Connection failed</h1>\n"
     "<p>The connection to <code>{{host}}</code> could not be made. {{detail}}</p>\n"
+    "<dl><dt>Status</dt><dd>{{status}}</dd><dt>Reason</dt><dd>{{reason}}</dd>" FACTS_END "</main></body></html>\n";
+
+static const char BUILTIN_AUTH[] =
+    HEAD("Sign-in required") STYLE("#0969da", "#4493f8")
+    "</head>\n<body>" LOGO "<main><h1>Sign-in required</h1>\n"
+    "<p>The proxy connects to <code>{{host}}</code> only after a sign-in. {{detail}}</p>\n"
+    "<dl><dt>Status</dt><dd>{{status}}</dd>" FACTS_END "</main></body></html>\n";
+
+static const char BUILTIN_LIMIT[] =
+    HEAD("Too many connections") STYLE("#8250df", "#ab7df8")
+    "</head>\n<body>" LOGO "<main><h1>Too many connections</h1>\n"
+    "<p>{{detail}} A new attempt may succeed once other connections have ended.</p>\n"
     "<dl><dt>Status</dt><dd>{{status}}</dd><dt>Reason</dt><dd>{{reason}}</dd><dt>Client</dt><dd>{{client}}</dd>"
-    "<dt>Time</dt><dd>{{time}}</dd><dt>Request</dt><dd>{{id}}</dd></dl>\n</main></body></html>\n";
+    "<dt>Time</dt><dd>{{time}}</dd></dl>\n</main></body></html>\n";
 
 /* At t a placeholder "{{name}}" (name: a-z, 1..15 letters): its length, the index of its name in
  * *idx (-1: not a known one). 0: not a placeholder (the bytes stay as they are). */
@@ -235,18 +248,24 @@ static bool status_ok(const char *s)
     return true;
 }
 
-char *dp_answer_ex(const denypage *p, bool error, const dp_facts *f, const char *extra, bool html, bool head_only,
-                   size_t *n)
+char *dp_answer_kind(const denypage *p, int kind, const dp_facts *f, const char *extra, bool html, bool head_only,
+                     size_t *n)
 {
-    const char *status = f->status && status_ok(f->status) ? f->status : error ? "502 Bad Gateway" : "403 Forbidden";
+    static const char *const DEF[DP_KINDS] = { "403 Forbidden", "502 Bad Gateway", "407 Proxy Authentication Required",
+                                               "429 Too Many Requests" };
+    if (kind < 0 || kind >= DP_KINDS)
+        kind = DP_DENY;
+    const char *status = f->status && status_ok(f->status) ? f->status : DEF[kind];
     dp_facts g = *f;
     g.status = status;
-    const char *t = p ? p->text : error ? BUILTIN_ERR : BUILTIN;
-    size_t tl = p ? p->len : error ? sizeof BUILTIN_ERR - 1 : sizeof BUILTIN - 1;
-    /* text: the phrase of the status line, and the detail of an error */
+    const char *t = p ? p->text : kind == DP_ERROR ? BUILTIN_ERR : kind == DP_AUTH ? BUILTIN_AUTH :
+                    kind == DP_LIMIT ? BUILTIN_LIMIT : BUILTIN;
+    size_t tl = p ? p->len : kind == DP_ERROR ? sizeof BUILTIN_ERR - 1 : kind == DP_AUTH ? sizeof BUILTIN_AUTH - 1 :
+                kind == DP_LIMIT ? sizeof BUILTIN_LIMIT - 1 : sizeof BUILTIN - 1;
+    /* text: the phrase of the status line, and the detail of anything but a denial */
+    bool det = kind != DP_DENY && f->detail && f->detail[0];
     char plain[320];
-    int pl = snprintf(plain, sizeof plain, "%s%s%s\n", status + 4, error && f->detail && f->detail[0] ? ": " : "",
-                      error && f->detail ? f->detail : "");
+    int pl = snprintf(plain, sizeof plain, "%s%s%s\n", status + 4, det ? ": " : "", det ? f->detail : "");
     if (pl < 0 || (size_t)pl >= sizeof plain)
         pl = snprintf(plain, sizeof plain, "%s\n", status + 4);
     for (int i = 0; i < pl - 1; i++)            /* a detail is text of titer's own; control bytes all the same */
@@ -276,6 +295,12 @@ char *dp_answer_ex(const denypage *p, bool error, const dp_facts *f, const char 
     }
     *n = total;
     return out;
+}
+
+char *dp_answer_ex(const denypage *p, bool error, const dp_facts *f, const char *extra, bool html, bool head_only,
+                   size_t *n)
+{
+    return dp_answer_kind(p, error ? DP_ERROR : DP_DENY, f, extra, html, head_only, n);
 }
 
 char *dp_answer(const denypage *p, const dp_facts *f, bool html, bool head_only, size_t *n)
@@ -377,6 +402,21 @@ static bool html_range(const uint8_t *v, size_t l)
         }
     }
     return true;
+}
+
+bool dp_accepts_html(const uint8_t *v, size_t vl)
+{
+    if (!v)                                     /* no Accept field: NULL + 0 is undefined in C */
+        return false;
+    const uint8_t *e = v + vl;
+    while (v < e) {
+        const uint8_t *c = memchr(v, ',', (size_t)(e - v));
+        const uint8_t *ve = c ? c : e;
+        if (html_range(v, (size_t)(ve - v)))
+            return true;
+        v = ve + 1;
+    }
+    return false;
 }
 
 bool dp_wants_html(const uint8_t *b, size_t len)

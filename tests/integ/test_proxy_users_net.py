@@ -4,6 +4,8 @@
 """proxy_users and proxy_user_features from the real servers: Redis 7.4 (redis:7.4.12-alpine, an ACL user
 allowed only SELECT, HGETALL and SUBSCRIBE) and Riak KV 2.2.3 (titer-test-riak:2.2.3), each in a Docker
 container with its port published on the loopback address; titer, an origin and the clients run on the host.
+On FreeBSD and OpenBSD (tests/integ/redisrun.py) the system's redis-server and, Riak having no package there,
+tests/integ/fakeriak.py (Riak's HTTP API for objects; a pause is SIGSTOP).
 
 Run 1 (Redis hashes, redis_channel): logins and features of HTTP proxy (plain requests and CONNECT) and
 SOCKS5 (CONNECT and UDP ASSOCIATE) as the hashes say; 403 / reply 2 and the result user-feature with the
@@ -27,6 +29,8 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
+from ports import free_port                     # tests/integ/ports.py
+import redisrun                                 # tests/integ/redisrun.py: the containers, or the BSDs' servers
 REDIS_IMAGE = "redis:7.4.12-alpine"
 RIAK_IMAGE = os.environ.get("TITER_RIAK_IMAGE", "titer-test-riak:2.2.3")   # titer-test-riak:3.x: Riak KV 3.2.6
 
@@ -35,13 +39,14 @@ FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.
 if not {"netsrc", "httpproxy", "socks"} <= set(FEATURES):
     print("SKIP: titer was built without netsrc, httpproxy or socks")
     sys.exit(77)
-if subprocess.run(["docker", "info"], capture_output=True).returncode:
-    print("SKIP: docker is not usable by this user")
+_ok, _why = redisrun.available(REDIS_IMAGE)
+if not _ok:
+    print(f"SKIP: {_why}")
     sys.exit(77)
-missing = [i for i in (REDIS_IMAGE, RIAK_IMAGE)
-           if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode]
-if missing:
-    print(f"SKIP: images missing: {' '.join(missing)} (make servers-images)")
+# Riak: its container on Linux; on the BSDs (no Riak package) tests/integ/fakeriak.py, Riak's HTTP API for objects
+FAKERIAK = redisrun.native() is not None
+if not FAKERIAK and subprocess.run(["docker", "image", "inspect", RIAK_IMAGE], capture_output=True).returncode:
+    print(f"SKIP: {RIAK_IMAGE} missing (make servers-images)")
     sys.exit(77)
 
 work = tempfile.mkdtemp(prefix="titer-pusers-", dir=os.environ.get("TITER_TEST_TMP") or None)
@@ -72,14 +77,6 @@ def wait_for(cond, timeout, step=0.1):
     return cond()
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
 def docker(*a, check=True, timeout=180):
     r = subprocess.run(["docker", *a], capture_output=True, text=True, timeout=timeout)
     if check and r.returncode:
@@ -92,7 +89,7 @@ def cleanup():
         if p.poll() is None:
             p.kill()
     for c in containers:
-        subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        c.stop() if hasattr(c, "stop") else subprocess.run(["docker", "rm", "-f", c], capture_output=True)
     shutil.rmtree(work, ignore_errors=True)
 
 
@@ -137,12 +134,16 @@ class Resp:
 PW = "adm1n-pw"
 RP, KP = free_port(), free_port()
 REDIS, RIAK = f"{TAG}-redis", f"{TAG}-riak"
-docker("run", "-d", "--memory=1g", "--memory-swap=1g", "--pids-limit=512", "--name", REDIS,
-       "-p", f"127.0.0.1:{RP}:6379", REDIS_IMAGE, "redis-server", "--requirepass", PW, "--save", "", "--appendonly", "no")
-containers.append(REDIS)
-docker("run", "-d", "--memory=2g", "--memory-swap=2g", "--pids-limit=2048", "--name", RIAK,
-       "-p", f"127.0.0.1:{KP}:8098", RIAK_IMAGE)
-containers.append(RIAK)
+REDIS_S = redisrun.Redis(REDIS, REDIS_IMAGE, {6379: RP}, ["--requirepass", PW, "--save", "", "--appendonly", "no"],
+                         memory="1g")
+containers.append(REDIS_S)
+if FAKERIAK:
+    RIAK_S = redisrun.FakeRiak(KP, os.path.join(work, "riak.log"))
+    containers.append(RIAK_S)
+else:
+    docker("run", "-d", "--memory=2g", "--memory-swap=2g", "--pids-limit=2048", "--name", RIAK,
+           "-p", f"127.0.0.1:{KP}:8098", RIAK_IMAGE)
+    containers.append(RIAK)
 
 
 def redis_up():
@@ -503,12 +504,12 @@ ok = wait_for(lambda: http_status(hp, "dave", "d-pw2", False) == 200, 5)
 check("Riak: a changed users object: the new password works, the old one and erin (removed) get 407 / a failed login",
       ok and http_status(hp, "dave", "d-pw", False) == 407 and socks_reply(sp, "erin", "e-pw") == -1,
       logtext(t)[-400:])
-docker("pause", RIAK)
+RIAK_S.pause() if FAKERIAK else docker("pause", RIAK)
 try:
     logged = wait_for(lambda: "using the copy fetched last" in logtext(t), 8)   # a poll fails after 500 ms
     ok = logged and http_status(hp, "dave", "d-pw2", True) == 200
 finally:
-    docker("unpause", RIAK)
+    RIAK_S.unpause() if FAKERIAK else docker("unpause", RIAK)
 check("Riak unreachable (paused): the poll fails and is logged, the logins in use stay", ok, logtext(t)[-500:])
 req = urllib.request.Request(f"http://127.0.0.1:{KP}/buckets/titer/keys/users", method="DELETE")
 urllib.request.urlopen(req, timeout=10).close()

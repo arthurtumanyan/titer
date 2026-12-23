@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -423,6 +424,12 @@ static void url_bytes(void)
     snprintf(url, sizeof url, "riak://h/%s/k", part);
     CHECK(!src_url_parse(url, &u, err, sizeof err));
     CHECK(!src_url_parse("riak://h/a/b/c/d/e/f/g", &u, err, sizeof err));                    /* more than 6 segments */
+    /* the typed form with segments past the key: refused, not cut to the first six (another object) */
+    CHECK(!src_url_parse("riak://h/types/t/buckets/b/keys/k/extra", &u, err, sizeof err) && strstr(err, "expected"));
+    CHECK(!src_url_parse("riak://h/types/t/buckets/b/keys/k/extra/more", &u, err, sizeof err) && strstr(err, "expected"));
+    CHECK(!src_url_parse("riak://h/types/t/buckets/b/keys/k/", &u, err, sizeof err) && strstr(err, "trailing"));
+    CHECK(src_url_parse("riak://h/types/t/buckets/b/keys/k", &u, err, sizeof err) &&
+          !strcmp(u.key, "/types/t/buckets/b/keys/k"));
     char name[700];
     src_url_parse("redis://:pw@h:7/3/k", &u, err, sizeof err);
     src_url_name(&u, name, sizeof name);
@@ -439,6 +446,28 @@ static void url_bytes(void)
     src_url_name(&u, name, sizeof name);
     CHECK_STR(name, "redis://h:7/k");
     CHECK(!src_url_parse("redis://u:S3cr@tP@ss@h!/k", &u, err, sizeof err) && strstr(err, "'h!'") && !strstr(err, "tP"));
+    /* an '@' where no credentials end (an http URL takes none, a Redis password with a '/'): the host, the port,
+     * the database and the query parameters are not quoted, as they may be part of the password. A riak URL with
+     * credentials is refused before any of its text is quoted. */
+    CHECK(!src_url_parse("riak://admin:S3cretPW@10.0.0.1/b/k", &u, err, sizeof err) && strstr(err, "port") &&
+          strstr(err, "not shown") && !strstr(err, "S3cret"));
+    CHECK(!http_url_parse("http://sinkuser:S3cretPW@10.0.0.1/p", &u, err, sizeof err) && strstr(err, "port") &&
+          !strstr(err, "S3cret"));
+    CHECK(!http_url_parse("http://S3cretPW@h/p", &u, err, sizeof err) && strstr(err, "host") && !strstr(err, "S3cret"));
+    CHECK(!http_url_parse("http://[u:S3cret@::1]/p", &u, err, sizeof err) && strstr(err, "IPv6") &&
+          !strstr(err, "S3cret"));
+    CHECK(!src_url_parse("redis://u:ab/S3cretPW@h/0/k", &u, err, sizeof err) && strstr(err, "port") &&
+          !strstr(err, "'ab'"));
+    CHECK(!src_url_parse("redis://u:12/ab/S3cret@h/0/k", &u, err, sizeof err) && strstr(err, "database") &&
+          !strstr(err, "'ab'"));
+    CHECK(!src_url_parse("redis://u:12/ab@h/0/k", &u, err, sizeof err) && strstr(err, "database") &&
+          !strstr(err, "'ab"));
+    CHECK(!src_url_parse("redis://u:a/b?cd&S3cret@h/k", &u, err, sizeof err) && strstr(err, "parameter") &&
+          !strstr(err, "'cd'"));
+    /* without an '@' they are */
+    CHECK(!src_url_parse("riak://h:99x/b/k", &u, err, sizeof err) && strstr(err, "'99x'"));
+    CHECK(!src_url_parse("redis://h/x/k", &u, err, sizeof err) && strstr(err, "'x'"));
+    CHECK(!src_url_parse("redis://h/k?zz", &u, err, sizeof err) && strstr(err, "'zz'"));
     /* an HTTP URL is named without its query, which may hold a token */
     CHECK(http_url_parse("http://c.example:8080/in?token=t0k3n&x=1", &u, err, sizeof err));
     src_url_name(&u, name, sizeof name);
@@ -786,6 +815,10 @@ static void *serve_once(void *arg)
         return NULL;
     struct timeval tv = { 0, 200000 };
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    /* each piece sent when written: without it a piece waits for the ACK of the one before, which FreeBSD delays
+     * by up to net.inet.tcp.delacktime (40 ms) on loopback as well, and the gaps the client sees pass its timeout */
+    int one = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     ssize_t n = recv(c, s->got, sizeof s->got - 1, 0);
     s->got[n > 0 ? n : 0] = '\0';
     if (s->delay_ms)
@@ -809,18 +842,26 @@ static void *serve_once(void *arg)
     return NULL;
 }
 
-/* Run one fetch against a scripted reply; returns the text (or NULL) and fills err. */
+/* Run one fetch against a scripted reply; returns the text (or NULL) and fills err. A URL to [::1] gets its
+ * server on the IPv6 loopback (without IPv6: NULL and "server socket: " in err). */
 static char *run_fetch(const char *url, int want_set, script *s, char etag[128], bool *unchanged, uint64_t to_ms)
 {
+    bool v6 = strstr(url, "[::1]") != NULL;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    socklen_t al = sizeof a;
-    s->lfd = socket(AF_INET, SOCK_STREAM, 0);
-    bind(s->lfd, (struct sockaddr *)&a, sizeof a);
+    struct sockaddr_in6 a6 = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    struct sockaddr *sa = v6 ? (struct sockaddr *)&a6 : (struct sockaddr *)&a;
+    socklen_t al = v6 ? sizeof a6 : sizeof a;
+    s->lfd = socket(sa->sa_family, SOCK_STREAM, 0);
+    if (s->lfd < 0) {
+        snprintf(err, sizeof err, "server socket: %s", strerror(errno));
+        return NULL;
+    }
+    bind(s->lfd, sa, al);
     listen(s->lfd, 4);
-    getsockname(s->lfd, (struct sockaddr *)&a, &al);
+    getsockname(s->lfd, sa, &al);
     char full[512];                         /* url with PORT replaced by the port */
     const char *ph = strstr(url, "PORT");
-    snprintf(full, sizeof full, "%.*s%u%s", (int)(ph - url), url, ntohs(a.sin_port), ph + 4);
+    snprintf(full, sizeof full, "%.*s%u%s", (int)(ph - url), url, ntohs(v6 ? a6.sin6_port : a.sin_port), ph + 4);
     src_url u;
     if (!src_url_parse(full, &u, err, sizeof err)) {
         close(s->lfd);
@@ -983,6 +1024,16 @@ static void network(void)
     t = run_fetch("riak://127.0.0.1:PORT/b/k", false, &s, etag, &unch, 1000);
     CHECK_STR(t, "");
     free(t);
+    /* an IPv6 address goes in brackets in the Host header (not run on a machine without IPv6) */
+    memset(&s, 0, sizeof s);
+    REPLY(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    t = run_fetch("riak://[::1]:PORT/b/k", false, &s, etag, &unch, 1000);
+    if (!t && strstr(err, "server socket: "))
+        fprintf(stderr, "  riak to [::1] not run (%s)\n", err);
+    else
+        CHECK((t && !strcmp(t, "ok") && strstr(s.got, "\r\nHost: [::1]:")) ||
+              (fprintf(stderr, "  riak to [::1]: '%s', the request: '%s'\n", t ? t : err, s.got), 0));
+    free(t);
     char big[200];                                            /* exactly the largest size: allowed (it ends early here) */
     snprintf(big, sizeof big, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\nabc", (unsigned)CFG_FILE_MAX);
     memset(&s, 0, sizeof s);
@@ -1039,6 +1090,21 @@ static void network(void)
     t = run_fetch("riak://127.0.0.1:PORT/b/k", FETCH_STRING | FETCH_LOGINS, &s, etag, &unch, 1000);
     CHECK((!t && strstr(err, "object larger than 1048576 bytes")) || (fprintf(stderr, "  big: %s\n", err), 0));
     {
+        /* without Content-Length (the body ends with the connection) the same limit holds for what was read */
+        static const char head[] = "HTTP/1.1 200 OK\r\n\r\n";
+        static char nolen[sizeof head - 1 + (1u << 20) + 1];
+        memcpy(nolen, head, sizeof head - 1);
+        memset(nolen + sizeof head - 1, 'x', (1u << 20) + 1);
+        for (size_t extra = 0; extra < 2; extra++) {
+            memset(&s, 0, sizeof s);
+            s.reply = nolen;
+            s.reply_len = sizeof head - 1 + (1u << 20) + extra;
+            t = run_fetch("riak://127.0.0.1:PORT/b/k", FETCH_STRING | FETCH_LOGINS, &s, etag, &unch, 1000);
+            CHECK(extra ? !t && strstr(err, "object larger than 1048576 bytes") : t && strlen(t) == 1u << 20);
+            free(t);
+        }
+    }
+    {
         static char hashbuf[(1u << 20) + 256];    /* a complete hash of a value of 1 MiB and 10: the text is over */
         int bn = snprintf(hashbuf, sizeof hashbuf, "*2\r\n$1\r\na\r\n$%u\r\n", (1u << 20) + 10);
         memset(hashbuf + bn, 'x', (1u << 20) + 10);
@@ -1050,6 +1116,29 @@ static void network(void)
         CHECK((!t && strstr(err, "HGETALL k: more than 1048576 bytes of field:value lines")) ||
               (fprintf(stderr, "  big hash: %s\n", t ? "text" : err), 0));
         free(t);
+    }
+    for (int what = 0; what < 2; what++) {      /* GET and SMEMBERS with logins: the text is bound by the limit too */
+        static char bigbuf[(1u << 20) + 256];
+        for (unsigned extra = 0; extra <= 1; extra++) {
+            unsigned vl = (1u << 20) - (unsigned)what + extra;   /* a text of 1 MiB (a member adds its '\n'), then +1 */
+            int bn = snprintf(bigbuf, sizeof bigbuf, what ? "*1\r\n$%u\r\n" : "$%u\r\n", vl);
+            memset(bigbuf + bn, 'x', vl);
+            memcpy(bigbuf + bn + vl, "\r\n", 2);
+            memset(&s, 0, sizeof s);
+            s.reply = bigbuf;
+            s.reply_len = (size_t)bn + vl + 2;
+            err[0] = '\0';
+            t = run_fetch("redis://127.0.0.1:PORT/k", what ? FETCH_SET | FETCH_LOGINS : FETCH_STRING | FETCH_LOGINS,
+                          &s, etag, &unch, 1000);
+            if (extra)
+                CHECK((!t && strstr(err, what ? "SMEMBERS k: more than 1048576 bytes of members"
+                                              : "GET k: more than 1048576 bytes")) ||
+                      (fprintf(stderr, "  big %s: %s\n", what ? "set" : "string", t ? "text" : err), 0));
+            else
+                CHECK((t && strlen(t) == 1u << 20) ||
+                      (fprintf(stderr, "  limit %s: %s\n", what ? "set" : "string", t ? "text" : err), 0));
+            free(t);
+        }
     }
     memset(&s, 0, sizeof s);                  /* 304 to a request without If-None-Match: a failure with its text */
     REPLY(s, "HTTP/1.1 304 Not Modified\r\n\r\n");
@@ -1083,6 +1172,8 @@ static void network(void)
     char unreach[96];
 #ifdef __linux__
     snprintf(unreach, sizeof unreach, "255.255.255.255:6379: %s", strerror(ENETUNREACH));   /* the C library's text */
+#elif defined(__FreeBSD__)
+    snprintf(unreach, sizeof unreach, "255.255.255.255:6379: %s", strerror(EACCES));        /* FreeBSD's errno */
 #else
     snprintf(unreach, sizeof unreach, "255.255.255.255:6379: %s", strerror(EINVAL));        /* OpenBSD's errno */
 #endif
@@ -1152,7 +1243,7 @@ static void dial_pending(void)
 /* ---- a URL with a password_file whose host is a name: not looked up through titer's own dns listener ---- */
 static int g_dns_fd = -1;
 static uint8_t g_dns_addr[4];                   /* what the fake server answers for every A question */
-static volatile int g_dns_queries;
+static _Atomic int g_dns_queries;            /* counted by the server thread, read by the checks */
 
 static void *dns_serve(void *arg)
 {
@@ -1261,9 +1352,9 @@ static void resolve_pwfile(void)
         close(fd);
     }
     free(c);
-    shutdown(g_dns_fd, SHUT_RDWR);
-    close(g_dns_fd);
+    shutdown(g_dns_fd, SHUT_RDWR);                /* ends the server's recvfrom; closed once the thread is gone */
     pthread_join(th, NULL);
+    close(g_dns_fd);
     close(ls);
     fetch_resolver_files("/etc/resolv.conf", "/etc/hosts");
     unlink(pw), unlink(resolv), unlink(hosts), rmdir(dir);

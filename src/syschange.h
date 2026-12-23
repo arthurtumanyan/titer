@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Arthur Tumanyan
  * System changes and their journal (feature firewall; titer(8) "SYSTEM CHANGES"). Everything titer changes on the
  * machine outside its own files goes through this module and is recorded, before it is made, in the journal
- * TITER_CHANGES_FILE (/var/lib/titer/changes.json, root's, mode 0644, written atomically):
+ * TITER_CHANGES_FILE (/var/lib/titer-system/changes.json, root's, mode 0644, written atomically):
  *   - the nftables table inet titer, the only table titer writes (titer owns all of it, never another table);
  *   - the policy routing rules (fwmark lookup TABLE) and the local default routes of that table, for TPROXY;
  *   - the sysctl keys of forwarding, with the value they had before.
@@ -22,8 +22,24 @@
 
 #include "config.h"
 
+/* The journal lies in a directory of root's alone (mode 0711), with the plans root accepted: never in the service's
+ * state directory (/var/lib/titer, the StateDirectory of the unit; /var/db/titer), which the service's user may
+ * write and so could take root's journal away, or swap it, between two commands. */
 #ifndef TITER_CHANGES_FILE
-#define TITER_CHANGES_FILE "/var/lib/titer/changes.json"
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
+#define TITER_CHANGES_FILE "/var/db/titer-system/changes.json"          /* hier(7): /var/db */
+#else
+#define TITER_CHANGES_FILE "/var/lib/titer-system/changes.json"
+#define TITER_CHANGES_LEGACY "/var/lib/titer/changes.json"   /* revision 56 and earlier: moved on the first use */
+#define TITER_CHANGES_MOVED "/var/lib/titer-system/.journal-moved" /* the move above done (or nothing to move) */
+#endif
+#endif
+/* the pf anchor titer system apply loads (OpenBSD, FreeBSD): titer; a test build (make PF_ANCHOR_TEST=titer-test)
+ * another, so that a host whose own anchor titer is live can run the tests */
+#ifdef TITER_PF_ANCHOR
+#define PF_ANCHOR TITER_PF_ANCHOR
+#else
+#define PF_ANCHOR "titer"
 #endif
 #define SYS_MAX_CHANGES 64          /* entries of the journal */
 #define SYS_JOURNAL_MAX (64u << 10) /* bytes of the journal file */

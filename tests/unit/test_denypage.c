@@ -3,8 +3,9 @@
  * src/denypage.c: the 403 page of denied HTTP requests: placeholders, HTML escaping, the template
  * checks (size, NUL, unknown names, count, file kind, mode), the head (Content-Length, HEAD), the
  * reading of Accept; the error page (error_page): its placeholders, the built-in one, the status line, the
- * extra head fields; Proxy-Status (RFC 9209); the answers of each failure (dp_failure_of).
- * proves: F-DENY-PAGE F-ERROR-PAGE F-ANSWERS
+ * extra head fields; Proxy-Status (RFC 9209); the answers of each failure (dp_failure_of); the sign-in and limit pages
+ * (auth_page, limit_page).
+ * proves: F-DENY-PAGE F-ERROR-PAGE F-ANSWERS F-AUTH-PAGE F-LIMIT-PAGE
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -335,6 +336,57 @@ static void failures(void)
     CHECK_EQ(fl.alert, 80);
 }
 
+/* the pages of auth_page (407) and limit_page (429, 503): their built-in pages in the same look, their status, their
+ * line of text, a template of each kind; dp_accepts_html on a field value */
+static void kinds(void)
+{
+    size_t n;
+    dp_facts f = F;
+    f.detail = "A sentence of titer's own.";
+    char *a = dp_answer_kind(NULL, DP_AUTH, &f, "Proxy-Authenticate: Basic realm=\"titer\"\r\n", true, false, &n);
+    const char *b = body_of(a, n);
+    CHECK(a && !strncmp(a, "HTTP/1.1 407 Proxy Authentication Required\r\n", 44));
+    CHECK(memmem(a, n, "\r\nProxy-Authenticate: Basic realm=\"titer\"\r\n", 43) != NULL);
+    CHECK(b && strstr(b, "<h1>Sign-in required</h1>") && strstr(b, "<code>example.com</code>") &&
+          strstr(b, "A sentence of titer&#39;s own.") && strstr(b, "<dd>192.0.2.7</dd>") && !strstr(b, "{{"));
+    CHECK(branded(b));
+    CHECK(memmem(a, n, "Content-Security-Policy: default-src 'none'", 43) != NULL);
+    CHECK_EQ(content_length(a, n), (long)strlen(b));
+    free(a);
+    a = dp_answer_kind(NULL, DP_AUTH, &f, NULL, false, false, &n);
+    CHECK_STR(body_of(a, n), "Proxy Authentication Required: A sentence of titer's own.\n");
+    free(a);
+    f.status = "503 Service Unavailable";
+    f.reason = "limit";
+    a = dp_answer_kind(NULL, DP_LIMIT, &f, "Retry-After: 1\r\n", true, false, &n);
+    b = body_of(a, n);
+    CHECK(a && !strncmp(a, "HTTP/1.1 503 Service Unavailable\r\n", 34));
+    CHECK(b && strstr(b, "<h1>Too many connections</h1>") && strstr(b, "<dd>limit</dd>") && branded(b) &&
+          !strstr(b, "{{"));
+    free(a);
+    f.status = NULL;                    /* the kind's own status */
+    a = dp_answer_kind(NULL, DP_LIMIT, &f, NULL, false, true, &n);
+    CHECK(a && !strncmp(a, "HTTP/1.1 429 Too Many Requests\r\n", 32) && !memcmp(a + n - 4, "\r\n\r\n", 4));
+    free(a);
+    /* a template of its own: no Content-Security-Policy of titer's (the page is the operator's) */
+    const char t[] = "<p>{{status}} {{reason}} {{detail}}</p>";
+    denypage *p = dp_parse(t, sizeof t - 1, err, sizeof err);
+    f.status = "407 Proxy Authentication Required";
+    f.reason = "auth-required";
+    a = dp_answer_kind(p, DP_AUTH, &f, NULL, true, false, &n);
+    CHECK_STR(body_of(a, n), "<p>407 Proxy Authentication Required auth-required A sentence of titer&#39;s own.</p>");
+    CHECK(!memmem(a, n, "Content-Security-Policy", 23));
+    free(a);
+    dp_free(p);
+    /* an unknown kind is a denial */
+    a = dp_answer_kind(NULL, 99, &F, NULL, false, false, &n);
+    CHECK(a && !strncmp(a, "HTTP/1.1 403 Forbidden\r\n", 24));
+    free(a);
+    const uint8_t v1[] = "application/json", v2[] = "text/html;q=0, */*", v3[] = " TEXT/HTML ;q=0.5";
+    CHECK(!dp_accepts_html(v1, sizeof v1 - 1) && !dp_accepts_html(v2, sizeof v2 - 1) &&
+          dp_accepts_html(v3, sizeof v3 - 1) && !dp_accepts_html(NULL, 0));
+}
+
 int main(void)
 {
     errors();
@@ -346,5 +398,6 @@ int main(void)
     refusals();
     files();
     accept();
+    kinds();
     return T_DONE();
 }

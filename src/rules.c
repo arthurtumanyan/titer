@@ -3,6 +3,7 @@
  * Rule parsing, the host index, matching, and the shared snapshot.
  */
 #include <fnmatch.h>
+#include <regex.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -14,6 +15,13 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#ifdef __FreeBSD__
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
+#ifdef __OpenBSD__
+#include <sys/socket.h>                         /* RT_TABLEID_MAX */
+#endif
 #include "feature.h"
 #include "rules.h"
 #include "headers.h"
@@ -375,7 +383,7 @@ static const char *absent(const char *k)
 
 static bool parse_match(char **tok, int n, rule_t *r, char *err, size_t errlen)
 {
-    bool seen_host = false, seen_client = false, seen_dst = false, seen_listener = false, seen_proto = false, seen_alpn = false,
+    bool seen_host = false, seen_client = false, seen_dst = false, seen_udp_port = false, seen_listener = false, seen_proto = false, seen_alpn = false,
          seen_ja4 = false, seen_ech = false, seen_min = false, seen_max = false, seen_time = false, seen_nohost = false,
          seen_hostlist = false, seen_cm = false;
     char *items[RULE_MAX_LIST];
@@ -420,6 +428,12 @@ static bool parse_match(char **tok, int n, rule_t *r, char *err, size_t errlen)
             for (int j = 0; j < m; j++)
                 if (!parse_cidr(items[j], &r->cidrs[r->n_cidrs++]))
                     return fail(err, errlen, "client '%.64s' is not an address or network (host bits must be 0)", items[j]);
+        } else if (!strcmp(k, "udp_port")) {
+            ONCE(seen_udp_port); NEED_ARG();
+            uint64_t port;
+            if (!parse_uint(v, 65535, &port) || !port)
+                return fail(err, errlen, "udp_port: expected 1 to 65535");
+            r->udp_port = (uint16_t)port;
         } else if (!strcmp(k, "dst")) {
             ONCE(seen_dst); NEED_ARG();
             if ((m = split_list(v, items)) < 0)
@@ -544,7 +558,7 @@ static bool parse_action(char **tok, int n, rule_t *r, char *err, size_t errlen)
             ONCE(seen_dev); NEED_ARG();
             if (!valid_ifname(v))
                 return fail(err, errlen, "dev '%.64s' is not a valid interface name", v);
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__FreeBSD__) && !defined(__OpenBSD__)
             return fail(err, errlen, "dev: binding a connection to an interface (SO_BINDTODEVICE) is Linux-only; "
                         "'bind' to an address of that interface instead");
 #endif
@@ -554,7 +568,22 @@ static bool parse_action(char **tok, int n, rule_t *r, char *err, size_t errlen)
             uint64_t mk;
             if (!parse_uint(v, UINT32_MAX, &mk))
                 return fail(err, errlen, "mark '%.64s': expected a number up to 0xffffffff", v);
-#ifndef __linux__
+#if defined(__FreeBSD__)
+            /* FreeBSD: the routing table (FIB) of the connection, SO_SETFIB (setfib(1)); 0 to net.fibs - 1 */
+            int fibs = 1;
+            size_t fl = sizeof fibs;
+            if (sysctlbyname("net.fibs", &fibs, &fl, NULL, 0) != 0)
+                fibs = 1;
+            if (mk >= (uint64_t)fibs)
+                return fail(err, errlen, "mark %llu: on FreeBSD mark is the routing table (FIB) of the connection, and "
+                            "this system has %d (net.fibs; 0 to %d)", (unsigned long long)mk, fibs, fibs - 1);
+#elif defined(__OpenBSD__)
+            /* OpenBSD: the routing table of the connection, SO_RTABLE (route -T, rdomain(4)); 0 to RT_TABLEID_MAX.
+             * Whether it exists and the pledge allows it: src/proxy.c */
+            if (mk > RT_TABLEID_MAX)
+                return fail(err, errlen, "mark %llu: on OpenBSD mark is the routing table of the connection, 0 to %d",
+                            (unsigned long long)mk, RT_TABLEID_MAX);
+#elif !defined(__linux__)
             return fail(err, errlen, "mark: the packet mark (SO_MARK) is Linux-only; pf rules can match by "
                         "'bind' address instead");
 #endif
@@ -624,6 +653,21 @@ static bool parse_action(char **tok, int n, rule_t *r, char *err, size_t errlen)
             return fail(err, errlen, "unknown action '%.64s'", k);
         }
     }
+#ifdef __FreeBSD__
+    /* FreeBSD: dev takes the routing table (FIB) of the interface, mark names one (src/egress.c): one of them */
+    if (seen_dev && seen_mark)
+        return fail(err, errlen, "dev and mark: on FreeBSD both choose the routing table (FIB) of the connection, "
+                    "dev the one of the interface; a rule takes one of them");
+#elif defined(__OpenBSD__)
+    /* OpenBSD: dev takes the routing table of the interface's rdomain, mark names one (src/egress.c): one of them */
+    if (seen_dev && seen_mark)
+        return fail(err, errlen, "dev and mark: on OpenBSD both choose the routing table of the connection, dev the "
+                    "one of the interface's rdomain; a rule takes one of them");
+#endif
+    /* udp_port is the original port of a flow decided as plain UDP: with another or no proto it would match QUIC
+     * flows as well, or nothing (proto tls): refused in every build */
+    if (r->udp_port && r->protos != P_UDP)
+        return fail(err, errlen, "udp_port requires proto udp on a connection rule");
     if (r->verdict == V_DENY && (seen_bind || seen_dev || seen_mark || seen_up || seen_lb || seen_via || seen_pp || seen_rl ||
                                  r->hdr))
         return fail(err, errlen, "'deny' cannot be combined with routing actions");
@@ -1007,6 +1051,8 @@ static int rest_matches(const rule_t *r, const conn_facts *f)
                      r->tls_max)) {
         later = true;                                   /* facts of the hello */
     } else {
+        if (r->udp_port && r->udp_port != f->udp_port)
+            return false;
         if (r->protos && !(r->protos & f->proto))
             return false;
         if (r->n_alpn) {
@@ -1305,6 +1351,11 @@ bool facts_parse(const char *text, uint16_t now_mow, facts_buf *fb, char *err, s
             } else {
                 return fail(err, errlen, "client '%.64s' is not an IP address", v);
             }
+        } else if (!strcmp(k, "udp_port")) {
+            uint64_t port;
+            if (!parse_uint(v, 65535, &port) || !port)
+                return fail(err, errlen, "udp_port: expected 1 to 65535");
+            f->udp_port = (uint16_t)port;
         } else if (!strcmp(k, "dst")) {
             struct sockaddr_storage ss = { 0 };
             if (inet_pton(AF_INET, v, &((struct sockaddr_in *)&ss)->sin_addr) == 1)

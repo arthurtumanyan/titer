@@ -20,6 +20,14 @@ titer \- hostname-aware traffic router and proxy
 .I command
 .RI [ args ...]
 .br
+.B titer system run-as
+.RB [ \-t
+.IR seconds ]
+.I uid
+.B \-\-
+.I command
+.RI [ arg ...]
+.br
 .B titer system
 .BR show | apply
 .RB [ \-c
@@ -41,12 +49,101 @@ Rules in
 .BR titer.conf (5)
 decide per connection whether to allow or refuse it and how to reach the destination.
 .PP
-titer runs on Linux and OpenBSD.
-On OpenBSD it is built without the features upgrade (binary upgrades, SIGUSR2), quic and firewall
+titer runs on Linux, OpenBSD and FreeBSD.
+On OpenBSD it is built without the features quic and firewall
 .RB ( "titer system" ),
 transparent listeners take their connections from pf
 .BR divert\-to ,
 and pledge(2) and unveil(2) stand for seccomp and Landlock.
+Under rc.d(8) titer is started by
+.BR titer\-supervise ,
+which starts it again one second after a crash or a kill, as
+.B Restart=always
+and
+.B RestartSec=1s
+of the systemd unit; a clean exit
+.RB ( "titerctl drain" ),
+.B rcctl stop titer
+and an error exit within three seconds of the start (a titer.conf refused at a restart, reported once) are final.
+The supervisor passes SIGTERM, SIGINT, SIGHUP, SIGUSR1 and SIGUSR2 to titer and runs under pledge(2)
+.B "stdio proc exec recvfd"
+and unveil(2) of the titer binary alone.
+It also makes the binary upgrade (SIGUSR2,
+.BR "titerctl upgrade" ;
+see
+.BR SIGNALS ),
+since titer under pledge(2) starts no program.
+.B "/etc/rc.d/titer upgrade"
+(an action of the script, not of rcctl(8)) finds the supervisor as
+.B rcctl check
+does, checks titer.conf with the new binary as
+.BR _titer ,
+applies the firewall as a reload does, sends SIGUSR2 to the supervisor and waits up to 30 s for titer's
+.B pid_file
+to name a new child of it
+.RB ( "titer: the new titer (pid N) serves" ;
+exit 1 when it did not take over, the titer before goes on);
+.B pkg_add \-u
+runs it for each rc.d script of titer, and for a service that does not run does nothing.
+A link
+.BI /etc/rc.d/titer_ NAME
+to the script is the instance
+.BI titer_ NAME
+with
+.IR /etc/titer/NAME.conf .
+.PP
+On FreeBSD transparent and quic listeners take their connections and UDP flows from a pf
+.B rdr\-to
+rule and read each original destination from pf's state (the replies of a quic flow leave from the address pf
+delivered it to, which pf's state turns back into the original destination),
+.B mark
+is the routing table (FIB) of the upstream connection,
+and capability mode (Capsicum) with a sandbox helper process stands for seccomp and Landlock
+(titer.conf(5)
+.BR seccomp ,
+.BR landlock ).
+The rc(8) script
+.I /usr/local/etc/rc.d/titer
+starts daemon(8) as root, which starts
+.B titer\-supervise
+as titer's user; titer-supervise starts titer, starts it again one second after a crash or a kill, and makes the
+binary upgrade as on OpenBSD, since titer in capability mode starts no program. Started with
+.BR "\-\-syslog " TAG
+by the script, it sends titer's stdout and stderr and its own messages to syslog (facility daemon, severity err, tag
+titer, a datagram each) and reads titer's output to its end before it ends: the reason of a start that titer refuses
+is in /var/log/messages. After its set-up titer-supervise runs in capability mode (capsicum(4)): it opens no
+path, signals no process by its pid and connects no socket; it signals the titers through their process descriptors
+(pdkill(2)) and learns of their ends from a kqueue. Since capability mode is kept by every child and across
+execve(2), titer is started by a launcher made before, out of capability mode, which only starts
+.I /usr/local/sbin/titer
+(the file at that path at each start, so the new one after a package upgrade) with the variables and descriptors it
+checks, and sends the lines of titer and of the supervisor to syslog. What
+.B "titer \-t"
+and
+.B "titer system apply"
+write when the script runs them (a titer.conf refused at a start or reload, a plan of
+.B "titer system apply"
+to accept) is printed and also sent to syslog with that tag. The script makes
+.I /var/run/titer
+(emptied at boot) again at each start, owned by titer's user, mode 750.
+.B "service titer status"
+answers every user: root from the pid file, another user, who cannot read it, from the daemon(8) process of the
+service, root's, by its title.
+.B "service titer reload"
+checks titer.conf and sends SIGHUP,
+.B "service titer upgrade"
+checks it, runs
+.B "titer system apply"
+and sends SIGUSR2, both to titer-supervise, which passes them to titer; the pid file is daemon(8)'s,
+.IR /var/run/titer.pid ,
+written by root. The upgrade then waits up to 30 seconds for titer's own
+.B pid_file
+to name a new titer, prints its pid, or says that the titer before goes on and exits 1; a titer.conf without
+.B pid_file
+is only signalled. Without a running titer-supervise of the script (the child of the daemon(8) of its pid file) it says that titer is not running and checks and applies nothing. A
+.B "pkg upgrade"
+of the package runs it for each titer of the script that runs, so that the new binary takes over without a dropped
+connection.
 .SH OPTIONS
 .TP
 .BR \-c ", " \-\-config " \fIfile\fR"
@@ -102,7 +199,8 @@ current local time. Example:
 .B titer \-m \(dqhost www.example.com client 10.0.0.5 time wed 10:00\(dq
 .TP
 .BR \-V ", " \-\-version
-The version and the features this binary was built with are printed, and titer exits. A configuration that
+The version and the features this binary was built with are printed, and titer exits; a line build: follows
+with the release revision of its package and the commit the binary was built from, when the build knew them. A configuration that
 uses a feature the binary was built without is refused with the feature's name.
 .TP
 .BR \-\-licences ", " \-\-licenses
@@ -119,8 +217,20 @@ Build feature firewall.
 Everything titer changes on the machine outside its own files is made by
 .B titer system
 as root and recorded, before it is made, in the journal
-.I /var/lib/titer/changes.json
-(root's, mode 0644, replaced atomically; at most 64 changes and 64 KiB). The daemon itself changes nothing.
+.I /var/lib/titer-system/changes.json
+(root's, mode 0644, replaced atomically; at most 64 changes and 64 KiB), in a directory of root's (mode 0711) that
+no one else may write: not the service's state directory /var/lib/titer, whose user could take root's journal away
+or swap it; a command refuses a journal directory that is not root's or that others may write, and a lock that is not a regular file of root's with one link; the directory is made with mode 0711 whatever the umask. The journal of
+revision 56 and earlier, /var/lib/titer/changes.json, is moved there by the first command run as root, when it is
+a regular file of root's that others may not write, with one link; otherwise it is left and named. That happens once:
+the first command writes the marker
+.I /var/lib/titer\-system/.journal\-moved
+either way, and the old path is not read again: the unit's
+.B titer system apply
+at a start or a reload, or
+.B titer system status
+of the packages' post-install script when a running service is upgraded, is such a command, and the check of the
+journal at titer's own start reads only the new place. The daemon itself changes nothing.
 Only these changes exist:
 .B nft-table
 (the nftables table
@@ -146,6 +256,102 @@ are runtime state: each carries the boot and network namespace it was made in, a
 from the journal without an undo (its state went with that boot). Every read of the journal checks it: a file that
 is not a regular file of root's, is writable by others, or names anything outside these changes, is refused and
 nothing is run.
+.PP
+On FreeBSD the journal is
+.I /var/db/titer-system/changes.json
+(its directory must be root's and written by no one else, not titer's /var/db/titer) and the changes are
+.B pf\-anchor
+(the rules of the pf anchor
+.BR titer ,
+the only anchor titer writes, loaded with
+.B pfctl \-a titer \-f \-
+after
+.BR "pfctl \-n" ;
+the undo flushes the anchor's rules and tables, never a state),
+.B ipfw\-rules
+(a tproxy or quic listener with
+.BR keep_client_ip :
+rules 50 to 59 of ipfw's set 30, which take the servers' answers to the client's address to titer, loaded with
+.B ipfw \-q
+after
+.B "set 30 delete 50\-59"
+in one run; the apply refuses while ipfw is not loaded, cannot be read (or lists more of 50 to 59 than the 16 KiB
+read) or has a rule of 50 to 59 in another set, and
+the undo deletes rules 50 to 59 of set 30, no other rule of the set;
+.B titer system status
+reads how many rules set 30 holds) and
+.B sysctl
+(net.inet.ip.forwarding and net.inet6.ip6.forwarding, through sysctl(3)); their boot is kern.boot_id. titer never
+edits pf.conf: the apply refuses while pf is disabled or its rules do not call the anchor (or the call is not within
+the first 256 KiB of
+.BR "pfctl \-s rules" ,
+said so), and names the line
+.B anchor \(dqtiter\(dq
+to add to /etc/pf.conf before the rules that pass or block the traffic of
+.BR firewall_interfaces .
+Each apply that loads the guard ends the states of the forwarded connections it refuses (read from pf's netlink
+family, ended with
+.BR "pfctl \-k id" ):
+those created inbound on
+.BR firewall_interfaces ,
+not translated, neither address one of this machine's; the connections of this machine are never touched. The rc(8)
+script applies before titer starts and at
+.BR "service titer reload" ,
+undoes after
+.B service titer stop
+and keeps the anchor across
+.BR "service titer restart" .
+.PP
+On OpenBSD the journal is
+.I /var/db/titer-system/changes.json
+too, with the same kinds
+.B pf\-anchor
+(the anchor
+.BR titer ,
+loaded and flushed as on FreeBSD) and
+.B sysctl
+(through sysctl(2) by MIB). OpenBSD has no boot id and kern.boottime moves with a step of the clock: the boot is
+a random id titer system keeps in
+.IR /var/run/titer\-system.boot ,
+made by root when it is missing (/etc/rc empties /var/run at every boot); a command that can neither read nor make
+it keeps every entry. pf has one ruleset for every routing domain: the addresses of this machine that the rules
+leave alone are those of the interfaces in the routing domain the command runs in (getrtable(2)), not pf's
+.BR self ,
+and link-local addresses as fe80::/10. A transparent listener is reached by
+.B divert\-to
+its own address, which delivers the connection unchanged (titer reads the original destination with getsockname);
+the state of a connection titer took names the anchor's rule, so the apply's end of refused states leaves it alone.
+The states are read with DIOCGETSTATES of /dev/pf; a floating state (OpenBSD's default) names no interface and is
+the LAN's when its source is in a network of
+.BR firewall_interfaces .
+As root,
+.B titer system status
+also says whether the anchor holds rules in pf now
+.RB ( "loaded, N rule(s)" ,
+.B "loaded, at least N rule(s)"
+when pfctl printed more than 64 KiB, or
+.BR "not loaded" ),
+on FreeBSD as well. A test build
+.RB ( "make PF_ANCHOR_TEST=titer\-test" ,
+named by
+.BR "titer \-V" )
+loads the anchor
+.B titer\-test
+in place of
+.BR titer .
+The rc.d script applies after the configuration test of every start and before every
+.BR "rcctl reload" ,
+sends what
+.B titer system
+writes to syslog (daemon, tagged with the service's name), undoes with
+.B undo \-\-stop
+after
+.B rcctl stop
+(not after the stop of
+.BR "rcctl restart" ,
+nor after a start that failed), and the removal of the package runs
+.B titer system undo
+(an update does not).
 .PP
 The table
 .B inet titer
@@ -290,11 +496,75 @@ seconds of /etc/config/titer, procd's instance deleted). A stop of a titer that 
 does so while another titer of the same configuration runs (its pid_file names a live titer, or under OpenRC a
 process started with that
 .B \-c
-is still starting): the changes are then that titer's. A package upgrade hands the
+is still starting): the changes are then that titer's. Under OpenRC only a process of
+.I /usr/sbin/titer
+itself, run by root or by the user of
+.BR TITER_USER ,
+counts as a titer; a process of another program or of another user whose command line reads like titer's does not. A package upgrade hands the
 sockets to the new binary (SIGUSR2), starts
 .B titer\-system.service
 for a unit that runs since a version without it, and reloads a unit whose firewall is loaded, so that the ruleset
 of the new version replaces the table in one nft transaction, without a gap.
+.TP
+.B titer system needs-root \fR[\fB\-c\fR \fIFILE\fR]
+Run by the rc scripts of OpenBSD (as
+.BR _titer )
+and FreeBSD (as
+.BR titer_user ,
+by default
+.BR titer )
+before a start, needing no privilege: exits 0 when the configuration has titer bind a port below 1024 (a listener or another endpoint of the configuration)
+and names
+.BR user ,
+1 when it binds none, 2 when the configuration cannot be read or names such a port without
+.B user
+(the reason on stderr). On 0 the script starts the supervisor as root with
+.B TITER_SERVICE_USER
+set; titer forks a helper of root's that binds the ports below 1024 alone, switches to
+.B user
+for good before it reads anything, and ends the helper once its listeners are open.
+.TP
+.B titer system run-as \fR[\fB\-t\fR \fIseconds\fR] \fIuid\fR \fB\-\-\fR \fIcommand\fR [\fIarg\fR ...]
+As root only, never for uid 0 or a uid without a passwd entry: runs
+.I command
+as the user
+.I uid
+in a child in a session of its own (setsid(2): no controlling terminal), with standard input /dev/null, a terminal
+on standard output or error replaced by /dev/null, every descriptor above 2 closed, the user's groups, group and
+user ids (real, effective and saved), root checked to be gone, no new privileges from set-ID files and, on FreeBSD,
+no tracing of it or of what it runs (procctl(2) PROC_TRACE_CTL_DISABLE_EXEC); the environment is the caller's.
+titer waits at most
+.I seconds
+(default 300) and then ends every process the command started (on FreeBSD all its descendants, titer being their
+reaper; elsewhere its process group). Exit status: the command's, 128 + N when signal N ended it, 127 when it could
+not be run, 124 when the time ran out, 126 when the switch was refused or failed (nothing was run), 2 for a wrong
+argument. The OpenRC script runs its check of the configuration as
+.B TITER_USER
+through it, the rc.d(8) script of OpenBSD its steps as
+.BR _titer ,
+and the rc(8) script of FreeBSD each step of
+.B titer_user
+(the
+.B titer \-t
+of a start, reload, upgrade and configtest,
+.B titer system needs-root
+and the read of titer's
+.B pid_file
+during an upgrade; the package's copy and removal of titer.conf and rules.conf in
+.IR /usr/local/etc/titer ),
+with
+.B env \-i
+and only
+.B PATH
+set, the step's output into a file of root's (at most 64 KiB, ulimit \-f of the user's shell), shown in printable
+ASCII only: no process of
+.B titer_user
+has root's terminal, session or environment, which su(1) of FreeBSD keeps (a process group, no session; with
+.B \-m
+the whole environment), so that such a process could put input into root's terminal (TIOCSTI) once traced. A
+caller other than root, or
+.BR titer_user=root ,
+runs the step itself.
 .TP
 .B titer system show
 Prints what
@@ -468,10 +738,38 @@ exits with status 1, so the old one goes on. Under systemd:
 .B \-\-kill\-whom=main
 every process of the unit gets the signal) or
 .BR "titerctl upgrade" .
+.IP
+Under
+.B titer\-supervise
+(the rc.d services of OpenBSD and FreeBSD; optional on Linux) titer does not start the new process itself: it
+passes its listening sockets and the end of the ready channel to the supervisor (SCM_RIGHTS on the socket of
+.BR TITER_SUPERVISOR ),
+which starts the binary it was built for as its own child with the same arguments; the rest is the same, and the
+supervisor then starts the new titer again after a crash. SIGUSR2 sent to the supervisor is passed to titer.
+SIGTERM to the supervisor reaches an old titer still draining as well, and the supervisor ends after both.
+On OpenBSD and FreeBSD titer under pledge(2) or in capability mode can start no program, so a titer not started
+by titer-supervise refuses SIGUSR2 and
+.B "titerctl upgrade"
+with that reason and serves on.
 .SH ENVIRONMENT
 titer works with systemd without libsystemd; see
 .I packaging/systemd
 for the unit files.
+.TP
+.B TITER_SERVICE_USER
+Set by the rc scripts of OpenBSD and FreeBSD when they start titer as root for a port below 1024
+.RB ( "titer system needs-root" ):
+titer started as root forks a helper of root's, which binds the ports below 1024 on the sockets titer sends it
+(an IPv4 or IPv6 address and a port from 1 to 1023, nothing else), and switches to this user for good before it
+reads anything (the configuration, the files it names, network sources, logs, the pid file); the helper ends once
+the listeners are open. titer refuses to start unless
+.B user
+in titer.conf names this user. titer-supervise passes it on, also to a titer started again or after a binary upgrade.
+On FreeBSD titer opens /dev/pf (root's) before the switch, for the original destinations of pf's
+.B rdr\-to
+(DIOCNATLOOK alone, read-only), as a titer started as root does; FreeBSD's kernel refuses a socket so bound a share
+of a port that a socket of another user holds, whatever SO_REUSEADDR, SO_REUSEPORT or SO_REUSEPORT_LB the sockets
+carry (measured on FreeBSD 15.2).
 .TP
 .B NOTIFY_SOCKET
 titer sends
@@ -520,8 +818,12 @@ listeners (a TCP socket at the address of one, with no other listener there, is 
 .B listen
 directive or differs from it is an error at start. The variables are removed from the environment.
 .TP
+.B TITER_SUPERVISOR
+Set by titer-supervise for the titer it starts: its socket to the supervisor, over which titer hands over the
+descriptors of a binary upgrade. Removed from the environment at start.
+.TP
 .BR TITER_FDS ", " TITER_READY
-Set by titer for the new process of a binary upgrade: the descriptors handed over, and the pipe on which the
+Set by titer (or titer-supervise) for the new process of a binary upgrade: the descriptors handed over, and the pipe on which the
 new process says that it is ready. Removed from the environment at start.
 .TP
 .B TITER_SECCOMP

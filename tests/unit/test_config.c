@@ -7,11 +7,21 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <net/if.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include "t.h"
 #include "config.h"
 #include "feature.h"
+
+/* the longest unix socket path of the system (sun_path less its terminating NUL): 107 on Linux, 103 on the BSDs */
+#ifdef __linux__
+#define LOIF "lo"
+#else
+#define LOIF "lo0"
+#endif
+#define SUNMAX ((int)sizeof(struct sockaddr_un){ 0 }.sun_path - 1)
 #include "syschange.h"
 #include "hostset.h"
 #include "rules.h"
@@ -41,6 +51,18 @@ static void BAD(const char *text, const char *want)
     if (ok || !strstr(err, want)) {
         t_fail++;
         fprintf(stderr, "  config '%s': got %s '%s', want error containing '%s'\n", text,
+                ok ? "success" : "error", ok ? "" : err, want);
+    }
+}
+
+/* the checks across directives (a page in TLS needs a CA, ...) run when the whole text is loaded */
+static void BAD_LOADED(const char *text, const char *want)
+{
+    bool ok = config_load_text(text, "c", &c, err, sizeof err);
+    t_total++;
+    if (ok || !strstr(err, want)) {
+        t_fail++;
+        fprintf(stderr, "  config '%s' (loaded): got %s '%s', want error containing '%s'\n", text,
                 ok ? "success" : "error", ok ? "" : err, want);
     }
 }
@@ -180,18 +202,20 @@ static void directives(void)
     BAD(line, "access_log: path longer than 255 bytes");
     snprintf(line, sizeof line, L "rules %s\n", lp);
     BAD(line, "rules: path longer than 255 bytes");
+    char sunmsg[80];
+    snprintf(sunmsg, sizeof sunmsg, "admin_socket: a unix socket path has at most %d bytes", SUNMAX);
     snprintf(line, sizeof line, L "admin_socket %s\n", lp);
-    BAD(line, "admin_socket: a unix socket path has at most 107 bytes");
+    BAD(line, sunmsg);
     lp[255] = '\0';
-    char sp[120];                                     /* a unix socket path: 107 bytes, not 108 */
+    char sp[120];                                     /* a unix socket path: SUNMAX bytes, not one more */
     memset(sp, 's', sizeof sp);
     sp[0] = '/';
-    sp[107] = '\0';
+    sp[SUNMAX] = '\0';
     snprintf(line, sizeof line, L "admin_socket %s\n", sp);
-    CHECK(OK(line)); CHECK_EQ(strlen(c.admin_unix), 107);
-    sp[107] = 's'; sp[108] = '\0';
+    CHECK(OK(line)); CHECK_EQ(strlen(c.admin_unix), (size_t)SUNMAX);
+    sp[SUNMAX] = 's'; sp[SUNMAX + 1] = '\0';
     snprintf(line, sizeof line, L "admin_socket %s\n", sp);
-    BAD(line, "admin_socket: a unix socket path has at most 107 bytes");
+    BAD(line, sunmsg);
     snprintf(line, sizeof line, L "access_log %s\n", lp);
     CHECK(OK(line)); CHECK_EQ(strlen(c.access_log), 255); CHECK(!c.access_log_json);
     /* an option with a value given twice in one listen line: an error, never the last one silently */
@@ -232,17 +256,18 @@ static void directives(void)
     CHECK_EQ(c.health_timeout_ms, 100);
     CHECK(OK(L "health_check tcp\n"));
     CHECK_EQ(c.health_check, HC_TCP);
-    CHECK(OK(L "list ads /etc/titer/ads.txt\nlist mal-ware_2 lists/mal format adblock\nlist h h.txt format hosts\n"
-             "list p p.txt format plain\nlist a a.txt format auto\n"));
-    CHECK_EQ(c.n_lists, 5);
+    CHECK(OK(L "list ads /etc/titer/ads.txt\nlist mal-ware_2 lists/mal format filter\nlist h h.txt format hosts\n"
+             "list p p.txt format plain\nlist a a.txt format auto\nlist old old.txt format adblock\n"));
+    CHECK_EQ(c.n_lists, 6);
     CHECK_STR(c.lists[0].name, "ads");
     CHECK_STR(c.lists[0].path, "/etc/titer/ads.txt");
     CHECK_EQ(c.lists[0].format, HSF_AUTO);
     CHECK_STR(c.lists[1].name, "mal-ware_2");
-    CHECK_EQ(c.lists[1].format, HSF_ADBLOCK);
+    CHECK_EQ(c.lists[1].format, HSF_FILTER);
     CHECK_EQ(c.lists[2].format, HSF_HOSTS);
     CHECK_EQ(c.lists[3].format, HSF_PLAIN);
     CHECK_EQ(c.lists[4].format, HSF_AUTO);
+    CHECK_EQ(c.lists[5].format, HSF_FILTER);       /* adblock: the former name of filter, still read */
     CHECK(OK(L));
     CHECK_EQ(c.n_lists, 0);
     CHECK_EQ(c.source_interval_ms, 60000);
@@ -261,6 +286,20 @@ static void directives(void)
     CHECK_STR(c.classifier, "/run/classifier.sock");
     CHECK_EQ(c.classifier_timeout_ms, 10);
     CHECK_EQ(c.classifier_ttl_ms, 0);
+    {   /* the path is bounded by the system's sun_path (104 bytes on FreeBSD and OpenBSD, 108 on Linux): a longer one
+         * would be copied past it when titer connects */
+        size_t max = sizeof(struct sockaddr_un){ 0 }.sun_path - 1;
+        char cl[256], path[200];
+        memset(path, 'c', sizeof path);
+        path[0] = '/';
+        path[max] = '\0';
+        snprintf(cl, sizeof cl, L "classifier %s\n", path);
+        CHECK(OK(cl));
+        path[max] = 'c';
+        path[max + 1] = '\0';
+        snprintf(cl, sizeof cl, L "classifier %s\n", path);
+        CHECK(!OK(cl));
+    }
     CHECK(OK(L "classifier_timeout 10s\nclassifier_ttl 1d\n"));
     CHECK_EQ(c.classifier_timeout_ms, 10000);
     CHECK_EQ(c.classifier_ttl_ms, 86400000);
@@ -383,14 +422,16 @@ static void accounting(void)
     BAD(L "events http://h\n", "events 'http://h': expected a path");
     BAD(L "events\n", "'events' takes exactly one value");
     char line[300], up[200] = "unix:/";
-    memset(up + 6, 'u', 106);                                 /* a socket path of 107: accepted, 108: refused */
-    up[112] = '\0';
+    memset(up + 6, 'u', SUNMAX - 1);                    /* a socket path of SUNMAX: accepted, one more: refused */
+    up[SUNMAX + 5] = '\0';
     snprintf(line, sizeof line, L "events %s\n", up);
-    CHECK(OK(line) && strlen(c.events[0]) == 112);
-    up[112] = 'u';
-    up[113] = '\0';
+    CHECK(OK(line) && strlen(c.events[0]) == (size_t)SUNMAX + 5);
+    up[SUNMAX + 5] = 'u';
+    up[SUNMAX + 6] = '\0';
     snprintf(line, sizeof line, L "events %s\n", up);
-    BAD(line, "unix socket path longer than 107 bytes");
+    char evmsg[64];
+    snprintf(evmsg, sizeof evmsg, "unix socket path longer than %d bytes", SUNMAX);
+    BAD(line, evmsg);
 }
 
 static void errors(void)
@@ -435,20 +476,22 @@ static void errors(void)
     BAD(L "health_check http\n", "expected off, tcp or tls");
     BAD(L "rules redis://h\n", "expected a path after the host");
     BAD(L "classifier run/c.sock\n", "absolute path");
-    {
-        char cl[300] = L "classifier /", path[200];
-        memset(path, 'c', 106);                       /* "/" + 106 = 107 characters: the most */
-        path[106] = '\0';
+    {   /* "/" and then the most the system's sun_path holds: 107 on Linux, 103 on FreeBSD and OpenBSD */
+        size_t most = sizeof(struct sockaddr_un){ 0 }.sun_path - 1;
+        char cl[300] = L "classifier /", path[200], want[64];
+        memset(path, 'c', most - 1);
+        path[most - 1] = '\0';
         strcat(cl, path);
         strcat(cl, "\n");
         CHECK(OK(cl));
-        CHECK_EQ(strlen(c.classifier), 107);
+        CHECK_EQ(strlen(c.classifier), most);
         char cl2[300] = L "classifier /";
-        path[106] = 'c';
-        path[107] = '\0';
+        path[most - 1] = 'c';
+        path[most] = '\0';
         strcat(cl2, path);
         strcat(cl2, "\n");
-        BAD(cl2, "at most 107 bytes");
+        snprintf(want, sizeof want, "at most %zu bytes", most);
+        BAD(cl2, want);
         char lp[700] = L "list a /";
         char long_path[300];
         memset(long_path, 'p', 255);                  /* "/" + 255 = 256: one too many */
@@ -470,13 +513,20 @@ static void errors(void)
     /* a malformed URL with credentials is not echoed */
     CHECK(!config_parse(L "rules redis://:topsecret@h:99999/k\n", "c", &c, err, sizeof err));
     CHECK(strstr(err, "port") && !strstr(err, "topsecret") && strstr(err, "not shown"));
+    /* a riak URL takes no credentials (a login goes over riaks://, where it is built); an http URL of events neither: the text after the first ':' is
+     * read as the port, and is not shown */
+    CHECK(!config_parse(L "rules riak://admin:topsecret@h/b/k\n", "c", &c, err, sizeof err));
+    CHECK(strstr(err, "port") && !strstr(err, "topsecret") && strstr(err, "not shown"));
+    CHECK(!config_parse(L "events http://sinkuser:topsecret@h/p\n", "c", &c, err, sizeof err));
+    CHECK(strstr(err, "port") && !strstr(err, "topsecret") && strstr(err, "not shown"));
     BAD(L "list ads\n", "list: expected NAME PATH");
     BAD(L "list ads a.txt hosts\n", "list: expected NAME PATH");
-    BAD(L "list ads a.txt format csv\n", "expected auto, hosts, plain or adblock");
+    BAD(L "list ads a.txt format csv\n", 0 ? "expected auto, hosts, plain, filter or channels" :
+                                                        "expected auto, hosts, plain or filter");
     BAD(L "list a.b x\n", "1-31 characters");
     BAD(L "list abcdefghijklmnopqrstuvwxyz012345 x\n", "1-31 characters");
     BAD(L "list a x\nlist a y\n", "defined twice");
-    BAD(L "list a x format adblock extra\n", "list: expected NAME PATH");
+    BAD(L "list a x format filter extra\n", "list: expected NAME PATH");
     BAD(L "health_check tcp\nhealth_check tls\n", "given twice");
     BAD(L "health_interval 99ms\n", "100ms to 1h");
     BAD(L "health_interval 3601s\n", "100ms to 1h");
@@ -640,11 +690,11 @@ static void dns_listeners(void)
     BAD(L "dns_access_log no\ndns_access_log yes\n", "'dns_access_log' given twice");
     /* the servers of resolv.conf, without titer itself */
     const char *rc = tmpfile_with("# comment\nsearch lan\nnameserver 127.0.0.1\nnameserver 10.9.9.9\n"
-                                  "nameserver fe80::1%lo\nnameserver fe80::2%nosuchif0\nnameserver bogus\noptions edns0\nnameserver 10.9.9.8\n"
+                                  "nameserver fe80::1%" LOIF "\nnameserver fe80::2%nosuchif0\nnameserver bogus\noptions edns0\nnameserver 10.9.9.8\n"
                                   "nameserver 10.9.9.7\nnameserver 10.9.9.6\n");
     CHECK(OK("listen 127.0.0.1:53 dns\n") && config_dns_upstreams(&c, "c", rc, err, sizeof err) &&
           c.n_dns_upstream == 4 && ((struct sockaddr_in *)&c.dns_upstream[0])->sin_addr.s_addr == inet_addr("10.9.9.9") &&
-          c.dns_upstream[1].ss_family == AF_INET6 && ((struct sockaddr_in6 *)&c.dns_upstream[1])->sin6_scope_id == 1 &&
+          c.dns_upstream[1].ss_family == AF_INET6 && ((struct sockaddr_in6 *)&c.dns_upstream[1])->sin6_scope_id == if_nametoindex(LOIF) &&
           ((struct sockaddr_in *)&c.dns_upstream[3])->sin_addr.s_addr == inet_addr("10.9.9.7"));
     /* another port, or another address of this machine with a dns listener on one address: not titer */
     CHECK(OK("listen 127.0.0.1:5353 dns\n") && config_dns_upstreams(&c, "c", rc, err, sizeof err) &&
@@ -731,7 +781,15 @@ static void own_sockets(void)
              "admin 127.0.0.1:9180\n"));
 #define OWN(ip, port, udp) (d = at(ip, port), config_own_socket(&c, &d, udp))
     CHECK(OWN("127.0.0.1", 9180, false) && !strcmp(OWN("127.0.0.1", 9180, false), "admin endpoint"));
-    CHECK(OWN("127.0.0.2", 9180, false));                   /* another loopback address: local */
+    {   /* another loopback address: local where it is one of the machine's (Linux: all of 127/8; FreeBSD and
+         * OpenBSD: only the addresses configured on lo0, 127.0.0.1 unless an alias is added) */
+        struct sockaddr_storage a = at("127.0.0.2", 0);
+        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        bool here = fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof(struct sockaddr_in)) == 0;
+        if (fd >= 0)
+            close(fd);
+        CHECK(!!OWN("127.0.0.2", 9180, false) == here);
+    }
     CHECK(OWN("::ffff:127.0.0.1", 9180, false));            /* IPv4-mapped */
     CHECK(OWN("127.0.0.1", 3910, false) && !strcmp(OWN("127.0.0.1", 3910, false), "listener"));
     CHECK(!OWN("127.0.0.1", 3910, true));                  /* the proxy listener has no UDP socket */
@@ -745,6 +803,7 @@ static void own_sockets(void)
 }
 
 /* the pages of failures and of TLS answers; the keys past the 64th of the once mask */
+
 static void answers(void)
 {
     /* proves: F-ERROR-PAGE */
@@ -761,8 +820,16 @@ static void answers(void)
     BAD(t, "'error_page' given twice");                 /* past bit 63 of the once mask */
     BAD(L "error_page http://x/page\n", "error_page 'http://x/page': expected a local file");
     BAD(L "error_page a b\n", "'error_page' takes exactly one value");
+    /* proves: F-AUTH-PAGE */
+    /* proves: F-LIMIT-PAGE */
+    snprintf(t, sizeof t, L "auth_page %s\nlimit_page %s\n", page, page);
+    CHECK(OK(t) && !strcmp(c.auth_page, page) && !strcmp(c.limit_page, page));
+    snprintf(t, sizeof t, L "auth_page %s\nauth_page %s\n", page, page);
+    BAD(t, "'auth_page' given twice");
+    BAD(L "limit_page http://x/page\n", "limit_page 'http://x/page': expected a local file");
+    BAD_LOADED(L "auth_page /nonexistent/titer-auth.html\n", "auth_page");
     unlink(page);
-    CHECK(OK(L) && !c.error_page[0]);                  /* the defaults */
+    CHECK(OK(L) && !c.error_page[0] && !c.auth_page[0] && !c.limit_page[0]);    /* the defaults */
 }
 
 /* the directives titer system apply acts on as root, as titer system apply finds them */
@@ -879,7 +946,7 @@ static void keepalive(void)
     CHECK(fd >= 0);
     CHECK(OK(L "keepalive 2s 1s 3\n"));
     config_keepalive(fd, AF_INET, &c);
-    CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+    CHECK(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE) > 0);  /* on: 1 on Linux, the option's bit on the BSDs */
     CHECK_TCPOPT(fd, TCP_KEEPIDLE, 2);
     CHECK_TCPOPT(fd, TCP_KEEPINTVL, 1);
     CHECK_TCPOPT(fd, TCP_KEEPCNT, 3);
@@ -891,7 +958,7 @@ static void keepalive(void)
     if (fd >= 0) {                                   /* a kernel without IPv6 has no such socket */
         CHECK(OK(L "keepalive 32767s 32767s 127\n"));
         config_keepalive(fd, AF_INET6, &c);
-        CHECK_EQ(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE), 1);
+        CHECK(sockopt(fd, SOL_SOCKET, SO_KEEPALIVE) > 0);  /* on: 1 on Linux, the option's bit on the BSDs */
         CHECK_TCPOPT(fd, TCP_KEEPCNT, 127);
         CHECK_TCPOPT(fd, TCP_USER_TIMEOUT, 0);
         close(fd);

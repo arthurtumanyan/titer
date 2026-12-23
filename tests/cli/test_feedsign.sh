@@ -26,7 +26,7 @@ ok() { echo "ok   $*"; }
 no() { echo "FAIL $*"; fail=1; }
 
 $fs usign-keygen "$tmp/k1" && $fs usign-keygen "$tmp/k2" || { echo "FAIL usign-keygen"; exit 1; }
-[ "$(stat -c %a "$tmp/k1/usign.key")" = 600 ] && [ "$($fs usign-fingerprint "$tmp/k1/usign.key")" = "$($fs usign-fingerprint "$tmp/k1/usign.pub")" ] \
+[ "$(ls -l "$tmp/k1/usign.key" | cut -c1-10)" = -rw------- ] && [ "$($fs usign-fingerprint "$tmp/k1/usign.key")" = "$($fs usign-fingerprint "$tmp/k1/usign.pub")" ] \
     && ok "usign-keygen: a secret key of mode 0600 with the fingerprint of its public key" || no "usign-keygen: mode or fingerprint"
 printf 'Package: x\nVersion: 1\n' > "$tmp/msg"
 $fs usign-sign "$tmp/k1/usign.key" "$tmp/msg" "$tmp/msg.sig" && $fs usign-verify "$tmp/k1/usign.pub" "$tmp/msg" "$tmp/msg.sig" \
@@ -50,7 +50,7 @@ printf 'Package: demo\nVersion: 1.0-r1\nArchitecture: x86_64\nDescription: demo\
     && (cd "$tmp/ipk" && tar -czf "$tmp/feed/demo_1.0-r1_x86_64.ipk" ./debian-binary ./data.tar.gz ./control.tar.gz)
 $fs ipk-index "$tmp/feed" > "$tmp/Packages"
 sum=$(sha256sum "$tmp/feed/demo_1.0-r1_x86_64.ipk" | cut -d' ' -f1)
-size=$(wc -c < "$tmp/feed/demo_1.0-r1_x86_64.ipk")
+size=$(($(wc -c < "$tmp/feed/demo_1.0-r1_x86_64.ipk")))
 printf 'Package: demo\nVersion: 1.0-r1\nArchitecture: x86_64\nFilename: demo_1.0-r1_x86_64.ipk\nSize: %s\nSHA256sum: %s\nDescription: demo\n\n' "$size" "$sum" > "$tmp/want"
 cmp -s "$tmp/Packages" "$tmp/want" && ok "ipk-index: Filename, Size and SHA256sum before Description" || no "ipk-index: $(diff "$tmp/want" "$tmp/Packages")"
 

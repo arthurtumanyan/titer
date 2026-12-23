@@ -508,8 +508,27 @@ static void response_body(void)
 #undef RB
 }
 
+/* A single policy value is sent even when conflicting request fields were supplied. */
+static void youtube_restrict(void)
+{
+    hdr_body b;
+    hdr_policy *strict = pol((const char *const[]){ "h", "set", "YouTube-Restrict=Strict", NULL });
+    hdr_policy *moderate = pol((const char *const[]){ "h", "set", "YouTube-Restrict=Moderate", NULL });
+    const char *head = "GET /watch HTTP/1.1\r\nHost: www.youtube.com\r\nyoutube-restrict: Off\r\n"
+                       "YOUTUBE-RESTRICT: Moderate\r\nX-Test: keep\r\n\r\n";
+    CHECK_STR(req(strict, head, &b), "GET /watch HTTP/1.1\r\nHost: www.youtube.com\r\nX-Test: keep\r\n"
+                                     "YouTube-Restrict: Strict\r\nConnection: close\r\n\r\n");
+    CHECK_STR(req(moderate, "POST /youtubei/v1/player HTTP/1.1\r\nHost: youtubei.googleapis.com\r\n"
+                            "Content-Length: 2\r\n\r\n", &b),
+              "POST /youtubei/v1/player HTTP/1.1\r\nHost: youtubei.googleapis.com\r\nContent-Length: 2\r\n"
+              "YouTube-Restrict: Moderate\r\nConnection: close\r\n\r\n");
+    hdr_policy_free(strict);
+    hdr_policy_free(moderate);
+}
+
 int main(void)
 {
+    youtube_restrict();
     response_body();
     policy();
     self_via();

@@ -403,10 +403,17 @@ const char *owner_hint(uid_t file_uid, uid_t trusted)
     /* root without 'user': only root's own files are trusted, a file of the service's user is not (a
      * titer run as root must not read what an unprivileged user may change); its check is run as it */
     const struct passwd *pw = getpwuid(file_uid);
+#if defined(__OpenBSD__)
+#define RUN_AS "su -s /bin/sh %s -c 'titer -t'"         /* as the rc.d script checks it; no runuser(1) here */
+#elif defined(__FreeBSD__)
+#define RUN_AS "su -m %s -c 'titer -t'"                 /* as the rc(8) script's configtest */
+#else
+#define RUN_AS "runuser -u %s -- titer -t"
+#endif
     if (pw && pw->pw_name[0] && strlen(pw->pw_name) < 64)
         snprintf(buf, sizeof buf, " (titer runs as root without 'user' here; a configuration for a service that runs "
-                 "as %s is checked as it: runuser -u %s -- titer -t, or with 'user %s')", pw->pw_name, pw->pw_name,
-                 pw->pw_name);
+                 "as %s is checked as it: " RUN_AS ", or with 'user %s')", pw->pw_name, pw->pw_name, pw->pw_name);
+#undef RUN_AS
     else
         snprintf(buf, sizeof buf, " (titer runs as root without 'user' here: only root's files are trusted)");
     return buf;

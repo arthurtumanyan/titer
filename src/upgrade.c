@@ -12,6 +12,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#ifdef __FreeBSD__
+#include <sys/ucred.h>                          /* LOCAL_PEERCRED: the pid of the titer before */
+#endif
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -37,12 +41,95 @@ static pid_t g_pid;                     /* the new process while it starts */
 static int g_rd = -1;
 static uint64_t g_deadline;
 static bool g_handed;
+static int g_sup = -1;                  /* titer-supervise's socket (TITER_SUPERVISOR): it starts the new binary */
 
 static uint64_t mono_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* ---- through titer-supervise (src/supervise/titer-supervise.c) ------------------------------------------------ */
+/* A message to the supervisor: the tag, its data, and up to SUP_BATCH descriptors (SCM_RIGHTS). */
+enum { SUP_BATCH = 32 };
+static bool sup_send(char tag, const void *d, size_t dn, const int *fds, size_t nf)
+{
+    char buf[1024];
+    if (dn + 1 > sizeof buf || nf > SUP_BATCH)
+        return false;
+    buf[0] = tag;
+    if (dn)
+        memcpy(buf + 1, d, dn);
+    union {
+        struct cmsghdr h;
+        char b[CMSG_SPACE(SUP_BATCH * sizeof(int))];
+    } cm;
+    memset(&cm, 0, sizeof cm);
+    struct iovec iov = { buf, dn + 1 };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
+    if (nf) {
+        m.msg_control = cm.b;
+        m.msg_controllen = CMSG_SPACE(nf * sizeof(int));
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(nf * sizeof(int));
+        memcpy(CMSG_DATA(c), fds, nf * sizeof(int));
+    }
+    ssize_t w;
+    /* a datagram socket: a full queue of the supervisor is ENOBUFS on the BSDs, EAGAIN on Linux (1 s at most, by
+     * the clock: a sleep is rounded up to the system's tick) */
+    for (uint64_t end = mono_ms() + 1000; (w = sendmsg(g_sup, &m, MSG_NOSIGNAL | MSG_DONTWAIT)) < 0 &&
+         mono_ms() < end;) {
+        if (errno != EINTR && errno != EAGAIN && errno != ENOBUFS)
+            break;
+        nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+    }
+    return w == (ssize_t)(dn + 1);
+}
+
+/* The supervisor's answer to the last message, within ms: its tag and up to n bytes of data; 0 when none came. */
+static char sup_answer(void *d, size_t n, int ms)
+{
+    struct pollfd pf = { .fd = g_sup, .events = POLLIN };
+    char buf[32];
+    if (poll(&pf, 1, ms) != 1)
+        return 0;
+    ssize_t r = recv(g_sup, buf, sizeof buf, 0);
+    if (r < 1)
+        return 0;
+    memcpy(d, buf + 1, (size_t)r - 1 < n ? (size_t)r - 1 : n);
+    return buf[0];
+}
+
+/* The new titer started by the supervisor with every descriptor (the last: the end of the ready channel) and the
+ * variables (NAME=VALUE, NUL-separated in vars); its pid, or -1 with errno. */
+static pid_t sup_start(const int *all, size_t n, const char *vars, size_t vl)
+{
+    for (size_t at = 0; at < n; at += SUP_BATCH)
+        if (!sup_send('F', NULL, 0, all + at, n - at < SUP_BATCH ? n - at : SUP_BATCH))
+            return -1;
+    if (!sup_send('U', vars, vl, NULL, 0))
+        return -1;
+    union { pid_t pid; int no; } a = { 0 };
+    char t = sup_answer(&a, sizeof a, 5000);
+    if (t == 'P' && a.pid > 0)
+        return a.pid;
+    errno = t == 'X' ? a.no : ETIMEDOUT;
+    return -1;
+}
+
+/* The new titer failed: the supervisor stops it (after a second's wait for its end, unless late) and says how it
+ * ended; true when it had ended by itself. */
+static bool sup_stop(bool late, int *st)
+{
+    char l = late;
+    char a[sizeof(int) + 1] = { 0 };
+    if (!sup_send('K', &l, 1, NULL, 0) || sup_answer(a, sizeof a, 5000) != 'S')
+        return false;
+    memcpy(st, a, sizeof(int));
+    return a[sizeof(int)] == 1;
 }
 
 /* A descriptor number from the environment: an open descriptor from 3 on, close-on-exec from now. */
@@ -77,6 +164,12 @@ bool upgrade_init(char **argv, char *err, size_t errlen)
 {
     g_argv = argv;
     exe_path(argv[0]);
+    const char *sv = getenv("TITER_SUPERVISOR");
+    if (sv && !inherited(sv, &g_sup)) {
+        log_warn("upgrade: TITER_SUPERVISOR=%.16s is not a descriptor of titer-supervise; no upgrade through it", sv);
+        g_sup = -1;
+    }
+    unsetenv("TITER_SUPERVISOR");
     const char *r = getenv("TITER_READY"), *fds = getenv("TITER_FDS");
     bool ok = !r || inherited(r, &g_ready);
     if (ok && fds && fds[0]) {
@@ -155,6 +248,14 @@ void upgrade_start(const config *c, const int *fds, size_t n)
         log_error("upgrade: the path of titer's binary is unknown (/proc/self/exe)");
         return;
     }
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
+    /* titer starts no program here (pledge(2) has no exec, capability mode forbids it): titer-supervise does */
+    if (g_sup < 0) {
+        log_error("upgrade: titer was not started by titer-supervise, which starts the new binary on this system (the "
+                  "rc.d service starts titer so); this titer goes on");
+        return;
+    }
+#endif
     int more[6];
     size_t nm = admin_fds(more);
     if (access_log_fd() >= 0)
@@ -193,12 +294,32 @@ void upgrade_start(const config *c, const int *fds, size_t n)
             env[k++] = environ[i];
     env[k++] = list;
     env[k++] = ready;
+    size_t kvars = k;                               /* from here the variables titer adds, also for the supervisor */
     snprintf(ids, sizeof ids, "TITER_NEXT_ID=%llu,%lld", (unsigned long long)proxy_ids_handover(),
              (long long)proxy_started());
     env[k++] = ids;
     env[k] = NULL;
-    pid_t pid = fork();
-    if (pid == 0) {                                 /* only async-signal-safe calls from here */
+    pid_t pid;
+    int no;
+    if (g_sup >= 0) {                               /* titer-supervise starts it, as its child */
+        char vars[512];
+        size_t vl = 0, na = n + nm + 1;
+        for (size_t i = kvars; i < k; i++) {
+            int w = snprintf(vars + vl, sizeof vars - vl, "%s", env[i]);
+            if (w < 0 || (size_t)w >= sizeof vars - vl)
+                break;
+            vl += (size_t)w + 1;
+        }
+        int *all = malloc(na * sizeof *all);
+        if (all) {
+            for (size_t i = 0; i < n + nm; i++)
+                all[i] = i < n ? fds[i] : more[i - n];
+            all[na - 1] = p[1];
+        }
+        pid = all ? sup_start(all, na, vars, vl) : -1;
+        no = all ? errno : ENOMEM;
+        free(all);
+    } else if ((pid = fork()) == 0) {               /* only async-signal-safe calls from here */
         for (size_t i = 0; i < n + nm; i++)
             fcntl(i < n ? fds[i] : more[i - n], F_SETFD, 0);
         fcntl(p[1], F_SETFD, 0);
@@ -207,19 +328,23 @@ void upgrade_start(const config *c, const int *fds, size_t n)
         sigprocmask(SIG_SETMASK, &none, NULL);
         execve(g_exe, g_argv, env);
         char e[1 + sizeof(int)] = { 'E' };
-        int no = errno;
-        memcpy(e + 1, &no, sizeof no);
+        int ce = errno;
+        memcpy(e + 1, &ce, sizeof ce);
         ssize_t w = write(p[1], e, sizeof e);
         (void)w;
         _exit(127);
+    } else {
+        no = errno;
     }
-    int no = errno;
     close(p[1]);
     free(list);
     free(env);
     if (pid < 0) {
         proxy_ids_handover_failed();
-        log_error("upgrade: fork: %s", strerror(no));
+        if (g_sup >= 0)
+            log_error("upgrade: titer-supervise did not start %s: %s; this titer goes on", g_exe, strerror(no));
+        else
+            log_error("upgrade: fork: %s", strerror(no));
         close(p[0]);
         return;
     }
@@ -256,6 +381,8 @@ void upgrade_check(const config *c)
     g_pid = 0;
     if (k > 0 && b[0] == 'R') {
         log_info("upgrade: the new titer (pid %ld) serves; this one hands over and drains", (long)pid);
+        if (g_sup >= 0 && !sup_send('H', NULL, 0, NULL, 0))     /* the supervisor follows the new one from now */
+            log_warn("upgrade: titer-supervise was not told that the new titer serves: %s", strerror(errno));
         sysd_handover(pid);
         admin_handover();
 #if FEAT_firewall
@@ -268,11 +395,16 @@ void upgrade_check(const config *c)
     /* it failed: an exiting process closes the pipe a moment before it can be reaped */
     int st = 0;
     bool late = k < 0, gone = false;
-    for (int i = 0; !late && i < 100 && !(gone = waitpid(pid, &st, WNOHANG) == pid); i++)
-        nanosleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL);
-    if (!gone) {                                    /* not ready in time, or it closed the pipe and runs on */
-        kill(pid, SIGKILL);
-        waitpid(pid, &st, 0);
+    if (g_sup >= 0) {                               /* the supervisor's child: it waits for it, or stops it */
+        gone = sup_stop(late, &st);
+    } else {
+        for (uint64_t end = mono_ms() + 1000; !late && !(gone = waitpid(pid, &st, WNOHANG) == pid) &&
+             mono_ms() < end;)
+            nanosleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL);
+        if (!gone) {                                /* not ready in time, or it closed the pipe and runs on */
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        }
     }
     proxy_ids_handover_failed();
     char pe[512];
@@ -299,8 +431,13 @@ void upgrade_abort(void)
 {
     if (!g_pid)
         return;
-    kill(g_pid, SIGKILL);
-    waitpid(g_pid, NULL, 0);
+    if (g_sup >= 0) {
+        int st;
+        sup_stop(true, &st);
+    } else {
+        kill(g_pid, SIGKILL);
+        waitpid(g_pid, NULL, 0);
+    }
     log_warn("upgrade: titer stops; the new titer (pid %ld) was not ready yet and was stopped", (long)g_pid);
     g_pid = 0;
     close(g_rd);
@@ -310,9 +447,23 @@ void upgrade_abort(void)
 bool upgrade_pid_file(const char *path, char *err, size_t errlen)
 {
     /* as root before the user switch: no link followed, the file checked on its descriptor */
-    int fd = log_open_file(path, false, false, 0644, "pid_file", err, errlen);
-    if (fd < 0)
+    int fd;
+    if (log_sandboxed()) {
+        /* again after a failed upgrade, under unveil(2) or in capability mode: the walk from / cannot open the
+         * directories above, but the sandbox allows this one path to be written (src/landlock.c: pid_file; the
+         * helper of src/capsicum.c resolves it and opens its last part without following a link) */
+        fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            snprintf(err, errlen, "pid_file %s: %s", path, strerror(errno));
+            return false;
+        }
+        if (!log_file_ok(fd, true, "pid_file", path, err, errlen)) {    /* as log_open_file checks it */
+            close(fd);
+            return false;
+        }
+    } else if ((fd = log_open_file(path, false, false, 0644, "pid_file", err, errlen)) < 0) {
         return false;
+    }
     char b[24];
     int n = snprintf(b, sizeof b, "%ld\n", (long)getpid());
     bool ok = ftruncate(fd, 0) == 0 && write(fd, b, (size_t)n) == n;

@@ -1,0 +1,19 @@
+#!/bin/ksh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# titer-opener: the root daemon that makes the reply sockets of the QUIC flows pf's divert-to sends to titer, which
+# runs as _titer and may not bind a foreign address (SO_BINDANY needs root). docs/INSTALL.md "OpenBSD"; its flags
+# (rcctl set titeropener flags "-p 443 -x 192.168.50.0/24"): -u USER (the only user served, _titer), -p PORTS (the
+# local ports of the reply sockets, an explicit list; default 443), -x PREFIXES (addresses never given), -n SLOTS.
+# It reads no file of titer's; enable it before titer (pkg_scripts order: titeropener titer). It loads its guard
+# into the pf anchor titeropener and does not start without the line anchor "titeropener" in /etc/pf.conf.
+
+daemon="${TRUEPREFIX}/libexec/titer/titer-opener"
+daemon_flags="-u _titer -p 443"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

@@ -4,7 +4,8 @@
 """Transparent proxy, end to end, in unprivileged network namespaces.
 
 Clients in the client namespace connect to server addresses; nftables in the router
-namespace redirects ports 80, 443, 8000 and 8001 to titer. Every expectation is checked
+namespace redirects ports 80, 443, 8000 and 8001 to titer (FreeBSD and OpenBSD, tests/integ/netlab.py: vnet jails or
+routing domains, with pf rdr or divert-to of the router's client interface). Every expectation is checked
 against what the client received and what the test server logged (tests/integ/server.py),
 never against titer's own output.
 
@@ -81,7 +82,10 @@ netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_c
           "-addext", "subjectAltName=DNS:origin.test,DNS:*.origin.test")
 cert_sha256 = netlab.sh("openssl", "x509", "-in", cert, "-noout", "-fingerprint", "-sha256").stdout.split("=")[1].strip()
 
-lab = netlab.Lab(NFT)
+lab = netlab.Lab(NFT if netlab.LINUX else "")
+if not netlab.LINUX:                    # pf: rdr (FreeBSD) or divert-to (OpenBSD) of the lab's client interface
+    netlab.redirect("c0", None, [80, 443, 8000, 8001, 8002, 8003, 8004, 8013, 8015, 8099], "10.1.0.1", 299,
+                    to6="fd01::1")
 srvlog = os.path.join(work, "server.log")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), cert, key, srvlog,
                 stdout=subprocess.PIPE, text=True)
@@ -110,9 +114,9 @@ def start_titer(conf_text, rules_text="* -> allow\n", log_format=""):
     rules = os.path.join(work, "rules.conf")
     open(rules, "w").write(rules_text)
     log = os.path.join(work, "access.json" if log_format else "access.log")
-    open(conf, "w").write(conf_text + "rules rules.conf\naccess_log " + log + (" " + log_format if log_format else "") + "\n")
+    open(conf, "w").write(netlab.divert_listeners(conf_text) + "rules rules.conf\naccess_log " + log + (" " + log_format if log_format else "") + "\n")
     p = lab.start(None, TITER, "-c", conf, stderr=open(os.path.join(work, "titer.err"), "a"))
-    netlab.wait_port(None, "0.0.0.0", 8443)
+    netlab.wait_port(None, "0.0.0.0", 299)
     return p
 
 
@@ -136,22 +140,25 @@ def curl(*args, timeout=20):
 
 
 def cpu_ms(pid):
-    """User + system CPU time of a process in milliseconds, from /proc (independent of titer)."""
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    return (int(f[11]) + int(f[12])) * 1000 // os.sysconf("SC_CLK_TCK")
+    """User + system CPU time of a process in milliseconds, read by the system (independent of titer): /proc on
+    Linux, ps(1) on the BSDs (netlab.cpu_seconds, 10 ms steps)."""
+    return int(netlab.cpu_seconds(pid) * 1000)
 
 
 def fd_count(pid):
-    return len(os.listdir(f"/proc/{pid}/fd"))
+    return netlab.open_fds(pid)
 
 
 def fd_kinds(pid):
-    """(descriptors that are not pipes, pipe descriptors)"""
-    kinds = [os.readlink(f"/proc/{pid}/fd/{f}").startswith("pipe:") for f in os.listdir(f"/proc/{pid}/fd")]
-    return kinds.count(False), kinds.count(True)
+    """(descriptors that are not pipes, pipe descriptors); on FreeBSD without the channels to the sandbox helper,
+    which each worker opens at its first connect (src/capsicum.c) and keeps"""
+    k = netlab.fd_kinds(pid)
+    k.pop("sandbox-helper", None)
+    pipes = sum(n for t, n in k.items() if t.startswith("pipe"))
+    return sum(k.values()) - pipes, pipes
 
 
-BASE = "listen 0.0.0.0:8443 transparent name=lan\nlisten [::]:8443 transparent name=lan6\nworkers 2\n" \
+BASE = "listen 0.0.0.0:299 transparent name=lan\nlisten [::]:299 transparent name=lan6\nworkers 2\n" \
        "hello_timeout 2s\nconnect_timeout 2s\nidle_timeout 3s\n"
 
 # ============================================================================
@@ -203,7 +210,7 @@ r = curl("--resolve", "big.origin.test:443:10.2.0.2", "--cacert", cert, f"https:
 N = 5000000 * MB
 data = b"".join(hashlib.sha256(j.to_bytes(8, "big")).digest() for j in range((N + 31) // 32))[:N]
 got = open(os.path.join(work, "dl"), "rb").read() if os.path.exists(os.path.join(work, "dl")) else b""
-check(f"unchanged: {5 * MB} MB download byte-identical", got == data, f"{len(got)} bytes")
+check(f"unchanged: {5 * MB} MB download byte-identical", got == data, f"{len(got)} bytes; curl: {r.stderr.strip()[-200:]}")
 up = os.path.join(work, "up")
 open(up, "wb").write(os.urandom(3000000 * MB))
 r = curl("--resolve", "up.origin.test:443:10.2.0.2", "--cacert", cert, "--data-binary", "@" + up, "https://up.origin.test/sha")
@@ -319,9 +326,10 @@ check("http smuggling form: refused, server never sees it", r.stdout.strip() == 
 
 # hellos titer cannot read are refused, not decided without a name: the server could still
 # read the name, and rules on names would be bypassed (an incomplete TLS hello, one with more
-# extensions than titer reads, an alert record before a hello, an HTTP head or method unfinished
+# extensions than titer reads, an alert record before a hello, a hello in a record of version 2.1 or 0x4747, an HTTP head or method unfinished
 # within hello_timeout, a target and a Host naming different hosts, requests that servers read
-# but titer does not: an empty line first, a method in lower case or with '_')
+# but titer does not: an empty line first, a method in lower case or with '_', a tab as a
+# separator, a space before the method, a version other than HTTP/1.x, the HTTP/0.9 form)
 UNREAD = r"""
 import socket, struct, sys, time
 def hello(n_ext):
@@ -334,13 +342,20 @@ cases = {"half": (8002, bytes([22, 3, 1, 1, 0, 1, 0, 0]), False),
          "ext129fin": (8002, hello(129), True),
          "halffin": (8002, bytes([22, 3, 1, 1, 0, 1, 0, 0]), True),
          "nottls": (8002, b"\x16\x00" + bytes(10), False),
+         "nottls47": (8002, b"\x16\x47\x47\x00\x04\x02" + bytes(6), False),
          "head": (80, b"GET / HTTP/1.1\r\nHost: a.origin.test\r\n", False),
          "differs": (80, b"GET http://a.origin.test/ HTTP/1.1\r\nHost: b.origin.test\r\n\r\n", False),
          "alert": (8002, bytes([21, 3, 1, 0, 2, 1, 90]) + hello(1), False),
+         "vers2": (8002, b"\x16\x02\x01" + hello(1)[3:], False),
+         "vers47": (8002, b"\x16\x47\x47" + hello(1)[3:], False),
          "method": (80, b"GE", False),
          "crlf": (80, b"\r\nGET / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
          "lower": (80, b"get / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
-         "odd": (80, b"GET_X / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False)}
+         "odd": (80, b"GET_X / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
+         "tab": (80, b"GET\t/\tHTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
+         "lead": (80, b" GET / HTTP/1.1\r\nHost: a.origin.test\r\n\r\n", False),
+         "v01": (80, b"GET / HTTP/01.1\r\nHost: a.origin.test\r\n\r\n", False),
+         "h09": (80, b"GET /\r\nHost: a.origin.test\r\n\r\n", False)}
 for k, (port, data, fin) in cases.items():
     s = socket.create_connection(("10.2.0.2", port), timeout=10)
     s.sendall(data)
@@ -364,23 +379,29 @@ check("unreadable hello: an incomplete TLS hello cut short by the client's FIN i
       "halffin" in res and res["halffin"][1].startswith("b'hi") and res["halffin"][0] < 1.0, r.stdout + r.stderr)
 check("unreadable hello: 0x16 without a TLS record after it is another protocol, decided at once",
       "nottls" in res and res["nottls"][1].startswith("b'hi") and res["nottls"][0] < 1.0, r.stdout + r.stderr)
+check("unreadable hello: 0x16 0x47 with no ClientHello in its record is another protocol, decided at once",
+      "nottls47" in res and res["nottls47"][1].startswith("b'hi") and res["nottls47"][0] < 1.0, r.stdout + r.stderr)
 check("unreadable hello: an HTTP head unfinished within hello_timeout is closed, not forwarded",
       "head" in res and res["head"][1] == "b''" and 1.8 <= res["head"][0] <= 3.0, r.stdout + r.stderr)
 check("unreadable hello: an absolute-form target with another Host is refused at once",
       "differs" in res and res["differs"][1] == "b''" and res["differs"][0] < 1.0, r.stdout + r.stderr)
 check("unreadable hello: an alert record before the ClientHello is refused at once",
       "alert" in res and res["alert"][1] == "b''" and res["alert"][0] < 1.0, r.stdout + r.stderr)
+check("unreadable hello: a ClientHello in a record of version 2.1 (read by Go's crypto/tls) is refused at once",
+      "vers2" in res and res["vers2"][1] == "b''" and res["vers2"][0] < 1.0, r.stdout + r.stderr)
+check("unreadable hello: a ClientHello in a record of version 0x4747 (read by s2n-tls) is refused at once",
+      "vers47" in res and res["vers47"][1] == "b''" and res["vers47"][0] < 1.0, r.stdout + r.stderr)
 check("unreadable hello: an HTTP method unfinished within hello_timeout is closed, not forwarded",
       "method" in res and res["method"][1] == "b''" and 1.8 <= res["method"][0] <= 3.0, r.stdout + r.stderr)
-for k in ("crlf", "lower", "odd"):
+for k in ("crlf", "lower", "odd", "tab", "lead", "v01", "h09"):
     check(f"unreadable hello: an HTTP request servers read but titer does not ({k}) is refused at once",
           k in res and res[k][1] == "b''" and res[k][0] < 1.0, r.stdout + r.stderr)
-check("unreadable hello: the servers saw only the two passed on (8 and 12 bytes), none of the refused ones",
-      sorted((x.get("port"), x.get("received")) for x in server_log()[before:]) == [(8002, 8), (8002, 12)],
+check("unreadable hello: the servers saw only the three passed on (8, 12 and 12 bytes), none of the refused ones",
+      sorted((x.get("port"), x.get("received")) for x in server_log()[before:]) == [(8002, 8), (8002, 12), (8002, 12)],
       server_log()[before:])
 alog = open(os.path.join(work, "access.log")).read()
 check("unreadable hello: logged as bad-hello and malformed-http",
-      alog.count(" bad-hello ") >= 6 and alog.count(" malformed-http ") >= 5, alog[-1500:])
+      alog.count(" bad-hello ") >= 8 and alog.count(" malformed-http ") >= 9, alog[-1500:])
 
 # data that is neither TLS nor an HTTP request line (a lowercase first byte, as in many text
 # protocols) is decided at once, not held until hello_timeout
@@ -416,11 +437,15 @@ check("idle timeout: silent relayed connection closed after ~3 s", len(p) >= 1 a
 # loop: connecting to titer's own port without a redirect is refused at once. Checked through the
 # kernel's socket table: without the loop check titer would connect to itself again and again.
 LOOP = r"""
-import socket, subprocess, time
-s = socket.create_connection(("127.0.0.1", 8443), timeout=5)
+import socket, subprocess, sys, time
+s = socket.create_connection(("127.0.0.1", 299), timeout=5)
 s.sendall(b"x")
 time.sleep(0.5)
-n = len([l for l in subprocess.run(["ss", "-Htan", "( dport = :8443 )"], capture_output=True, text=True).stdout.splitlines() if l.strip()])
+if sys.platform.startswith("linux"):
+    n = len([l for l in subprocess.run(["ss", "-Htan", "( dport = :299 )"], capture_output=True, text=True).stdout.splitlines() if l.strip()])
+else:
+    n = len([l for l in subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True).stdout.splitlines()
+             if l.startswith("tcp") and len(l.split()) > 4 and l.split()[4].endswith(".299")])
 try:
     d = s.recv(10)
     res = "EOF" if d == b"" else "DATA"
@@ -428,6 +453,9 @@ except ConnectionResetError:
     res = "RST"
 print(res, n)
 """
+# the listener's own address: OpenBSD binds it to the router's address (netlab.divert_listeners), elsewhere it takes
+# every address of the router, 127.0.0.1 among them
+LOOP = LOOP.replace('("127.0.0.1", 299)', '("10.1.0.1", 299)') if netlab.OPENBSD else LOOP
 r = netlab.sh(sys.executable, "-I", "-c", LOOP, check=False)
 check("loop: a connection to titer itself is reset, and titer opens no connection to itself",
       len(r.stdout.split()) == 2 and r.stdout.split()[0] == "RST" and int(r.stdout.split()[1]) <= 1,
@@ -594,7 +622,8 @@ used = cpu_ms(t.pid) - c0
 check(f"no busy loop: connections waiting ({', '.join(MODES)}) together cost titer under 60 ms CPU in 2 s",
       all(ready) and used < 60, f"{used} ms, ready {ready}")
 check("... and the 30 connections the clients reset (after a FIN, or with a full pipe) ended at once as client-reset",
-      len(resets()) - n_resets == 30, len(resets()) - n_resets)
+      len(resets()) - n_resets == 30, (len(resets()) - n_resets, sorted({l.split(" rule=")[1].split(" up=")[0] for l in
+      open(os.path.join(work, "access.log")).read().splitlines() if ":8001 " in l})))
 SRVRESET = r"""
 import select, socket, time
 s = socket.create_connection(("10.2.0.2", 8015), timeout=5)
@@ -671,8 +700,10 @@ BLOCKED = r"""
 import select, socket, time
 s = socket.create_connection(("10.2.0.2", 8004), timeout=10)
 s.setblocking(False)
-got, sent, t = 0, 0, time.time()
+got, sent, mid, t = 0, 0, -1, time.time()
 while time.time() - t < 2.0:                  # the server never reads: this direction blocks completely
+    if mid < 0 and time.time() - t > 1.5:
+        mid = sent
     r, w, _ = select.select([s], [s], [], 0.05)
     if w:
         try: sent += s.send(b"u" * 65536)
@@ -681,10 +712,16 @@ while time.time() - t < 2.0:                  # the server never reads: this dir
         d = s.recv(100)
         if not d: break
         got += len(d)
-print(got >= 25, sent > 1000000)
+print(got >= 25, sent > 1000000, sent == mid, sent)
 """
 r = lab.client.run(sys.executable, "-I", "-c", BLOCKED, check=False, timeout=30)
-check("backpressure: with one direction blocked, data keeps flowing the other way", r.stdout.split() == ["True", "True"], r.stdout + r.stderr)
+# Linux's buffers grow past 1 MB while the client writes (tcp_wmem, tcp_rmem); FreeBSD's and OpenBSD's stay smaller:
+# there the client's writes are seen to stop for the last half second (the direction blocked), after 128 KiB on
+# FreeBSD and 32 KiB on OpenBSD, whose socket buffers are smaller still (70952 bytes measured on 8.0)
+bp = r.stdout.split()
+check("backpressure: with one direction blocked, data keeps flowing the other way",
+      len(bp) == 4 and bp[0] == "True" and (bp[1] == "True" if netlab.LINUX else
+      bp[2] == "True" and int(bp[3]) > (32768 if netlab.OPENBSD else 131072)), r.stdout + r.stderr)
 r = lab.client.run(sys.executable, "-I", "-c", SLOWDOWN, str(1000000 * MB // 2 + 500000), cert, check=False, timeout=120)
 check("backpressure: download by a slow reader arrives complete and unchanged", r.stdout.strip() == "True", r.stdout + r.stderr)
 stop(t)
@@ -872,6 +909,24 @@ r2 = curl("--resolve", "other.origin.test:443:10.2.0.2", "--cacert", cert, "http
 check("time rules: a window covering today denies, one on another day does not",
       r.returncode != 0 and r2.returncode == 0, r.stderr + r2.stderr)
 stop(t)
+# the window is read in titer's own time zone (TZ), also after the sandbox is entered (FreeBSD: the zone file is
+# read before capability mode, by the first log line or by the tzset() of capsicum_enter): a zone whose weekday differs from UTC's now (UTC+14 from 10:00 UTC,
+# UTC-12 before 12:00 UTC); the rule of UTC's weekday must not match
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+utc = time.gmtime()
+zone, shift = ("Etc/GMT-14", 14) if utc.tm_hour >= 10 else ("Etc/GMT+12", -12)
+zday = DAYS[time.gmtime(time.time() + shift * 3600).tm_wday]
+open(os.path.join(work, "rules.conf"), "w").write(f"host zone.origin.test time {zday} 00:00-24:00 -> deny\n"
+                                                  f"host utc.origin.test time {DAYS[utc.tm_wday]} 00:00-24:00 -> deny\n"
+                                                  "* -> allow\n")
+t = lab.start(None, TITER, "-c", os.path.join(work, "titer.conf"), env=dict(os.environ, TZ=zone),
+              stderr=open(os.path.join(work, "titer.err"), "a"))
+netlab.wait_port(None, "0.0.0.0", 299)
+r = curl("--resolve", "zone.origin.test:443:10.2.0.2", "--cacert", cert, "https://zone.origin.test/hello")
+r2 = curl("--resolve", "utc.origin.test:443:10.2.0.2", "--cacert", cert, "https://utc.origin.test/hello")
+check(f"time rules in titer's time zone (TZ={zone}): its weekday's window denies, UTC's weekday's does not",
+      r.returncode != 0 and r2.returncode == 0, r.stderr + r2.stderr)
+stop(t)
 # 'dst' (proves: F-RULE-DST): the original destination address decides, the name is the same
 t = start_titer(BASE, "dst 10.2.0.3/32 -> deny\n* -> allow\n")
 r = curl("--resolve", "same.origin.test:443:10.2.0.2", "--cacert", cert, "https://same.origin.test/hello")
@@ -885,26 +940,32 @@ r2 = curl("-g", "--resolve", "v6.origin.test:443:[fd02::2]", "--cacert", cert, "
 check("listeners: with 0.0.0.0:P and [::]:P, IPv4 clients arrive on the IPv4 listener and IPv6 clients on the IPv6 one",
       r.returncode == 0 and r2.returncode != 0, r.stderr + r2.stderr)
 stop(t)
-t = start_titer("listen [::]:8443 transparent\nworkers 2\nhello_timeout 2s\nidle_timeout 3s\n")
+t = start_titer("listen [::]:299 transparent\nworkers 2\nhello_timeout 2s\nidle_timeout 3s\n")
 r = curl("--resolve", "v4.origin.test:443:10.2.0.2", "--cacert", cert, "https://v4.origin.test/hello", timeout=5)
 r2 = curl("-g", "--resolve", "v6.origin.test:443:[fd02::2]", "--cacert", cert, "https://v6.origin.test/hello")
 check("listeners: '[::]:PORT' alone is IPv6 only (IPv4 clients are not taken)", r.returncode != 0 and r2.returncode == 0,
       r.stderr + r2.stderr)
 stop(t)
-n_before = len(open(os.path.join(work, "access.log")).read().splitlines())
-# the IPv4 client's rule binds an IPv4 source: this works only if the IPv4-mapped destination
-# the dual-stack socket reports is used as plain IPv4
-t = start_titer("listen *:8443 transparent\nworkers 2\nhello_timeout 2s\nidle_timeout 3s\n",
-                "host v4.origin.test -> bind 10.2.0.1\n* -> allow\n")
-r = curl("--resolve", "v4.origin.test:443:10.2.0.2", "--cacert", cert, "https://v4.origin.test/hello")
-r2 = curl("-g", "--resolve", "v6.origin.test:443:[fd02::2]", "--cacert", cert, "https://v6.origin.test/hello")
-check("dual stack: one '*:PORT' listener serves IPv4 (mapped) and IPv6 clients; an IPv4 bind works for the IPv4 one",
-      r.returncode == 0 and "hello 10.2.0.2" in r.stdout and r2.returncode == 0 and "hello fd02::2" in r2.stdout,
-      r.stderr + r2.stderr)
-stop(t)
-lines = open(os.path.join(work, "access.log")).read().splitlines()[n_before:]
-check("dual stack: IPv4 clients and destinations are logged as plain IPv4, not ::ffff:",
-      any(" 10.2.0.2:443 v4.origin.test " in l for l in lines) and not any("::ffff:" in l for l in lines), lines)
+# OpenBSD: pf's divert-to reaches only a socket bound to the address its rule names, never one on any address, so a
+# '*:PORT' listener takes no diverted connection there (titer.conf(5) listen, titer -t warns): the case does not exist
+if netlab.OPENBSD:
+    skip("dual stack: one '*:PORT' listener (and its log of IPv4 as plain IPv4)",
+         "OpenBSD's divert-to needs a listener on the address its rule names")
+else:
+    n_before = len(open(os.path.join(work, "access.log")).read().splitlines())
+    # the IPv4 client's rule binds an IPv4 source: this works only if the IPv4-mapped destination
+    # the dual-stack socket reports is used as plain IPv4
+    t = start_titer("listen *:299 transparent\nworkers 2\nhello_timeout 2s\nidle_timeout 3s\n",
+                    "host v4.origin.test -> bind 10.2.0.1\n* -> allow\n")
+    r = curl("--resolve", "v4.origin.test:443:10.2.0.2", "--cacert", cert, "https://v4.origin.test/hello")
+    r2 = curl("-g", "--resolve", "v6.origin.test:443:[fd02::2]", "--cacert", cert, "https://v6.origin.test/hello")
+    check("dual stack: one '*:PORT' listener serves IPv4 (mapped) and IPv6 clients; an IPv4 bind works for the IPv4 one",
+          r.returncode == 0 and "hello 10.2.0.2" in r.stdout and r2.returncode == 0 and "hello fd02::2" in r2.stdout,
+          r.stderr + r2.stderr)
+    stop(t)
+    lines = open(os.path.join(work, "access.log")).read().splitlines()[n_before:]
+    check("dual stack: IPv4 clients and destinations are logged as plain IPv4, not ::ffff:",
+          any(" 10.2.0.2:443 v4.origin.test " in l for l in lines) and not any("::ffff:" in l for l in lines), lines)
 n_before = len(open(os.path.join(work, "access.log")).read().splitlines())
 t = start_titer(BASE, "host no.origin.test -> deny\n")       # everything else: the default
 for name in ("a.origin.test", "b.origin.test", "no.origin.test"):
@@ -923,7 +984,7 @@ check("access log: a denied connection shows where the client wanted to go",
 if "proxyproto" in FEATURES:
     # The header names an IPv6 client, but the connection to titer is IPv4: the original
     # destination must still be looked up as IPv4 (it belongs to the socket, not to the client).
-    t = start_titer("listen 0.0.0.0:8443 transparent name=lan proxy_protocol\nworkers 2\nhello_timeout 2s\n"
+    t = start_titer("listen 0.0.0.0:299 transparent name=lan proxy_protocol\nworkers 2\nhello_timeout 2s\n"
                     "connect_timeout 2s\nidle_timeout 3s\n")
     PPT = textwrap.dedent(r"""
     import socket

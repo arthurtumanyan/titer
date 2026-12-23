@@ -2,26 +2,215 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
 # titer under rc.d(8) on OpenBSD (docs/INSTALL.md "OpenBSD"): rcctl enable titer, rcctl start titer.
-# titer stays in the foreground and writes its own pid_file: rc.subr(8) puts it in the background (rc_bg).
-# It starts as root, opens its listeners, then switches to the user of titer.conf(5) (user _titer),
-# unveils the paths it needs and pledges itself (titer.conf(5) landlock, seccomp).
+# The daemon is titer-supervise, which starts titer with these flags and starts it again 1 s after an end that was
+# not asked for (a crash, kill -9), as Restart=always and RestartSec=1s of the systemd unit; a clean exit
+# (titerctl drain), a start refused by titer.conf and rcctl stop are final. rc.subr(8) finds the supervisor by its
+# command line and its user (daemon_user): a process of another user with the same command line is not taken for
+# it, so that no local user can make rcctl report titer running, keep rcctl start from starting it or have rcctl
+# stop signal its own process; stop and reload signals are passed to titer. titer stays in the foreground and writes its own
+# pid_file: rc.subr(8) puts the supervisor in the background (rc_bg).
+# titer starts as the user _titer (daemon_user below), as User= of the systemd unit does, unveils the paths it
+# needs and pledges itself (titer.conf(5) landlock, seccomp); titer.conf is then written by the user it runs as (owned
+# by _titer, in a directory of _titer). OpenBSD gives no port below 1024 and no keep_client_ip (SO_BINDANY) to a
+# user other than root: when titer.conf has titer bind a port below 1024 (DNS on 53, the firewall's redirects),
+# titer system needs-root, run as _titer, says so and rc.d starts the supervisor as root with
+# TITER_SERVICE_USER=_titer: titer forks a helper of root's that binds those ports alone and is _titer for good
+# before it reads anything (the helper ends once the listeners are open); it refuses to start unless titer.conf
+# names 'user _titer' (titer.conf(5) user). titer.conf stays _titer's and is written by the panel as before.
+# rcctl set titer user root has titer start as root, open its listeners and switch to the user of titer.conf(5);
+# titer then reads titer.conf as root at its next start, so titer does not write it while it runs.
 # reload: SIGHUP (titer.conf and the rules read again; refused ones leave the running set as it is).
+# upgrade (/etc/rc.d/titer upgrade; pkg_add -u runs it): the binary upgrade, see titer_upgrade below.
+# Instances: a symbolic link /etc/rc.d/titer_NAME to this script is the service titer_NAME with /etc/titer/NAME.conf.
+# firewall yes (titer.conf(5)): titer system apply, as root, loads the pf anchor titer and sets the forwarding sysctls
+# before titer starts and at each reload (a plan root has not accepted refuses the start and names the command);
+# rcctl stop takes them back (titer system undo --stop); rcctl restart keeps them between its stop and its start, and
+# titer ending by itself (a crash, titer-supervise starting it again) or a start that fails leaves them: the LAN's
+# connections are refused, never forwarded past titer.
 
-daemon="/usr/local/sbin/titer"
-daemon_flags="-c /etc/titer/titer.conf"
-# what titer writes to stderr (an error that stops it at the start) goes to syslog, else it is lost;
-# rcctl set titer logger FACILITY.LEVEL changes it
+titer="/usr/local/sbin/titer"
+daemon="/usr/local/sbin/titer-supervise"
+case ${0##*/} in
+titer_?*) _titer_conf="/etc/titer/${0##*/titer_}.conf" ;;
+*) _titer_conf="/etc/titer/titer.conf" ;;
+esac
+daemon_flags="-c ${_titer_conf}"
+# titer system (the firewall) reads the configuration of the service's name, whatever rcctl set titer flags says
+# what titer and the supervisor write to stderr (an error that stops titer at the start, a restart) goes to
+# syslog, else it is lost; rcctl set titer logger FACILITY.LEVEL changes it
 daemon_logger="daemon.err"
+daemon_user="_titer"
+
+# rcctl restart runs this script's stop and start as two commands: the stop of a restart keeps the firewall
+[ "$1" = restart ] && export _titer_restart=1
+_titer_action=$1
 
 . /etc/rc.d/rc.subr
 
 rc_bg=YES
 rc_reload_signal=HUP
 
+# the user the supervisor runs as: daemon_user, or root when the start found ports below 1024 (titer system
+# needs-root); the start records it in /var/run/NAME.user (root's directory, emptied at boot), so that check, stop,
+# reload and upgrade match that one user and no process of another user is taken for the supervisor
+_titer_svc=${daemon_user}
+_titer_users=${daemon_user}
+[ "${daemon_user}" != root ] && [ -f /var/run/${_name}.user ] && [ ! -h /var/run/${_name}.user ] &&
+	[ "$(cat /var/run/${_name}.user)" = root ] && _titer_users=root
+_titer_env=
+
+# titer system ARGS as root; what it writes to stderr (an apply that leaves a plan to accept, with the command that
+# accepts it) also goes to syslog, tagged with the service's name (daemon.warning; daemon.err when it failed): rcctl
+# shows no output of rc_pre
+titer_system() {
+	local e rc
+	e=$(mktemp -t titer-rc.XXXXXXXXXX) || return 1
+	${titer} system "$@" 2>"$e"; rc=$?
+	if [ -s "$e" ]; then
+		cat "$e" >&2
+		if [ $rc = 0 ]; then logger -p daemon.warning -t "${_name}" -f "$e"
+		else logger -p daemon.err -t "${_name}" -f "$e"; fi
+	fi
+	rm -f "$e"
+	return $rc
+}
+
+# rc.subr(8) matches the command line alone (pgrep -xf): the supervisor's user is matched as well (-U)
+rc_check() {
+	pgrep -T "${daemon_rtable}" -q -U "${_titer_users}" -xf "${pexp}"
+}
+
+# the supervisor as daemon_user; TITER_SERVICE_USER is set in the command itself (su -l passes no environment)
+rc_start() {
+	rm -f /var/run/${_name}.user && echo "${daemon_user}" > /var/run/${_name}.user || return 1
+	rc_exec "${_titer_env}${daemon} ${daemon_flags}"
+}
+
+# titer_runas SECONDS OUT CMD...: CMD as daemon_user through titer system run-as (as root) with env -i: a session of
+# its own, no controlling terminal, nothing of root's environment, every process it left ended after SECONDS; its
+# standard output into OUT (a file of root's, or /dev/null), its standard error into a file of root's shown afterwards
+# in printable ASCII (each at most 64 KiB, ulimit -f of the user's shell). daemon_user root, or a caller other than
+# root, runs CMD itself
+titer_runas() {
+	local t o e rc
+	t=$1; o=$2; shift 2
+	if [ "${daemon_user}" = root ] || [ "$(id -u)" != 0 ]; then
+		"$@" <"/dev/null" >"$o"
+		return
+	fi
+	e=$(mktemp -t titer-rc.XXXXXXXXXX) || return 1
+	env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin ${titer} system run-as -t "$t" "$(id -u ${daemon_user})" -- \
+	    /bin/sh -c 'ulimit -f 128 && exec "$@"' sh "$@" <"/dev/null" >"$o" 2>"$e"; rc=$?
+	LC_ALL=C tr -cd '\11\12\40-\176' <"$e" >&2
+	rm -f "$e"
+	return $rc
+}
+
+# ports below 1024 in titer.conf (titer system needs-root, as _titer: never as root a file _titer may write): the
+# supervisor starts as root with TITER_SERVICE_USER, and titer switches to _titer; exit 2 (such a port and no user,
+# an unreadable titer.conf) refuses the start with titer's message
+titer_root_start() {
+	local e rc
+	[ "${daemon_user}" = root ] && return 0
+	e=$(mktemp -t titer-rc.XXXXXXXXXX) || return 1
+	titer_runas 300 /dev/null ${titer} system needs-root -c ${_titer_conf} 2>"$e"; rc=$?
+	if [ -s "$e" ]; then
+		cat "$e" >&2
+		logger -p daemon.err -t "${_name}" -f "$e"
+	fi
+	rm -f "$e"
+	case ${rc} in
+	0) _titer_env="TITER_SERVICE_USER=${_titer_svc} "; daemon_user=root ;;
+	1) ;;
+	*) return 1 ;;
+	esac
+}
+
+rc_reload() {
+	titer_system apply -c ${_titer_conf} || return 1
+	pkill -${rc_reload_signal} -T "${daemon_rtable}" -U "${_titer_users}" -xf "${pexp}"
+}
+
+rc_stop() {
+	pkill -${rc_stop_signal:-TERM} -T "${daemon_rtable}" -U "${_titer_users}" -xf "${pexp}"
+}
+
 rc_pre() {
 	# /var/run is emptied at boot: the directory of the admin socket and the pid file
+	# the check reads titer.conf as the user that starts titer: never as root a file that user may write
 	install -d -o _titer -g _titer -m 750 /var/run/titer &&
-	${daemon} -t ${daemon_flags} >/dev/null
+	# the directory of titer-opener's socket (rc.d titeropener), root's: titer unveils the socket's name in it at its
+	# start, and reaches an opener that starts later only when the directory was there
+	install -d -o root -g _titer -m 750 /var/run/titer-opener &&
+	titer_runas 300 /dev/null ${titer} -t ${daemon_flags} &&
+	titer_root_start &&
+	titer_system apply -c ${_titer_conf}
 }
+
+rc_post() {
+	# rc.subr runs rc_post after a stop and after a start that failed: only a stop that is not a restart's takes
+	# the firewall back
+	[ "${_titer_action}" = stop ] && [ -z "${_titer_restart}" ] || return 0
+	titer_system undo --stop -c ${_titer_conf}
+}
+
+# the pid that titer's own pid_file (titer.conf(5), in a directory of daemon_user) names, read as daemon_user
+# (titer_runas, into a file of root's) and within 5 s (a FIFO put there blocks nothing), digits only: only compared, to see a new titer take over, never
+# signalled
+titer_served() {
+	local o p
+	o=$(mktemp -t titer-rc.XXXXXXXXXX) || return 0
+	titer_runas 5 "$o" /bin/sh -c 'f=$(sed -n "s/^[[:space:]]*pid_file[[:space:]]\{1,\}\([^[:space:]#]\{1,\}\).*/\1/p" \
+	    "$0" | tail -n 1); [ -f "$f" ] && exec dd if="$f" bs=16 count=1 2>/dev/null' ${_titer_conf} 2>/dev/null
+	p=$(dd if="$o" bs=16 count=1 2>/dev/null)
+	rm -f "$o"
+	case ${p} in
+	""|*[!0-9]*) ;;
+	*) echo "${p}" ;;
+	esac
+}
+
+# upgrade (not an rcctl(8) action: /etc/rc.d/titer upgrade, run by the package at pkg_add -u for each script of
+# titer): the binary upgrade of a running titer, as titerctl upgrade, through its supervisor found as rc_check finds
+# it (the command line and daemon_user, never a file daemon_user may write); titer.conf checked by the new binary as
+# daemon_user and the firewall of the new version applied, as at a reload; SIGUSR2 to the supervisor, which has
+# titer hand its listeners to a new titer, its own child; then up to 30 s for titer's pid_file to name a new child of
+# that supervisor. A titer that does not run is left alone (exit 0 under the package: TITER_PKG_UPGRADE).
+titer_upgrade() {
+	local sup before now end
+	sup=$(pgrep -T "${daemon_rtable}" -U "${_titer_users}" -xf "${pexp}")
+	case ${sup} in
+	"")
+		[ -n "${TITER_PKG_UPGRADE}" ] && return 0
+		echo "${_name}: not running" >&2
+		return 1 ;;
+	*[!0-9]*)
+		echo "${_name}: more than one supervisor runs (${sup}); nothing was signalled" | tr '\n' ' ' >&2
+		echo >&2
+		return 1 ;;
+	esac
+	titer_runas 300 /dev/null ${titer} -t ${daemon_flags} || return 1
+	titer_system apply -c ${_titer_conf} || return 1
+	before=$(titer_served)
+	kill -USR2 ${sup} || return 1
+	if [ -z "${before}" ]; then
+		echo "${_name}: upgrade asked; titer.conf names no pid_file, so the hand-over is not followed here"
+		return 0
+	fi
+	end=$(($(date +%s) + 30))
+	while [ "$(date +%s)" -le "${end}" ]; do
+		now=$(titer_served)
+		if [ -n "${now}" ] && [ "${now}" != "${before}" ] && pgrep -P "${sup}" | grep -qx "${now}"; then
+			echo "${_name}: the new titer (pid ${now}) serves"
+			return 0
+		fi
+		sleep 0.2
+	done
+	echo "${_name}: the new titer did not take over within 30 s; titer (pid ${before}) goes on (its messages:" \
+	    "syslog, daemon.err)" >&2
+	return 1
+}
+
+[ "$1" = upgrade ] && { titer_upgrade; exit $?; }
 
 rc_cmd $1

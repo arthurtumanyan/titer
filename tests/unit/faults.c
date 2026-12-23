@@ -9,7 +9,10 @@
  * creates the workers' instances first, then the dns thread's, then the quic thread's, all on the
  * main thread: with "workers 1" and a dns or a quic listener (not both), instance 2 is that
  * thread's, and the count does not depend on the order of the threads. Each failed call is
- * reported on stderr as "faults: theap_set call N failed" or "faults: epoll_ctl call N failed". The shipped
+ * reported on stderr as "faults: theap_set call N failed" or "faults: epoll_ctl call N failed". On FreeBSD and
+ * OpenBSD, where the event queue is a kqueue, the same counts are those of titer's own evq_open, evq_add and evq_mod
+ * (src/evq.c; -Wl,--wrap=evq_open,--wrap=evq_add,--wrap=evq_mod): an evq_add or evq_mod that fails is an
+ * EPOLL_CTL_ADD or EPOLL_CTL_MOD that fails, with the same variable and the same lines. The shipped
  * titer is not linked with this file and knows no such variables. Used by
  * tests/integ/test_faults.py.
  */
@@ -20,7 +23,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
 #include <sys/epoll.h>
+#else
+#include "evq.h"
+#endif
 #include "theap.h"
 
 bool __real_theap_set(theap *h, theap_node *x, uint64_t key);
@@ -42,11 +49,6 @@ bool __wrap_theap_set(theap *h, theap_node *x, uint64_t key)
     return false;
 }
 
-int __real_epoll_ctl(int ep, int op, int fd, struct epoll_event *e);
-int __wrap_epoll_ctl(int ep, int op, int fd, struct epoll_event *e);
-int __real_epoll_create1(int flags);
-int __wrap_epoll_create1(int flags);
-
 static atomic_long instances, ep_calls;
 static atomic_int target_ep = -1;
 
@@ -62,6 +64,29 @@ static bool ep_target(long *i, long *n)
     return true;
 }
 
+/* the N-th change of the target instance fails with ENOMEM, reported on stderr; true when this call is that one */
+static bool ep_fails(int ep)
+{
+    long i, want;
+    if (ep < 0 || ep != atomic_load(&target_ep) || !ep_target(&i, &want))
+        return false;
+    long n = atomic_fetch_add(&ep_calls, 1) + 1;
+    if (want != n)
+        return false;
+    char m[64];
+    int k = snprintf(m, sizeof m, "faults: epoll_ctl call %ld failed\n", n);
+    ssize_t r = write(STDERR_FILENO, m, (size_t)k);
+    (void)r;
+    errno = ENOMEM;
+    return true;
+}
+
+#ifdef __linux__
+int __real_epoll_ctl(int ep, int op, int fd, struct epoll_event *e);
+int __wrap_epoll_ctl(int ep, int op, int fd, struct epoll_event *e);
+int __real_epoll_create1(int flags);
+int __wrap_epoll_create1(int flags);
+
 int __wrap_epoll_create1(int flags)
 {
     int ep = __real_epoll_create1(flags);
@@ -73,20 +98,37 @@ int __wrap_epoll_create1(int flags)
 
 int __wrap_epoll_ctl(int ep, int op, int fd, struct epoll_event *e)
 {
-    long i, want;
-    if (ep < 0 || ep != atomic_load(&target_ep) || (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD) ||
-        !ep_target(&i, &want))
-        return __real_epoll_ctl(ep, op, fd, e);
-    long n = atomic_fetch_add(&ep_calls, 1) + 1;
-    if (want != n)
-        return __real_epoll_ctl(ep, op, fd, e);
-    char m[64];
-    int k = snprintf(m, sizeof m, "faults: epoll_ctl call %ld failed\n", n);
-    ssize_t r = write(STDERR_FILENO, m, (size_t)k);
-    (void)r;
-    errno = ENOMEM;
-    return -1;
+    if ((op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) && ep_fails(ep))
+        return -1;
+    return __real_epoll_ctl(ep, op, fd, e);
 }
+#else
+int __real_evq_open(void);
+int __wrap_evq_open(void);
+int __real_evq_add(int ep, int fd, uint32_t ev, uint64_t tag);
+int __wrap_evq_add(int ep, int fd, uint32_t ev, uint64_t tag);
+int __real_evq_mod(int ep, int fd, uint32_t old, uint32_t ev, uint64_t tag);
+int __wrap_evq_mod(int ep, int fd, uint32_t old, uint32_t ev, uint64_t tag);
+
+int __wrap_evq_open(void)
+{
+    int ep = __real_evq_open();
+    long i, n, k = atomic_fetch_add(&instances, 1) + 1;
+    if (ep >= 0 && ep_target(&i, &n) && i == k)
+        atomic_store(&target_ep, ep);
+    return ep;
+}
+
+int __wrap_evq_add(int ep, int fd, uint32_t ev, uint64_t tag)
+{
+    return ep_fails(ep) ? -1 : __real_evq_add(ep, fd, ev, tag);
+}
+
+int __wrap_evq_mod(int ep, int fd, uint32_t old, uint32_t ev, uint64_t tag)
+{
+    return ep_fails(ep) ? -1 : __real_evq_mod(ep, fd, old, ev, tag);
+}
+#endif
 
 /* the test checks for these lines, so that a binary without the wrapper is never taken for one */
 __attribute__((constructor)) static void armed(void)

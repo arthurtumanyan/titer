@@ -13,13 +13,16 @@
 
 #include <libgen.h>
 
+#include "pfnat.h"
 #include "account.h"
 #include "admin.h"
 #include "clientaddr.h"
 #include "config.h"
+#include "inthost.h"
 #include "ctl.h"
 #include "dns.h"
 #include "quicrelay.h"
+#include "egress.h"
 #include "events.h"
 #include "feature.h"
 #if FEAT_firewall
@@ -40,7 +43,7 @@
 #include "syschange.h"
 #include "upgrade.h"
 
-#define DEFAULT_CONFIG "/etc/titer/titer.conf"
+#define DEFAULT_CONFIG TITER_CONF_DEFAULT
 
 static void usage(FILE *f, const char *argv0)
 {
@@ -117,11 +120,19 @@ static void raise_fd_limit(const config *c)
         rl.rlim_cur = want;
         setrlimit(RLIMIT_NOFILE, &rl);
     }
+#if defined(__FreeBSD__)
+    const char *cap = "; the system caps a process at sysctl kern.maxfilesperproc";
+#elif defined(__OpenBSD__)
+    const char *cap = "; the system caps it at sysctl kern.maxfiles, and the login class titer starts in (openfiles "
+                      "in login.conf(5)) at its own";
+#else
+    const char *cap = "";
+#endif
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < need)
-        log_warn("open-file limit %llu is low for max_connections %u%s (needs about %llu)",
+        log_warn("open-file limit %llu is low for max_connections %u%s (needs about %llu)%s",
                  (unsigned long long)rl.rlim_cur, c->max_connections,
                  quic && dns ? " with quic and dns listeners" : quic ? " with quic listeners" : dns ? " with dns listeners" : "",
-                 (unsigned long long)need);
+                 (unsigned long long)need, cap);
 }
 
 /* A reload: what is shared outside the versions of live.h (the connections take the rest from
@@ -162,6 +173,10 @@ int main(int argc, char **argv)
         return ctl_main(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "ctl"))     /* titer ctl ...: titerctl without the link (a static binary) */
         return ctl_main(argc - 1, argv + 1);
+    if (argc > 2 && !strcmp(argv[1], "system") && !strcmp(argv[2], "needs-root"))   /* as the service's user */
+        return priv_needs_root_main(argc - 1, argv + 1);
+    if (argc > 2 && !strcmp(argv[1], "system") && !strcmp(argv[2], "run-as"))   /* root's scripts, as the user */
+        return priv_run_as_main("titer system run-as", argc - 2, argv + 2);
     if (argc > 1 && !strcmp(argv[1], "system"))        /* the system changes and their journal, as root */
         return sys_main(argc - 1, argv + 1);
     const char *conf_path = DEFAULT_CONFIG;
@@ -177,6 +192,11 @@ int main(int argc, char **argv)
         case 'm': match = optarg; break;
         case 'V':
             printf("%s %s\nfeatures: %s\n", TITER_NAME, TITER_VERSION, TITER_FEATURES);
+            if (*titer_build_note())
+                printf("build: %s\n", titer_build_note());
+#ifdef TITER_PF_ANCHOR
+            printf("pf anchor: %s (a test build: titer system apply loads this anchor, not titer)\n", TITER_PF_ANCHOR);
+#endif
             return 0;
         case 'L':
             if (licences_print(stdout) != 0) {
@@ -203,6 +223,10 @@ int main(int argc, char **argv)
 
     static config cfg;
     char err[1536];
+    if (!priv_service_start(err, sizeof err)) {   /* before anything is read: root binds ports and nothing else */
+        fprintf(stderr, "titer: %s\n", err);
+        return 1;
+    }
     if (!upgrade_init(argv, err, sizeof err)) {
         fprintf(stderr, "titer: %s\n", err);
         return 1;
@@ -233,7 +257,12 @@ int main(int argc, char **argv)
             dns |= cfg.listeners[i].mode == LM_DNS && !strcmp(cfg.listeners[i].name, fb.f.listener);
         sbuf out;
         sbuf_init(&out, 1 << 16);
-        rules_explain(rs, &fb, dns, cfg.default_verdict, &out);
+        unsigned ik = fb.f.host ? inthost_kind(&cfg, fb.f.host) : 0;
+        if (ik)                                         /* the router's own names: no rule ever sees them */
+            sbuf_printf(&out, "%s is the router's own name (%s): answered by titer before any rule, never relayed%s\n",
+                        fb.f.host, ik == IH_PAGES ? "pages_host" : inthost_label(ik), dns ? "; a dns listener answers it with titer's address" : "");
+        else
+            rules_explain(rs, &fb, dns, cfg.default_verdict, &out);
         fwrite(out.p ? out.p : "", 1, out.len, stdout);
         sbuf_free(&out);
         rules_free(rs);
@@ -250,11 +279,32 @@ int main(int argc, char **argv)
             }
             px_users_free(u);
         }
+#ifdef __OpenBSD__
+        for (size_t i = 0; i < rules_count(rs); i++)    /* a mark: the routing table must exist (proxy.c) */
+            if (rules_get(rs, i)->has_mark && !proxy_rtable_ok(rules_get(rs, i)->mark, err, sizeof err)) {
+                fprintf(stderr, "titer: %s: %s\n", rules_origin(rs, rules_get(rs, i)), err);
+                rules_free(rs);
+                return 1;
+            }
+#endif
         printf("titer: configuration %s is valid: %u listener(s), %zu rule(s) from %u file(s)", conf_path,
                cfg.n_listeners, rules_count(rs), cfg.n_rule_files);
         if (rules_list_count(rs))
             printf(", %zu list(s) with %zu name(s)", rules_list_count(rs), rules_list_names(rs));
         printf("\n");
+        for (uint32_t i = 0; i < cfg.n_listeners; i++) {
+            char dw[512];
+            if (config_divert_warning(&cfg, i, dw, sizeof dw))
+                fprintf(stderr, "titer: warning: %s\n", dw);
+            if (config_lowport_warning(&cfg, i, dw, sizeof dw))
+                fprintf(stderr, "titer: warning: %s\n", dw);
+        }
+        for (unsigned k = 0;; k++) {
+            char iw[512];
+            if (!config_inthost_warning(&cfg, k, iw, sizeof iw))
+                break;
+            fprintf(stderr, "titer: warning: %s\n", iw);
+        }
         char warn[512];
         if (admin_no_login_warning(&cfg, warn, sizeof warn))
             fprintf(stderr, "titer: warning: %s\n", warn);
@@ -317,8 +367,44 @@ int main(int argc, char **argv)
 #if FEAT_firewall
     fwlog_open(&cfg);                                   /* NFLOG needs CAP_NET_ADMIN: before the user switch */
 #endif
+    for (uint32_t i = 0; i < cfg.n_listeners; i++) {
+        char dw[512];
+        if (config_divert_warning(&cfg, i, dw, sizeof dw))
+            log_warn("%s", dw);
+        if (config_lowport_warning(&cfg, i, dw, sizeof dw))
+            log_warn("%s", dw);
+    }
+    for (unsigned k = 0;; k++) {
+        char iw[512];
+        if (!config_inthost_warning(&cfg, k, iw, sizeof iw))
+            break;
+        log_warn("%s", iw);
+    }
+#ifdef __FreeBSD__
+    pfnat_open();                                       /* /dev/pf belongs to root: before the user switch */
+    for (uint32_t i = 0; i < cfg.n_listeners; i++)
+        if ((cfg.listeners[i].mode == LM_TRANSPARENT || cfg.listeners[i].mode == LM_TPROXY ||
+             cfg.listeners[i].mode == LM_QUIC) && pfnat_why())
+            log_warn("listener %s: the original destinations of pf rdr-to are not readable: %s", cfg.listeners[i].name[0] ?
+                     cfg.listeners[i].name : "(transparent)", pfnat_why());
+#endif
     bool dropped = admin_open(&cfg, err, sizeof err);
-    upgrade_close_rest();                               /* what the previous titer handed over and is not used */
+    upgrade_close_rest();
+    bool marks = false, devs = false;                   /* OpenBSD: the pledge keeps "wroute" (and "route" for a dev)
+                                                         * for them (pledge.c) */
+    for (size_t i = 0; now && i < rules_count(now); i++) {
+        marks |= rules_get(now, i)->has_mark;
+        devs |= rules_get(now, i)->dev[0] != 0;
+    }
+    seccomp_route(marks);                               /* what the previous titer handed over and is not used */
+    seccomp_route_dev(devs);
+    bool quic = false;                                  /* OpenBSD: "recvfd" for titer-opener's sockets */
+    for (uint32_t i = 0; i < cfg.n_listeners; i++)
+        quic |= cfg.listeners[i].mode == LM_QUIC;
+    seccomp_recvfd(quic);
+#ifdef __OpenBSD__
+    egress_prepare(devs);
+#endif
     dropped = dropped && priv_drop(&cfg, now, err, sizeof err) && bundle_sandbox(&cfg) &&
               landlock_apply(cfg.landlock, &cfg, conf_path, upgrade_inherited(), err, sizeof err) &&
               seccomp_apply(cfg.seccomp, upgrade_inherited(), err, sizeof err);

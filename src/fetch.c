@@ -68,9 +68,14 @@ static bool url_chars(const char *s, const char *extra)
     return true;
 }
 
-/* HOST[:PORT] or [V6][:PORT] at s, up to the first '/'; returns the rest or NULL. */
+/* What a message quotes in place of URL text that may be part of a password. */
+#define NOT_SHOWN "(not shown)"
+
+/* HOST[:PORT] or [V6][:PORT] at s, up to the first '/'; returns the rest or NULL. An '@' in s (a URL that takes
+ * no credentials, or a password that holds a '/') keeps the host and the port out of the messages. */
 static const char *host_port(const char *s, src_url *u, uint16_t defport, char *err, size_t errlen)
 {
+    bool hide = strchr(s, '@') != NULL;
     const char *slash = strchr(s, '/');
     if (!slash) {
         fail(err, errlen, "expected a path after the host");
@@ -97,7 +102,7 @@ static const char *host_port(const char *s, src_url *u, uint16_t defport, char *
         struct sockaddr_storage ss;
         socklen_t sl;
         if (!parse_ip(host, &ss, &sl)) {
-            fail(err, errlen, "'%.64s' is not an IPv6 address", host);
+            fail(err, errlen, "'%.64s' is not an IPv6 address", hide ? NOT_SHOWN : host);
             return NULL;
         }
     } else {
@@ -107,7 +112,7 @@ static const char *host_port(const char *s, src_url *u, uint16_t defport, char *
             port = c + 1;
         }
         if (!*host || !url_chars(host, ".-_")) {
-            fail(err, errlen, "host '%.64s': letters, digits, '.', '-', '_' only", host);
+            fail(err, errlen, "host '%.64s': letters, digits, '.', '-', '_' only", hide ? NOT_SHOWN : host);
             return NULL;
         }
     }
@@ -117,7 +122,7 @@ static const char *host_port(const char *s, src_url *u, uint16_t defport, char *
     }
     uint64_t p = defport;
     if (port && (!parse_uint(port, 65535, &p) || p == 0)) {
-        fail(err, errlen, "port '%.16s': expected 1-65535", port);
+        fail(err, errlen, "port '%.16s': expected 1-65535", hide ? NOT_SHOWN : port);
         return NULL;
     }
     str_copy(u->host, host);
@@ -126,9 +131,10 @@ static const char *host_port(const char *s, src_url *u, uint16_t defport, char *
 }
 
 /* The query of a redis or riaks URL (after its '?'): password_file=PATH, an absolute path; what names the URL in
- * the messages. */
+ * the messages. A query with an '@' is part of a password that holds a '/': its parameters are not quoted. */
 static bool url_query(const char *q, const char *what, src_url *u, char *err, size_t errlen)
 {
+    bool hide = strchr(q, '@') != NULL;
     if (!*q)
         return fail(err, errlen, "%s URL: an empty query after '?'", what);
     while (*q) {
@@ -136,7 +142,7 @@ static bool url_query(const char *q, const char *what, src_url *u, char *err, si
         size_t l = e ? (size_t)(e - q) : strlen(q);
         if (l < 14 || strncmp(q, "password_file=", 14))
             return fail(err, errlen, "%s URL: unknown parameter '%.*s' (expected password_file=PATH)",
-                        what, (int)(l < 32 ? l : 32), q);
+                        what, hide ? (int)sizeof NOT_SHOWN - 1 : (int)(l < 32 ? l : 32), hide ? NOT_SHOWN : q);
         if (u->pwfile[0])
             return fail(err, errlen, "%s URL: password_file given twice", what);
         if (l - 14 >= sizeof u->pwfile)
@@ -264,8 +270,9 @@ bool src_url_parse(const char *s, src_url *u, char *err, size_t errlen)
                 return fail(err, errlen, "redis URL: expected /DB/KEY or /KEY");
             memcpy(db, path, dl);
             db[dl] = '\0';
-            if (!parse_uint(db, 1000000, &v))
-                return fail(err, errlen, "redis URL: database '%s' is not a number", db);
+            if (!parse_uint(db, 1000000, &v))                /* with an '@' from it on: part of a password */
+                return fail(err, errlen, "redis URL: database '%s' is not a number",
+                            strchr(path, '@') ? NOT_SHOWN : db);
             u->db = (uint32_t)v;
             path = sl + 1;
         }
@@ -281,7 +288,8 @@ bool src_url_parse(const char *s, src_url *u, char *err, size_t errlen)
             return false;
         char seg[6][128];
         int n = 0;
-        for (const char *p = path + 1; *p && n < 6;) {
+        const char *p = path + 1;
+        while (*p && n < 6) {
             const char *e = strchr(p, '/');
             size_t l = e ? (size_t)(e - p) : strlen(p);
             if (l == 0 || l >= sizeof seg[0])
@@ -295,9 +303,10 @@ bool src_url_parse(const char *s, src_url *u, char *err, size_t errlen)
             if (e && !e[1])
                 return fail(err, errlen, "riak URL: trailing '/'");
         }
+        /* a segment past the sixth (p not at the end) is refused, not dropped */
         if (n == 2)
             snprintf(u->key, sizeof u->key, "/buckets/%s/keys/%s", seg[0], seg[1]);
-        else if (n == 6 && !strcmp(seg[0], "types") && !strcmp(seg[2], "buckets") && !strcmp(seg[4], "keys"))
+        else if (n == 6 && !*p && !strcmp(seg[0], "types") && !strcmp(seg[2], "buckets") && !strcmp(seg[4], "keys"))
             snprintf(u->key, sizeof u->key, "/types/%s/buckets/%s/keys/%s", seg[1], seg[3], seg[5]);
         else
             return fail(err, errlen, "riak URL: expected /BUCKET/KEY or /types/TYPE/buckets/BUCKET/keys/KEY");
@@ -1369,12 +1378,20 @@ static char *redis_fetch(int fd, const src_url *u, int what, uint64_t timeout_ms
                 }
             }
         } else if (what == FETCH_SET) {
-            if (!(out = resp_array_lines(buf + off, (size_t)rl)))
+            if (!(out = resp_array_lines(buf + off, (size_t)rl))) {
                 fail(err, errlen, "SMEMBERS %s: not a set of one-line members", u->key);
+            } else if (logins && strlen(out) > text_max) {          /* the limit is the text's, as for a file */
+                fail(err, errlen, "SMEMBERS %s: more than %zu bytes of members", u->key, text_max);
+                explicit_bzero(out, strlen(out));
+                free(out);
+                out = NULL;
+            }
         } else if (v.type == RT_NIL) {
             fail(err, errlen, "GET %s: no such key", u->key);
         } else if (v.type != RT_BULK) {
             fail(err, errlen, "GET %s: not a string", u->key);
+        } else if (logins && v.len > text_max) {        /* the limit is the text's, as for a file */
+            fail(err, errlen, "GET %s: more than %zu bytes", u->key, text_max);
         } else {
             out = text_of(v.str, v.len, err, errlen);
         }
@@ -1392,8 +1409,11 @@ static char *riak_fetch(int fd, const src_url *u, bool logins, char etag[128], b
 {
     char req[1024 + RIAK_AUTH_MAX], auth[RIAK_AUTH_MAX];
     riak_auth(auth, sizeof auth, u);
-    int n = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s:%u\r\nAccept: */*\r\nConnection: close\r\n%s%s%s%s\r\n",
-                     u->key, u->host, u->port, auth, etag[0] ? "If-None-Match: " : "", etag, etag[0] ? "\r\n" : "");
+    bool v6 = strchr(u->host, ':') != NULL;     /* an IPv6 address goes in brackets, as in a URL */
+    int n = snprintf(req, sizeof req,
+                     "GET %s HTTP/1.1\r\nHost: %s%s%s:%u\r\nAccept: */*\r\nConnection: close\r\n%s%s%s%s\r\n",
+                     u->key, v6 ? "[" : "", u->host, v6 ? "]" : "", u->port, auth, etag[0] ? "If-None-Match: " : "",
+                     etag, etag[0] ? "\r\n" : "");
     explicit_bzero(auth, sizeof auth);
     bool sent = n > 0 && (size_t)n < sizeof req && send_all(fd, req, (size_t)n, timeout_ms, deadline, err, errlen);
     explicit_bzero(req, sizeof req);
@@ -1440,8 +1460,9 @@ static char *riak_fetch(int fd, const src_url *u, bool logins, char etag[128], b
         fail(err, errlen, "chunked responses are not supported");
         goto done;
     }
-    if (r.content_length > (logins ? (long long)text_max : (long long)CFG_FILE_MAX)) {
-        fail(err, errlen, "object larger than %zu bytes", logins ? text_max : (size_t)CFG_FILE_MAX);
+    size_t body_max = logins ? text_max : (size_t)CFG_FILE_MAX;
+    if (r.content_length > (long long)body_max) {
+        fail(err, errlen, "object larger than %zu bytes", body_max);
         goto done;
     }
     for (;;) {
@@ -1461,6 +1482,10 @@ static char *riak_fetch(int fd, const src_url *u, bool logins, char etag[128], b
         }
     }
     size_t body = r.content_length >= 0 ? (size_t)r.content_length : len - r.head_len;
+    if (body > body_max) {                      /* no length: what came until the close */
+        fail(err, errlen, "object larger than %zu bytes", body_max);
+        goto done;
+    }
     if ((out = text_of(buf + r.head_len, body, err, errlen)))
         snprintf(etag, 128, "%s", r.etag);
 done:

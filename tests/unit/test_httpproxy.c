@@ -235,10 +235,12 @@ static void users(void)
 }
 
 /* R10: px_users_check takes the same time whether the user exists, the name is wrong in its first or
- * its last byte, or only the password is wrong: in the median batch (the cases run back to back, on one
- * CPU) the slowest is within 25 % of the fastest (a compare that stops at the first wrong byte, or skips
- * the password of a wrong name, differs by far more). Not checked under a sanitizer or valgrind, whose
- * instrumentation is what such a build times. */
+ * its last byte, or only the password is wrong: the cases run interleaved in short timings on one CPU,
+ * and each case's median share of its batch is within 15 % of the others' (a compare that stops at the
+ * first wrong byte, or skips the password of a wrong name, differs by far more). The same name and
+ * password checked against a stored name and password of 1 character and against the longest ones take
+ * the same time within 3 % (a compare that branches on the stored lengths differs by 15 % and more).
+ * Not checked under a sanitizer or valgrind, whose instrumentation is what such a build times. */
 static uint64_t ns_now(void)
 {
     struct timespec ts;
@@ -256,22 +258,58 @@ static void users_timing(void)
 {
     char path[] = "/tmp/titer-users-t-XXXXXX";
     int fd = mkstemp(path);
-    static const char U[] = "operator-account-name:a-long-password-for-the-proxy-login\n";
-    CHECK(fd >= 0 && write(fd, U, sizeof U - 1) == (ssize_t)(sizeof U - 1));
+    CHECK(fd >= 0);
     close(fd);
+    /* the table of the four cases; tables whose stored name and password are 1 character long and tables whose
+     * are PX_USER_MAX - 1 and PX_PASS_MAX - 1 long, both checked with the same name and password. Four copies of
+     * each, loaded alternately and used in turn from batch to batch: where a table lies in memory changes the
+     * time a little (seen up to 8 % on a fast core, the same in every attempt of one process), and one copy
+     * that lies badly then moves a quarter of the batches, not the median */
+    char longest[PX_USER_MAX + PX_PASS_MAX + 2];
+    memset(longest, 'n', PX_USER_MAX - 1);
+    longest[PX_USER_MAX - 1] = ':';
+    memset(longest + PX_USER_MAX, 'p', PX_PASS_MAX - 1);
+    snprintf(longest + PX_USER_MAX + PX_PASS_MAX - 1, 3, "\n");
+    const char *const text[] = { "operator-account-name:a-long-password-for-the-proxy-login\n", "o:a\n", longest };
+    enum { COPIES = 4, TABS = 1 + 2 * COPIES };
+    px_users *tab[TABS];
     char err[256];
-    px_users *u = px_users_load(path, PX_USERS_MAX, err, sizeof err);
+    for (int i = 0; i < TABS; i++) {
+        FILE *f = fopen(path, "w");
+        CHECK(f && fputs(text[i ? 2 - i % 2 : 0], f) >= 0);
+        if (f)
+            fclose(f);
+        tab[i] = px_users_load(path, PX_USERS_MAX, err, sizeof err);
+        CHECK(tab[i] != NULL);
+    }
     unlink(path);
-    CHECK(u != NULL);
-    if (!u)
+    bool loaded = true;
+    for (int i = 0; i < TABS; i++)
+        loaded &= tab[i] != NULL;
+    if (!loaded) {
+        for (int i = 0; i < TABS; i++)
+            px_users_free(tab[i]);
         return;
+    }
+    /* cases 0-3 on the first table: a wrong password, a name wrong in its first or its last byte, a short
+     * password; cases 4 and 5: the same name and password against the shortest and the longest stored ones */
     static const char *const name[] = { "operator-account-name", "Xperator-account-name", "operator-account-namX",
-                                        "operator-account-name" };
+                                        "operator-account-name", "operator-account-name", "operator-account-name" };
     static const char *const pass[] = { "a-long-password-for-the-proxy-logiX", "a-long-password-for-the-proxy-login",
-                                        "a-long-password-for-the-proxy-login", "X" };
-    /* RATIO_MAX: the slowest case's median against the fastest's, in thousandths */
-    enum { CASES = 4, BATCHES = 31, CALLS = 2000, RATIO_MAX = 1150 };
-    uint64_t t[CASES][BATCHES];
+                                        "a-long-password-for-the-proxy-login", "X", "a-long-password-for-the-proxy-logiX",
+                                        "a-long-password-for-the-proxy-logiX" };
+    /* RATIO_MAX: the largest median share of cases 0-3 against the smallest, in thousandths; LEN_MAX: the larger
+     * of the median shares of cases 4 and 5 against the smaller. 620 batches of 100 calls per case, in timings
+     * of tens of microseconds */
+    enum { CASES = 6, BATCHES = 620, CALLS = 100, RATIO_MAX = 1150, LEN_MAX = 1030 };
+    /* each case's name and password at the same place of a line of its own: where a string lies (across two
+     * lines of the cache or not) changes the time of its copy, not something the check is about */
+    static _Alignas(64) char nbuf[CASES][PX_USER_MAX], pbuf[CASES][PX_PASS_MAX];
+    for (int c = 0; c < CASES; c++) {
+        snprintf(nbuf[c], sizeof nbuf[c], "%s", name[c]);
+        snprintf(pbuf[c], sizeof pbuf[c], "%s", pass[c]);
+    }
+    static uint64_t t[CASES][BATCHES];
     volatile bool sink = false;
     /* one CPU for the whole measurement: on a CPU with fast and slow cores a batch moved between them
      * differs by a quarter and more, whatever the code does */
@@ -287,45 +325,62 @@ static void users_timing(void)
     /* up to three whole measurements: a machine busy with other work (parallel package builds) can still spread
      * one by more than the bound; a comparison whose time depends on the input exceeds it in every one
      * */
-    uint64_t med_ratio = UINT64_MAX, med[CASES];
-    for (int attempt = 0; attempt < 3 && med_ratio > RATIO_MAX; attempt++) {
+    uint64_t med_ratio = UINT64_MAX, len_ratio = UINT64_MAX, share[CASES];
+    for (int attempt = 0; attempt < 3 && (med_ratio > RATIO_MAX || len_ratio > LEN_MAX); attempt++) {
         /* the cases of a batch run back to back, the first one rotating from batch to batch (each case as often
          * in each place of a batch: a place that is slower, a cache warmed by the case before, counts for every
          * case alike) */
         for (int b = 0; b < BATCHES; b++)
             for (int i = 0; i < CASES; i++) {
                 int c = (b + i) % CASES;
+                const px_users *of = c < 4 ? tab[0] : tab[c - 3 + 2 * (b % COPIES)];
                 uint64_t t0 = ns_now();
                 for (int k = 0; k < CALLS; k++)
-                    sink |= px_users_check(u, name[c], pass[c]);
+                    sink |= px_users_check(of, nbuf[c], pbuf[c]);
                 t[c][b] = ns_now() - t0;
             }
-        /* each case's median over the batches, and the slowest median against the fastest: the rest of the
-         * machine slows the batches it disturbs, for whichever case runs then, and the median of each case
-         * leaves those out; a time that depends on the input moves the median of its case in every batch.
-         * (The median of the per-batch ratios slowest/fastest, used before, grows with the noise alone: the
-         * largest of four disturbed times against the smallest is above 1 by the spread of the noise, 1.28 under
-         * load with the four medians within 5 %) */
+        /* each case's share of its batch (in millionths), the median share of each case over the batches, and the
+         * largest median share against the smallest. A batch lasts about a hundred microseconds: the rest of the
+         * machine (a busy sibling thread of the core, a clock that changes, a scope's CPU quota) changes the speed
+         * over milliseconds, and the cases of one batch run at the same speed, so the share leaves the speed
+         * out; a time that depends on the input moves the share of its case in every batch. Measured on a CPU with
+         * fast and slow cores beside 6 to 24 busy processes: each case's median time over 31 batches of 2000 calls
+         * (used before) spread up to 1.54 for the same code and fell to 1.12 for a compare that stops at the first
+         * wrong byte of the name; the median share stayed at or below 1.06 and that compare at or above 1.25.
+         * With the strings at one place of their lines and the compare without branches, the same code stays
+         * within 1.04 (stored lengths 1.01), a compare that branches on the stored lengths gives 1.15 to 1.42 */
+        for (int b = 0; b < BATCHES; b++) {
+            uint64_t sum = 0;
+            for (int c = 0; c < CASES; c++)
+                sum += t[c][b];
+            for (int c = 0; c < CASES; c++)
+                t[c][b] = t[c][b] * 1000000 / (sum ? sum : 1);
+        }
         for (int c = 0; c < CASES; c++) {
             qsort(t[c], BATCHES, sizeof t[c][0], u64cmp);
-            med[c] = t[c][BATCHES / 2];
+            share[c] = t[c][BATCHES / 2];
         }
-        uint64_t lo = med[0], hi = med[0];
-        for (int c = 1; c < CASES; c++) {
-            lo = med[c] < lo ? med[c] : lo;
-            hi = med[c] > hi ? med[c] : hi;
+        uint64_t lo = share[0], hi = share[0];
+        for (int c = 1; c < 4; c++) {
+            lo = share[c] < lo ? share[c] : lo;
+            hi = share[c] > hi ? share[c] : hi;
         }
         med_ratio = hi * 1000 / (lo ? lo : 1);
+        lo = share[4] < share[5] ? share[4] : share[5];
+        hi = share[4] < share[5] ? share[5] : share[4];
+        len_ratio = hi * 1000 / (lo ? lo : 1);
     }
 #ifdef __linux__
     if (pinned)
         sched_setaffinity(0, sizeof was, &was);
 #endif
     CHECK(!sink);
-    if (med_ratio > RATIO_MAX || getenv("TITER_TEST_TIMING_SHOW"))
-        fprintf(stderr, "px_users_check: slowest/fastest median of the cases %llu/1000; medians (ns per %d calls): "
-                "%llu %llu %llu %llu\n", (unsigned long long)med_ratio, CALLS, (unsigned long long)med[0],
-                (unsigned long long)med[1], (unsigned long long)med[2], (unsigned long long)med[3]);
+    if (med_ratio > RATIO_MAX || len_ratio > LEN_MAX || getenv("TITER_TEST_TIMING_SHOW"))
+        fprintf(stderr, "px_users_check: largest/smallest median share of the cases %llu/1000, stored lengths 1 and "
+                "longest %llu/1000; median shares of a batch (millionths): %llu %llu %llu %llu %llu %llu\n",
+                (unsigned long long)med_ratio, (unsigned long long)len_ratio, (unsigned long long)share[0],
+                (unsigned long long)share[1], (unsigned long long)share[2], (unsigned long long)share[3],
+                (unsigned long long)share[4], (unsigned long long)share[5]);
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define TITER_SANITIZED 1
 #elif defined(__has_feature)
@@ -345,11 +400,14 @@ static void users_timing(void)
      * time measured there tells nothing about the code, so it sets TITER_TEST_NO_TIMING and the ratio is only
      * reported; the gate and make check measure it */
     bool no_timing = getenv("TITER_TEST_NO_TIMING") != NULL;
-    if (no_timing && med_ratio > RATIO_MAX)
+    if (no_timing && (med_ratio > RATIO_MAX || len_ratio > LEN_MAX))
         fprintf(stderr, "px_users_check: timing not judged (TITER_TEST_NO_TIMING)\n");
-    if (!instrumented && !no_timing)
+    if (!instrumented && !no_timing) {
         CHECK(med_ratio <= RATIO_MAX);
-    px_users_free(u);
+        CHECK(len_ratio <= LEN_MAX);
+    }
+    for (int i = 0; i < TABS; i++)
+        px_users_free(tab[i]);
 }
 
 int main(void)

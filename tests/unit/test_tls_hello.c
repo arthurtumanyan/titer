@@ -138,7 +138,8 @@ static void hostile(void)
     CHECK_EQ(tls_hello_parse(alert, 1, &h), TLS_HELLO_MORE);
     uint8_t ccs[] = { 20, 3, 3, 0, 1, 1 };
     CHECK_EQ(tls_hello_parse(ccs, sizeof ccs, &h), TLS_HELLO_MALFORMED);
-    uint8_t notrec[] = { 21, 'x', 'y' };      /* 0x15 without a TLS record after it */
+    uint8_t notrec[] = { 21, 'x', 'y', 'z', 'w' };  /* 0x15 without a TLS record after it: decided at its length */
+    CHECK_EQ(tls_hello_parse(notrec, 3, &h), TLS_HELLO_MORE);
     CHECK_EQ(tls_hello_parse(notrec, sizeof notrec, &h), TLS_HELLO_NOT_TLS);
     uint8_t appdata[] = { 23, 3, 3, 0, 1, 0 };
     CHECK_EQ(tls_hello_parse(appdata, sizeof appdata, &h), TLS_HELLO_NOT_TLS);
@@ -155,6 +156,83 @@ static void hostile(void)
         CHECK(!h.sni_valid);
         CHECK_STR(h.sni, "");
     }
+
+    /* a record version that is not 3.x but below 0x1000: Go's crypto/tls (Caddy, Traefik) reads the
+     * ClientHello in it, so a whole hello is refused, never decided by a name */
+    static const uint8_t vers[] = { 0x00, 0x02, 0x04, 0x0f };
+    for (size_t k = 0; k < sizeof vers; k++) {
+        len = load("tests/golden/curl-tls12.bin", buf, sizeof buf);
+        buf[1] = vers[k];
+        CHECK_EQ(tls_hello_parse(buf, len, &h), TLS_HELLO_MALFORMED);
+        CHECK_EQ(tls_hello_parse(buf, len - 1, &h), TLS_HELLO_MORE);    /* unfinished: wait, as for 3.x */
+        CHECK_EQ(tls_hello_parse(buf, 2, &h), TLS_HELLO_MORE);
+    }
+    /* from 0x1000 up Go refuses it, but s2n-tls takes any record version before one is agreed and
+     * reads the ClientHello in it: refused as well */
+    static const uint8_t wild[] = { 0x10, 0x47, 0xff };
+    for (size_t k = 0; k < sizeof wild; k++) {
+        len = load("tests/golden/curl-tls12.bin", buf, sizeof buf);
+        buf[1] = wild[k];
+        buf[2] = wild[k];
+        CHECK_EQ(tls_hello_parse(buf, len, &h), TLS_HELLO_MALFORMED);
+        CHECK_EQ(tls_hello_parse(buf, len - 1, &h), TLS_HELLO_MORE);
+        CHECK_EQ(tls_hello_parse(buf, 2, &h), TLS_HELLO_MORE);
+    }
+    /* such a first record that holds no ClientHello is another protocol, decided early */
+    uint8_t w_type[] = { 22, 0x47, 0x47, 0, 4, 2 };                    /* another handshake type: at its first byte */
+    CHECK_EQ(tls_hello_parse(w_type, sizeof w_type, &h), TLS_HELLO_NOT_TLS);
+    uint8_t w_short[] = { 22, 0x47, 0x47, 0, 44, 1, 0, 0, 40 };        /* shorter than any ClientHello */
+    CHECK_EQ(tls_hello_parse(w_short, sizeof w_short, &h), TLS_HELLO_NOT_TLS);
+    w_short[8] = 41;                                                   /* the shortest one: wait for it */
+    CHECK_EQ(tls_hello_parse(w_short, sizeof w_short, &h), TLS_HELLO_MORE);
+    uint8_t w_big[] = { 22, 0x47, 0x47, 0x40, 1, 1, 0, 0, 41 };        /* longer than any record, a hello: refused */
+    CHECK_EQ(tls_hello_parse(w_big, sizeof w_big, &h), TLS_HELLO_MALFORMED);
+    CHECK_EQ(tls_hello_parse(w_big, 5, &h), TLS_HELLO_MORE);           /* its first byte decides */
+    w_big[5] = 2;                                                      /* no hello in it: another protocol */
+    CHECK_EQ(tls_hello_parse(w_big, sizeof w_big, &h), TLS_HELLO_NOT_TLS);
+    uint8_t w_empty[] = { 22, 0xff, 0xff, 0, 0, 1 };                    /* empty, then other bytes */
+    CHECK_EQ(tls_hello_parse(w_empty, sizeof w_empty, &h), TLS_HELLO_NOT_TLS);
+    CHECK_EQ(tls_hello_parse(w_empty, 5, &h), TLS_HELLO_MORE);
+    /* empty, then a handshake record with a hello: refused, for a version from 0x1000 up and below */
+    uint8_t w_empty_hs[] = { 22, 0x47, 0x47, 0, 0, 22, 0x47, 0x47, 0, 4, 1, 0, 0, 0 };
+    CHECK_EQ(tls_hello_parse(w_empty_hs, sizeof w_empty_hs, &h), TLS_HELLO_MALFORMED);
+    w_empty_hs[1] = w_empty_hs[6] = 2;
+    CHECK_EQ(tls_hello_parse(w_empty_hs, sizeof w_empty_hs, &h), TLS_HELLO_MALFORMED);
+    /* empty, then an alert or a change_cipher_spec record (a hello after it): refused at that byte */
+    uint8_t w_empty_al[] = { 22, 0x47, 0x47, 0, 0, 21 };
+    CHECK_EQ(tls_hello_parse(w_empty_al, sizeof w_empty_al, &h), TLS_HELLO_MALFORMED);
+    w_empty_al[5] = 20;
+    CHECK_EQ(tls_hello_parse(w_empty_al, sizeof w_empty_al, &h), TLS_HELLO_MALFORMED);
+    uint8_t alert02[] = { 21, 2, 1, 0, 2, 1, 90, 22, 3, 1, 0, 4, 1, 0, 0, 0 };
+    CHECK_EQ(tls_hello_parse(alert02, sizeof alert02, &h), TLS_HELLO_MALFORMED);
+    /* an alert or change_cipher_spec of TLS's size from 0x1000 up, a hello after it: refused as 3.x ones are */
+    uint8_t alert10[] = { 21, 0x10, 1, 0, 2, 1, 90, 22, 0x10, 1, 0, 4, 1, 0, 0, 0 };
+    CHECK_EQ(tls_hello_parse(alert10, sizeof alert10, &h), TLS_HELLO_MALFORMED);
+    CHECK_EQ(tls_hello_parse(alert10, 4, &h), TLS_HELLO_MORE);
+    uint8_t ccs47[] = { 20, 0x47, 0x47, 0, 1, 1, 22, 0x47, 0x47, 0, 4, 1, 0, 0, 0 };
+    CHECK_EQ(tls_hello_parse(ccs47, sizeof ccs47, &h), TLS_HELLO_MALFORMED);
+    /* alerts of any record length: two in a record, one split over two records */
+    uint8_t alert4[] = { 21, 0x47, 0x47, 0, 4, 1, 90, 1, 90, 22, 0x47, 0x47, 0, 4, 1, 0, 0, 0 };
+    CHECK_EQ(tls_hello_parse(alert4, sizeof alert4, &h), TLS_HELLO_MALFORMED);
+    uint8_t alert1[] = { 21, 0x47, 0x47, 0, 1, 1 };
+    CHECK_EQ(tls_hello_parse(alert1, sizeof alert1, &h), TLS_HELLO_MALFORMED);
+    uint8_t alert_odd[] = { 21, 0x47, 0x47, 0, 0 };                     /* empty, or longer than any record: */
+    CHECK_EQ(tls_hello_parse(alert_odd, sizeof alert_odd, &h), TLS_HELLO_NOT_TLS);
+    alert_odd[3] = 0x40; alert_odd[4] = 1;                             /* another protocol */
+    CHECK_EQ(tls_hello_parse(alert_odd, sizeof alert_odd, &h), TLS_HELLO_NOT_TLS);
+    uint8_t ccs_odd[] = { 20, 0x47, 0x47, 0, 2, 1, 1 };                 /* change_cipher_spec of 2 bytes */
+    CHECK_EQ(tls_hello_parse(ccs_odd, sizeof ccs_odd, &h), TLS_HELLO_NOT_TLS);
+    uint8_t then3[] = { 22, 2, 0, 0, 2, 1, 0, 22, 3, 1, 0, 2, 0, 0 };   /* odd, then 3.x: still odd */
+    CHECK_EQ(tls_hello_parse(then3, sizeof then3, &h), TLS_HELLO_MALFORMED);
+    uint8_t then2[] = { 22, 3, 1, 0, 2, 1, 0, 22, 2, 1, 0, 2, 0, 0 };   /* 3.x, then another version */
+    CHECK_EQ(tls_hello_parse(then2, sizeof then2, &h), TLS_HELLO_MALFORMED);
+    uint8_t then47[] = { 22, 3, 1, 0, 2, 1, 0, 22, 0x47, 1, 0, 2, 0, 0 };
+    CHECK_EQ(tls_hello_parse(then47, sizeof then47, &h), TLS_HELLO_MALFORMED);
+    /* other protocols that start with 0x16 and a small byte, which Go refuses as well */
+    uint8_t empty02[] = { 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };          /* an empty handshake record */
+    CHECK_EQ(tls_hello_parse(empty02, sizeof empty02, &h), TLS_HELLO_NOT_TLS);
+    uint8_t notch[] = { 22, 2, 1, 0, 4, 2, 0, 0, 0 };                   /* no ClientHello in it */
+    CHECK_EQ(tls_hello_parse(notch, sizeof notch, &h), TLS_HELLO_NOT_TLS);
     TITER_UNUSED(b);
 }
 

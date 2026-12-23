@@ -7,7 +7,7 @@ config titer 'main'
 	# redirect_iface to titer's transparent listener on redirect_port, while titer runs
 	option redirect '0'
 	option redirect_iface 'br-lan'
-	option redirect_port '8443'
+	option redirect_port '299'
 	# seconds titer gets to close its connections on stop before it is killed
 	option term_timeout '30'
 	# seconds a start waits for titer to be ready (pid_file, or admin_socket and titerctl, in titer.conf); not ready

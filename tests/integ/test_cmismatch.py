@@ -63,30 +63,31 @@ def wait_for(cond, bound):
 hosts, rconf = os.path.join(work, "hosts"), os.path.join(work, "resolv.conf")
 open(hosts, "w").write("127.0.0.1 localhost\n")
 open(rconf, "w").write("nameserver 10.2.0.2\noptions timeout:5 attempts:1\n")
-netlab.sh("mount", "--bind", hosts, "/etc/hosts")
-netlab.sh("mount", "--bind", rconf, "/etc/resolv.conf")
+netlab.etc_file(hosts, "/etc/hosts")
+netlab.etc_file(rconf, "/etc/resolv.conf")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
           "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=allowed.test",
           "-addext", "subjectAltName=DNS:allowed.test,DNS:nocheck.test")
-NFT = """table inet titer {
-  chain prerouting {
-    type nat hook prerouting priority dstnat;
-    tcp dport { 80, 443 } redirect to :8443
-  }
-}
-"""
-# QUIC by TPROXY (the blocks of handbook chapter 7)
+# QUIC by TPROXY on Linux (the blocks of handbook chapter 7), by pf rdr-to on FreeBSD (titer system apply's form);
 _ch7 = open(os.path.join(ROOT, "docs", "handbook", "07-tproxy-quic.md")).read()
 QBLOCKS = dict(re.findall(r"```\w+ (titer-integ-quic\S*)\n(.*?)```", _ch7, re.S))
+# the documented listener port (tcp/udp 299) is the test's own here: its titers listen on unprivileged ports
+QBLOCKS = {k: v.replace(" to :299 ", " to :4433 ") for k, v in QBLOCKS.items()}
 HAVE_QUIC = "quic" in FEATURES and "titer-integ-quic" in QBLOCKS
-lab = netlab.Lab(NFT + (QBLOCKS["titer-integ-quic"] if HAVE_QUIC else ""))
+lab = netlab.Lab("")
 atexit.register(lab.close)
-if HAVE_QUIC:
+# the clients' ports 80 and 443 to the transparent listener
+netlab.redirect("c0", None, [80, 443], "10.1.0.1", 8443, to6="fd01::1")
+if HAVE_QUIC and netlab.LINUX:
+    netlab.sh("nft", "-f", "-", input=QBLOCKS["titer-integ-quic"])
     for line in QBLOCKS["titer-integ-quic-routing"].splitlines():
         if line.strip():
             netlab.sh(*line.split())
+elif HAVE_QUIC:
+    # FreeBSD: rdr-to 127.0.0.1; OpenBSD: divert-to the router's address, where the quic listener is bound
+    netlab.redirect("c0", None, 443, "10.1.0.1" if netlab.OPENBSD else "127.0.0.1", 4433, proto="udp")
 srvlog, dnslog = os.path.join(work, "server.log"), os.path.join(work, "dns.log")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), cert, key, srvlog,
                 stdout=subprocess.PIPE, text=True)
@@ -102,7 +103,8 @@ CHECKED = (f"host {ALLOW} connect_mismatch yes -> deny\n"
            f"host {ALLOW} -> allow\n"
            "host nocheck.test -> allow\n"
            "* -> deny\n")
-LISTEN = "listen *:8443 transparent name=tp\n"
+# the addresses the redirect names (OpenBSD's divert-to reaches only a socket bound to the rule's address)
+LISTEN = "listen 10.1.0.1:8443 transparent name=tp\nlisten [fd01::1]:8443 transparent name=tp6\n"
 if HAVE_PX:
     LISTEN += "listen 10.1.0.1:3910 proxy name=px\n"
 if HAVE_SOCKS:
@@ -120,7 +122,7 @@ def start(rules, extra="", listen=None):
     if listen:                          # no TCP port to wait for: the start line
         wait_for(lambda: open(ERR).read().count(" started ") > n0, 5)
         return p
-    netlab.wait_port(None, "0.0.0.0", 8443)
+    netlab.wait_port(None, "10.1.0.1", 8443)
     if HAVE_PX:
         netlab.wait_port(None, "10.1.0.1", 3910)
     if HAVE_SOCKS:
@@ -290,7 +292,7 @@ if HAVE_QUIC:
 
     QA = "example.com,silent.test,refused.xyz"
     t = start(f"host {QA} connect_mismatch yes -> deny\nhost {QA} -> allow\n* -> deny\n", "idle_timeout 1s\n",
-              listen="listen 0.0.0.0:4433 quic name=q\n")
+              listen=f"listen {'10.1.0.1' if netlab.OPENBSD else '0.0.0.0'}:4433 quic name=q\n")
     nq = len(lines(dnslog))
     quic_flow("10.2.0.3", "example.com", 41001)
     al = quic_line(41001)
@@ -299,8 +301,12 @@ if HAVE_QUIC:
           "example.com" in queries()[nq:], (al, queries()[nq:]))
     quic_flow("10.2.0.2", "example.com", 41002)
     al = quic_line(41002)
+    # OpenBSD: a relayed flow's replies need a socket bound to the server's address, made by titer-opener, which never
+    # binds an address of this machine (the lab's server is an rdomain of the same machine) and does not run in the
+    # lab: the rule's decision is the same, the flow ends refused (tests/openbsd/test_quic.sh relays QUIC there)
+    relayed = r" 10\.2\.0\.2:443 example\.com quic rule=2 " + ("refused up=0 " if netlab.OPENBSD else "closed up=1200 ")
     check("quic: the allowed name sent to its own address (10.2.0.2) is relayed (rule 2)",
-          re.search(r" 10\.2\.0\.2:443 example\.com quic rule=2 closed up=1200 ", al) is not None, al)
+          re.search(relayed, al) is not None, al)
     quic_flow("10.2.0.2", "refused.xyz", 41003)
     al = quic_line(41003)
     check("quic: a name whose lookup fails (REFUSED) counts as a mismatch: denied (rule 1)",

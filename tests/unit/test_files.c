@@ -16,7 +16,17 @@
  * definition takes the C library's place in the test binary. */
 static int fd_flags = -1;
 
-#ifdef AT_EMPTY_PATH
+/* FreeBSD's ThreadSanitizer runtime defines fstat itself (an interceptor): the replacement would be a second definition */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) && defined(__FreeBSD__)
+#define NO_FSTAT_WRAP 1
+#endif
+#endif
+#if defined(AT_EMPTY_PATH) && !defined(NO_FSTAT_WRAP)
+#define FSTAT_WRAP 1
+#endif
+
+#ifdef FSTAT_WRAP
 int fstat(int fd, struct stat *st)
 {
     fd_flags = fcntl(fd, F_GETFD);
@@ -81,7 +91,7 @@ static void reading(void)
     put("cloexec", "x\n", 2);
     fd_flags = -1;
     t = rd("cloexec", 100); CHECK(t && !strcmp(t, "x\n")); free(t);
-#ifdef AT_EMPTY_PATH
+#ifdef FSTAT_WRAP
     CHECK(fd_flags >= 0 && (fd_flags & FD_CLOEXEC));
 #endif
 }

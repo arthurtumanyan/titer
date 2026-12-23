@@ -3,11 +3,15 @@
  * The admin side without a running titer: control-command parsing and its errors, the HTTP
  * request line, the Prometheus text (every family contiguous and declared once, values from
  * the counters, the host families limited to the largest 10000), the JSON stats, the login of
- * admin_users and the clamp of /stats?top=N, sbuf limits and escaping, webhook URLs and the
- * Redis commands for the accounting counters.
+ * admin_users and the clamp of /stats?top=N, sbuf limits and escaping, webhook URLs, the
+ * Redis commands for the accounting counters, and the deadline of an event delivery.
  */
 #include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include "t.h"
 #include "account.h"
@@ -376,6 +380,12 @@ static void metrics(void)
     parse_sockaddr("10.0.0.1:443", &a1, &l);
     parse_sockaddr("[fd00::1]:8443", &a2, &l);
     backend *b1 = lb_backend(&a1), *b2 = lb_backend(&a2);
+    /* the rules in force name both (GET /stats and /metrics list only the upstreams of those) */
+    char rerr[256];
+    ruleset *rs = rules_parse("* -> upstream 10.0.0.1:443,[fd00::1]:8443\n", "t", rerr, sizeof rerr);
+    CHECK(rs || (fprintf(stderr, "  %s\n", rerr), 0));
+    if (rs)
+        rules_publish(rs);
     atomic_store(&b2->down, true);
     atomic_store(&b1->active, 7);
     CHECK(account_init(8, true));
@@ -526,6 +536,76 @@ static void redis_commands(void)
     CHECK(strstr(big, want) != NULL && len == 3337);
 }
 
+/* An event destination that takes the request and answers one byte every 50 ms for 4 s, then
+ * closes: each read is well within a source_timeout of 100 ms. */
+typedef struct {
+    int lfd;
+    const char *first;          /* sent at once */
+    atomic_int answering;       /* set once the request has arrived and the answer began */
+} trickler;
+
+static void *trickle(void *arg)
+{
+    trickler *t = arg;
+    int c = accept(t->lfd, NULL, NULL);
+    if (c < 0)
+        return NULL;
+    char got[4096];
+    struct timeval tv = { 1, 0 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    (void)!recv(c, got, sizeof got, 0);
+    send(c, t->first, strlen(t->first), MSG_NOSIGNAL);
+    atomic_store(&t->answering, 1);
+    for (int i = 0; i < 80 && send(c, "x", 1, MSG_NOSIGNAL) == 1; i++)
+        usleep(50000);
+    close(c);
+    return NULL;
+}
+
+/* One event to a destination that trickles its answer: the delivery fails at 10 times
+ * source_timeout (1 s), so events_stop (titer's stop) returns then, not after the 4 s of the
+ * answer. */
+static void slow_sink(const char *scheme, const char *path, const char *first)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t al = sizeof a;
+    trickler t = { socket(AF_INET, SOCK_STREAM, 0), first, 0 };
+    CHECK(t.lfd >= 0 && bind(t.lfd, (struct sockaddr *)&a, sizeof a) == 0 && listen(t.lfd, 4) == 0 &&
+          getsockname(t.lfd, (struct sockaddr *)&a, &al) == 0);
+    static config c;
+    config_defaults(&c);
+    c.source_timeout_ms = 100;
+    snprintf(c.events[0], sizeof c.events[0], "%s://127.0.0.1:%u/%s", scheme, ntohs(a.sin_port), path);
+    c.n_events = 1;
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, trickle, &t) == 0);
+    char err[300];
+    events_stats_t before, after;
+    events_stats(&before);
+    CHECK(events_start(&c, err, sizeof err));
+    events_push("{\"result\":\"denied\"}", 19);
+    for (int i = 0; i < 200 && !atomic_load(&t.answering); i++)   /* the delivery is under way: at most 2 s */
+        usleep(10000);
+    CHECK(atomic_load(&t.answering));
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    events_stop();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    CHECK(secs < 2.0 || (fprintf(stderr, "  %s: events_stop took %.2f s\n", scheme, secs), 0));
+    events_stats(&after);
+    CHECK_EQ(after.failed - before.failed, 1);
+    pthread_join(th, NULL);
+    close(t.lfd);
+}
+
+static void delivery_deadline(void)
+{
+    /* proves: F-EVENTS */
+    slow_sink("redis", "titer-events", "$8000\r\n");
+    slow_sink("http", "deny", "HTTP/1.1 200 OK\r\n");
+}
+
 int main(void)
 {
     commands();
@@ -536,5 +616,6 @@ int main(void)
     buffers();
     urls();
     redis_commands();
+    delivery_deadline();
     return T_DONE();
 }

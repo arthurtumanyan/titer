@@ -4,7 +4,9 @@
  */
 #include <arpa/inet.h>
 #include <fcntl.h>
+#ifdef __linux__
 #include <sched.h>
+#endif
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -298,6 +300,7 @@ static struct sockaddr_storage sa(const char *ip)
     return a;
 }
 
+#ifdef __linux__
 static bool put(const char *path, const char *text)
 {
     int fd = open(path, O_WRONLY);
@@ -306,7 +309,9 @@ static bool put(const char *path, const char *text)
         close(fd);
     return ok;
 }
+#endif
 
+#ifdef __linux__
 /* addr_is_local in a network namespace of its own (10.77.0.1 and fd77::1 on lo, routes to
  * 10.88/16 and fd88::/16 that use them as the source), with ip_nonlocal_bind off and on. The
  * child reports its counts through a pipe; without user namespaces it is skipped. */
@@ -380,6 +385,36 @@ static void local_addrs(void)
     t_fail += r[0];
     t_total += r[1];
 }
+#else
+/* addr_is_local without namespaces (the BSDs): the loopback addresses are this host's, a documentation address and
+ * addresses no interface has are not, and with no descriptor to be had nothing is taken for local */
+static void local_addrs(void)
+{
+    static const char *const local[] = { "127.0.0.1", "::1" };
+    static const char *const other[] = { "192.0.2.1", "10.99.0.1", "fd99::1", "2001:db8::5" };
+    for (size_t i = 0; i < sizeof local / sizeof *local; i++) {
+        struct sockaddr_storage a = sa(local[i]);
+        if (!addr_is_local(&a))
+            fprintf(stderr, "%s not local\n", local[i]);
+        CHECK(addr_is_local(&a));
+    }
+    for (size_t i = 0; i < sizeof other / sizeof *other; i++) {
+        struct sockaddr_storage a = sa(other[i]);
+        if (addr_is_local(&a))
+            fprintf(stderr, "%s local\n", other[i]);
+        CHECK(!addr_is_local(&a));
+    }
+    struct rlimit rl, few = { 3, 3 };
+    struct sockaddr_storage lo = sa("127.0.0.1");
+    getrlimit(RLIMIT_NOFILE, &rl);
+    few.rlim_max = rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &few) == 0) {          /* 0-2 are open: no new descriptor */
+        CHECK(!addr_is_local(&lo));
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    CHECK(addr_is_local(&lo));
+}
+#endif
 
 int main(void)
 {

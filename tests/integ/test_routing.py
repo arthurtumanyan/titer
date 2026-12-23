@@ -57,16 +57,25 @@ m_ip = re.search(r"^```sh titer-integ-tproxy-routing\n(.*?)^```", admin, re.M | 
 if not m_nft or not m_ip or "{ 80, 443 }" not in m_nft.group(1):
     print("FAIL docs/handbook: blocks 'nft titer-integ-tproxy' / 'sh titer-integ-tproxy-routing' missing")
     sys.exit(1)
-NFT = m_nft.group(1).replace("{ 80, 443 }", "{ 80, 443, 8000, 8001, 8005 }")
+# the documented listener port (tcp/udp 299) is the test's own here: its titers listen on unprivileged ports
+NFT = m_nft.group(1).replace("{ 80, 443 }", "{ 80, 443, 8000, 8001, 8005 }").replace(" to :299 ", " to :9443 ")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
           "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=origin.test",
           "-addext", "subjectAltName=DNS:origin.test,DNS:*.origin.test")
-lab = netlab.Lab(NFT, routing=True)
-for line in m_ip.group(1).splitlines():
-    if line.strip():
-        netlab.sh(*line.split())
+lab = netlab.Lab(NFT if netlab.LINUX else "", routing=True)
+if netlab.LINUX:
+    for line in m_ip.group(1).splitlines():
+        if line.strip():
+            netlab.sh(*line.split())
+else:
+    # pf: rdr (FreeBSD) or divert-to (OpenBSD) of the lab's client interface; on FreeBSD a tproxy listener without
+    # keep_client_ip takes what pf redirects, as a transparent one; the second link's interface is put in FIB 2, so
+    # that `dev s2` (the interface's FIB) leaves over it as Linux's SO_BINDTODEVICE does
+    netlab.redirect("c0", None, [80, 443, 8000, 8001, 8005], "10.1.0.1", 9443, to6="fd01::1")
+    if netlab.FREEBSD:
+        netlab.sh("ifconfig", "s2", "fib", "2")
 srvlog = os.path.join(work, "server.log")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), cert, key, srvlog,
                 stdout=subprocess.PIPE, text=True)
@@ -96,7 +105,7 @@ ACCESS = os.path.join(work, "access.log")
 def start_titer(conf_text, rules_text, port=9443):
     open(os.path.join(work, "rules.conf"), "w").write(rules_text)
     open(os.path.join(work, "titer.conf"), "w").write(
-        conf_text + f"workers 2\nhello_timeout 2s\nconnect_timeout 2s\nidle_timeout 5s\nrules rules.conf\naccess_log {ACCESS}\n")
+        netlab.divert_listeners(conf_text) + f"workers 2\nhello_timeout 2s\nconnect_timeout 2s\nidle_timeout 5s\nrules rules.conf\naccess_log {ACCESS}\n")
     p = lab.start(None, TITER, "-c", os.path.join(work, "titer.conf"), stderr=open(os.path.join(work, "titer.err"), "a"))
     netlab.wait_port(None, "0.0.0.0", port)
     return p
@@ -182,7 +191,10 @@ import socket, subprocess, time
 s = socket.create_connection(("10.1.0.1", 9443), timeout=5)
 s.sendall(b"x")
 time.sleep(0.5)
-n = len([l for l in subprocess.run(["ss", "-Htan", "( dport = :9443 )"], capture_output=True, text=True).stdout.splitlines() if l.strip()])
+try:
+    n = len([l for l in subprocess.run(["ss", "-Htan", "( dport = :9443 )"], capture_output=True, text=True).stdout.splitlines() if l.strip()])
+except FileNotFoundError:
+    n = 0
 try:
     d = s.recv(10); res = "EOF" if d == b"" else "DATA"
 except ConnectionResetError:
@@ -197,22 +209,40 @@ time.sleep(0.3)
 check("tproxy loop: logged as 'loop'", any(" loop " in l and ":9443 " in l for l in access_lines()), access_lines()[-3:])
 stop(t)
 
-t = start_titer("listen 0.0.0.0:9443 tproxy name=lan keep_client_ip\nlisten [::]:9443 tproxy name=lan6 keep_client_ip\n",
-                "host keepdev.origin.test -> dev nosuchdev0\n* -> allow\n")
-r = tls("keep.origin.test")
-recs = wait_log(lambda x: x.get("sni") == "keep.origin.test")
-check("keep_client_ip: the server sees the client's own address (10.1.0.2)",
-      r.returncode == 0 and bool(recs) and recs[-1]["peer"] == "10.1.0.2", (r.stderr, recs))
-r = tls("keep6.origin.test", "fd02::2")
-recs = wait_log(lambda x: x.get("sni") == "keep6.origin.test")
-check("keep_client_ip: IPv6 (fd01::2)", r.returncode == 0 and bool(recs) and recs[-1]["peer"] == "fd01::2", (r.stderr, recs))
-before = len(server_log())
-r = tls("keepdev.origin.test")
-time.sleep(0.3)
-check("keep_client_ip with a dev that cannot be used: connect-failed, not sent without it",
-      r.returncode != 0 and not [x for x in server_log()[before:] if x.get("sni") == "keepdev.origin.test"]
-      and any("keepdev.origin.test" in l and " connect-failed " in l for l in access_lines()), (r.stderr, access_lines()[-2:]))
-stop(t)
+KEEPCONF = "listen 0.0.0.0:9443 tproxy name=lan keep_client_ip\nlisten [::]:9443 tproxy name=lan6 keep_client_ip\n"
+IPFW_SET = None
+if netlab.FREEBSD:
+    # pf has no divert-reply: titer's ipfw rules (beside pf, set 30) take the server's answers to the client's address
+    # to titer; the rules are those `titer system show` prints for this configuration with firewall yes
+    open(os.path.join(work, "keep.conf"), "w").write(KEEPCONF + "firewall yes\nfirewall_interfaces c0\n")
+    r = netlab.sh(TITER, "system", "show", "-c", os.path.join(work, "keep.conf"), check=False)
+    m = re.search(r"^ipfw -q /dev/stdin <<'EOF'\n(.*?)^EOF$", r.stdout, re.S | re.M)
+    check("keep_client_ip on FreeBSD: titer system show prints titer's ipfw rules (TCP, IPv4 and IPv6)",
+          bool(m) and " tcp from not me to any ip4 out " in m.group(1) and " tcp from not me6 to any ip6 out " in m.group(1)
+          and "fwd ::1,1023 ip6 from any to any in" in m.group(1) and " sockarg record-state " in m.group(1), r.stdout + r.stderr)
+    if m:
+        netlab.sh("ipfw", "-q", "/dev/stdin", input=m.group(1))
+        IPFW_SET = "30"
+if netlab.LINUX or netlab.FREEBSD:
+    t = start_titer(KEEPCONF, "host keepdev.origin.test -> dev nosuchdev0\n* -> allow\n")
+    r = tls("keep.origin.test")
+    recs = wait_log(lambda x: x.get("sni") == "keep.origin.test")
+    check("keep_client_ip: the server sees the client's own address (10.1.0.2)",
+          r.returncode == 0 and bool(recs) and recs[-1]["peer"] == "10.1.0.2", (r.stderr, recs))
+    r = tls("keep6.origin.test", "fd02::2")
+    recs = wait_log(lambda x: x.get("sni") == "keep6.origin.test")
+    check("keep_client_ip: IPv6 (fd01::2)", r.returncode == 0 and bool(recs) and recs[-1]["peer"] == "fd01::2", (r.stderr, recs))
+    before = len(server_log())
+    r = tls("keepdev.origin.test")
+    time.sleep(0.3)
+    check("keep_client_ip with a dev that cannot be used: connect-failed, not sent without it",
+          r.returncode != 0 and not [x for x in server_log()[before:] if x.get("sni") == "keepdev.origin.test"]
+          and any("keepdev.origin.test" in l and " connect-failed " in l for l in access_lines()), (r.stderr, access_lines()[-2:]))
+    stop(t)
+    if IPFW_SET:
+        netlab.sh("ipfw", "-q", "delete", "set", IPFW_SET)
+else:
+    print("note keep_client_ip: run by tests/openbsd/test_tproxy.sh with the divert-reply of the anchor titer-test")
 
 # ---- egress choice --------------------------------------------------------------
 RULES = """host bind.origin.test -> bind 10.2.0.10
@@ -236,10 +266,15 @@ check("bind written as IPv4-mapped IPv6 (::ffff:10.2.0.10) is the IPv4 address",
 r = tls("bind6.origin.test", "fd02::2")
 recs = wait_log(lambda x: x.get("sni") == "bind6.origin.test")
 check("bind: IPv6 source fd02::10", bool(recs) and recs[-1]["peer"] == "fd02::10", (r.stderr, recs))
-r = tls("dev.origin.test")
-recs = wait_log(lambda x: x.get("sni") == "dev.origin.test")
-check("dev: the connection leaves through the second link (server sees 10.3.0.1)",
-      bool(recs) and recs[-1]["peer"] == "10.3.0.1", (r.stderr, recs))
+if netlab.OPENBSD:     # dev is the routing table of the interface's rdomain there; the lab's second link shares the
+    # router's rdomain (tests/openbsd/test_devmark.sh runs OpenBSD's dev with links of their own rdomains)
+    print("SKIP dev: the connection leaves through the second link: on OpenBSD dev takes the table of the "
+          "interface's rdomain, and the lab's links share one (tests/openbsd/test_devmark.sh)", flush=True)
+else:
+    r = tls("dev.origin.test")
+    recs = wait_log(lambda x: x.get("sni") == "dev.origin.test")
+    check("dev: the connection leaves through the second link (server sees 10.3.0.1)",
+          bool(recs) and recs[-1]["peer"] == "10.3.0.1", (r.stderr, recs))
 r = tls("mark.origin.test")
 recs = wait_log(lambda x: x.get("sni") == "mark.origin.test")
 check("mark: mark 0x2 selects routing table 102, the second link (server sees 10.3.0.1)",
@@ -339,7 +374,8 @@ time.sleep(0.3)
 check("reverse: an IPv6 upstream that is titer itself is refused as 'loop'",
       r.returncode != 0 and any("self6.origin.test" in l and " loop " in l for l in access_lines()), access_lines()[-2:])
 # with ip_nonlocal_bind every address binds: that alone must not make a destination titer itself
-NONLOCAL = ("/proc/sys/net/ipv4/ip_nonlocal_bind", "/proc/sys/net/ipv6/ip_nonlocal_bind")
+# (Linux only: the BSDs bind a foreign address per socket, IP_BINDANY or SO_BINDANY, with no such switch)
+NONLOCAL = ("/proc/sys/net/ipv4/ip_nonlocal_bind", "/proc/sys/net/ipv6/ip_nonlocal_bind") if netlab.LINUX else ()
 was = [open(f).read() for f in NONLOCAL]
 for f in NONLOCAL:
     open(f, "w").write("1")
@@ -433,11 +469,11 @@ except OSError:
 b.close()
 time.sleep(0.3)
 s = socket.create_connection(("10.1.0.1", 9446), timeout=5)
-s.sendall(b"y")
 s.settimeout(1)
 try:
+    s.sendall(b"y")                 # refused at once: OpenBSD's reset may come before this send
     print("closed" if s.recv(1) == b"" else "data")
-except ConnectionResetError:
+except (ConnectionResetError, BrokenPipeError):
     print("closed")
 except socket.timeout:
     print("open")
@@ -644,7 +680,9 @@ for name, why in (("clslong", "an answer longer than 512 bytes"), ("clsempty", "
     p2, r2 = peer_for(f"{name}.origin.test")
     check(f"{why}: the default route, and it is not cached (asked again)",
           p == p2 == "10.2.0.1" and asked(f"{name}.origin.test") == 2, (p, p2, asked(f"{name}.origin.test")))
-check("the reset is logged", "classifier: Connection reset by peer; using the default route for clsreset.origin.test"
+# a unix socket closed with the question unread: Linux resets the peer, FreeBSD and OpenBSD end its stream (unix(4))
+check("the reset is logged", ("classifier: Connection reset by peer; using the default route for clsreset.origin.test"
+                              if netlab.LINUX else "classifier: no answer for clsreset.origin.test; using the default route")
       in open(os.path.join(work, "titer.err")).read())
 longname = "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 49 + ".origin.test"   # 253 characters
 tls(longname)
@@ -693,21 +731,25 @@ cport, ans = raw("10.2.0.2", 8000, "z" * 10)
 time.sleep(0.2)
 check("a connection without a host name is not asked about (default route), and is served",
       ans.startswith("b'10 ") and all(json.loads(l)["host"] for l in open(CLOG)), ans)
+# a fresh answer first: the first question of this name (above) may be older than classifier_ttl on a slow host
+# (OpenBSD lab: the cases between took more than 2 s), and its expiry is not what is checked here
+peer_for("cls1.origin.test")
 n1 = asked("cls1.origin.test")
 for _ in range(3):
     peer_for("cls1.origin.test")
-check("answers are cached: three more connections, no more questions", asked("cls1.origin.test") == n1 == 1,
-      asked("cls1.origin.test"))
+check("answers are cached: three more connections, no more questions", asked("cls1.origin.test") == n1 >= 1,
+      (n1, asked("cls1.origin.test")))
 time.sleep(2.2)
 p, r = peer_for("cls1.origin.test")
 t_asked = time.monotonic()
-check("after classifier_ttl the classifier is asked again", asked("cls1.origin.test") == 2 and p == "10.2.0.10",
-      asked("cls1.origin.test"))
+check("after classifier_ttl the classifier is asked again", asked("cls1.origin.test") == n1 + 1 and p == "10.2.0.10",
+      (n1, asked("cls1.origin.test")))
 time.sleep(max(0, t_asked + 1.5 - time.monotonic()))
 peer_for("cls1.origin.test")                       # a hit 1.5 s in: must not extend the 2 s
 time.sleep(max(0, t_asked + 2.3 - time.monotonic()))
 peer_for("cls1.origin.test")
-check("using a cached answer does not make it live longer", asked("cls1.origin.test") == 3, asked("cls1.origin.test"))
+check("using a cached answer does not make it live longer", asked("cls1.origin.test") == n1 + 2,
+      (n1, asked("cls1.origin.test")))
 ends, end = [], time.monotonic() + 5            # the slow answers are sent 2 s after the question
 while len(ends) < 2 and time.monotonic() < end:
     ends = [r["end"] for r in cls_records("clsslow.origin.test") if "end" in r]

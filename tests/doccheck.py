@@ -5,6 +5,8 @@
 
 - every feature ID in docs/FEATURES.md is named by at least one test (`proves: F-...`);
 - every ID named by a test is listed in docs/FEATURES.md;
+- no feature ID has more than one row in docs/FEATURES.md (the public tree's variants of rows, in its
+  commented-out regions, not counted);
 - every test file named in docs/FEATURES.md exists;
 - every feature ID is in docs/CATALOG.md, and every ID there is listed in docs/FEATURES.md;
 - every metric family of docs/MONITORING.md is shown by a panel of the Grafana dashboard
@@ -30,6 +32,8 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(root)
 doc = open("docs/FEATURES.md").read()
 listed = set(re.findall(r"^\| (F-[A-Z0-9-]+) \|", doc, re.M))
+own_rows = doc
+rows = re.findall(r"^\| (F-[A-Z0-9-]+) \|", own_rows, re.M)
 proved = {}
 for f in glob.glob("tests/**/*.c", recursive=True) + glob.glob("tests/**/*.py", recursive=True) + \
          glob.glob("tests/**/*.sh", recursive=True) + glob.glob("packaging/*.sh"):
@@ -39,6 +43,8 @@ for f in glob.glob("tests/**/*.c", recursive=True) + glob.glob("tests/**/*.py", 
         for i in m.group(1).split():
             proved.setdefault(i, set()).add(f)
 errors = []
+for i in sorted({i for i in rows if rows.count(i) > 1}):
+    errors.append(f"{i}: more than one row in docs/FEATURES.md")
 for i in sorted(listed - proved.keys()):
     errors.append(f"{i}: documented in docs/FEATURES.md but no test proves it")
 for i in sorted(proved.keys() - listed):

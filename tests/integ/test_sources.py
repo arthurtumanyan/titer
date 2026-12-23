@@ -223,6 +223,13 @@ def polls():
     return sum(1 for l in open(rlog) if '"SMEMBERS"' in l)
 
 
+# the time of one rebuild here (a SIGHUP reload: the sources fetched, the licence checked; 0.7 s on a router of two
+# slow cores), which the push takes too before the change is used
+n_hup = err_text().count("rules reloaded (SIGHUP)")
+h0 = time.monotonic()
+t.send_signal(signal.SIGHUP)
+wait_for(lambda: err_text().count("rules reloaded (SIGHUP)") > n_hup, True)
+REBUILD = time.monotonic() - h0
 # right after a poll, so that the next poll is a whole interval (1 s) away: only the push can
 # make the change visible sooner
 n = polls()
@@ -232,8 +239,8 @@ while polls() == n and time.monotonic() < end:
 redis("SADD", "titer:ads", "pushed.example")
 redis("PUBLISH", "titer:reload", "1")
 dt, got = wait_for(lambda: get("pushed.example"), BLOCKED)
-check(f"PUBLISH titer:reload: the change is used at once ({dt:.2f} s, sent just after a poll; the next poll "
-      "is 1 s later)", got is BLOCKED and dt < 0.6, got)
+check(f"PUBLISH titer:reload: the change is used at once ({dt:.2f} s, a rebuild {REBUILD:.2f} s; sent just after a "
+      "poll; the next poll is 1 s later)", got is BLOCKED and dt < 0.5 + REBUILD, got)
 
 # ---- poll: changes without PUBLISH ---------------------------------------------------------
 def ads_asked():
@@ -265,13 +272,13 @@ check("while nothing changes, polling does not rebuild the rules", err_text().co
 # ---- bad data and outages -------------------------------------------------------------------
 redis("SET", "titer:rules", "listener h hostlist rads -> bogus\n")
 redis("PUBLISH", "titer:reload", "1")
-time.sleep(0.6)
+wait_for(lambda: "unknown action 'bogus'" in err_text(), True)
 check("bad rules in Redis are not loaded; the error names the source and line, without the password",
       get("pushed.example") is BLOCKED and "redis://10.2.0.2:6379/1/titer:rules:1: unknown action 'bogus'" in err_text()
       and PW not in err_text(), err_text()[-400:])
 redis("SET", "titer:rules", "listener h hostlist rads,kads -> deny\n")
 riak_put("/buckets/titer/keys/ads", "0.0.0.0 riak-ad.example\n", siblings=True)
-time.sleep(1.6)
+wait_for(lambda: "using the copy fetched last" in err_text(), True)     # at the next poll (every 1 s)
 check("a Riak object with siblings is not used; the copy fetched last stays (with a warning)",
       "siblings" in err_text() and "using the copy fetched last" in err_text() and get("riak-new.example") is BLOCKED,
       err_text()[-400:])
@@ -288,10 +295,11 @@ check("Redis down: titer keeps its rules and lists, warns once (not at every ret
       err_text().count("no reload notifications") == n_warn0 + 1, err_text()[-400:])
 check("a lost subscription is not a change: no reload", err_text().count("rules reloaded") == n_reload0,
       err_text()[-400:])
+n_hup = err_text().count("rules reloaded (SIGHUP)")
 t.send_signal(signal.SIGHUP)
-time.sleep(0.8)
+dt, got = wait_for(lambda: err_text().count("rules reloaded (SIGHUP)") > n_hup, True)
 check("SIGHUP while Redis is down: reloads with the copies fetched last",
-      "rules reloaded (SIGHUP)" in err_text() and get("pushed.example") is BLOCKED, err_text()[-400:])
+      got and get("pushed.example") is BLOCKED, err_text()[-400:])
 # a reload naming another source that cannot be fetched is refused; the copy of the source in use
 # must survive it, for the next reload during the outage
 open(os.path.join(work, "titer.conf"), "w").write(CONF.replace("10.2.0.2:6379/1/titer:ads", "10.2.0.2:6390/1/titer:ads"))

@@ -329,8 +329,8 @@ static void record_layer(void)
     r = records(B, n, 10, 1);
     R[15] = 23;                                          /* second record: application data */
     CHECK_EQ(tls_hello_parse(R, r, &h), TLS_HELLO_MALFORMED);
-    R[15] = 22; R[16] = 2;                               /* major version 2 */
-    CHECK_EQ(tls_hello_parse(R, r, &h), TLS_HELLO_NOT_TLS);
+    R[15] = 22; R[16] = 2;                               /* major version 2: Go reads it */
+    CHECK_EQ(tls_hello_parse(R, r, &h), TLS_HELLO_MALFORMED);
     R[16] = 3;
     CHECK_EQ(tls_hello_parse(R, r, &h), TLS_HELLO_OK);
     /* SSLv2 detection needs 3 bytes and exactly msg type 1 */

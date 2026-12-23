@@ -11,6 +11,7 @@ usage: tests/integ/test_messages.py [path/to/titer]
 proves: F-HANDBOOK
 """
 import os, re, socket, subprocess, sys, tempfile, time
+from ports import free_port                     # tests/integ/ports.py
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TITER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "titer"))
@@ -34,12 +35,6 @@ def chapter(n):
 
 def claim(ch, words, out, what):
     check(f"chapter {ch}: {what}: {words!r}", words in chapter(ch) and words in out, (words in chapter(ch), out[-800:]))
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def sh(*cmd, **kw):
@@ -91,7 +86,9 @@ try:
     PS = free_port()
     start(f"listen 127.0.0.1:{PA} proxy\nlisten 127.0.0.1:{PS} socks\nproxy_users {W}/users\ndefault allow\n", "u")
     r = sh("curl", "-sS", "-o", "/dev/null", "-x", f"http://127.0.0.1:{PA}", "https://www.example.com/")
-    claim("04", "(56) CONNECT tunnel failed, response 407", r.stderr, "curl without a login")
+    # curl names a refused CONNECT 56 before and 7 in newer versions (8.24): the one printed, named in the chapter
+    claim("04", "(7) CONNECT tunnel failed, response 407" if "(7) CONNECT" in r.stderr else
+          "(56) CONNECT tunnel failed, response 407", r.stderr, "curl without a login")
     r = sh("curl", "-sS", "-o", "/dev/null", "-x", f"socks5h://127.0.0.1:{PS}", "http://www.example.com/")
     claim("05", "(97) No authentication method was acceptable.", r.stderr, "curl against a socks listener with logins")
     # titer -t: a proxy listener on all addresses without logins
@@ -102,10 +99,29 @@ try:
     # admin_socket on a read-only file system (the emptyDir missing under readOnlyRootFilesystem)
     os.makedirs(f"{W}/ro")
     open(f"{W}/ro.conf", "w").write(f"listen 127.0.0.1:{free_port()} proxy\ndefault allow\nadmin_socket {W}/ro/titer.sock\n")
-    r = sh("unshare", "-rm", "sh", "-c", f'mount --bind "{W}/ro" "{W}/ro" && mount -o remount,bind,ro "{W}/ro" && '
-           f'exec "{TITER}" -c "{W}/ro.conf"')
-    claim("28", "titer: admin_socket /run/titer/titer.sock: Read-only file system",
-          r.stderr.replace(f"{W}/ro/titer.sock", "/run/titer/titer.sock"), "titer's start with a read-only /run/titer")
+    if sys.platform.startswith("linux"):
+        r = sh("unshare", "-rm", "sh", "-c", f'mount --bind "{W}/ro" "{W}/ro" && mount -o remount,bind,ro "{W}/ro" && '
+               f'exec "{TITER}" -c "{W}/ro.conf"')
+    elif sys.platform.startswith("freebsd") and (os.geteuid() == 0 or
+                                                 sh("sysctl", "-n", "vfs.usermount").stdout.strip() == "1"):
+        # FreeBSD: an empty directory mounted read-only on it (nullfs; a user may mount on a directory of its own with
+        # vfs.usermount 1; a directory over itself is refused), taken away again
+        os.makedirs(f"{W}/ro-src")
+        m = sh("mount_nullfs", "-o", "ro", f"{W}/ro-src", f"{W}/ro")
+        try:
+            r = sh(TITER, "-c", f"{W}/ro.conf") if m.returncode == 0 else None
+        finally:
+            if m.returncode == 0:
+                sh("umount", f"{W}/ro")
+        if r is None:
+            check("chapter 19: a read-only directory for the admin socket (mount_nullfs)", False, m.stderr)
+    else:
+        r = None
+        print("skip 28: a read-only directory of the admin socket needs a mount namespace (Linux) or nullfs (FreeBSD: "
+              "root, or vfs.usermount 1)")
+    if r is not None:
+        claim("28", "titer: admin_socket /run/titer/titer.sock: Read-only file system",
+              r.stderr.replace(f"{W}/ro/titer.sock", "/run/titer/titer.sock"), "titer's start with a read-only /run/titer")
     # a reload by a changed rules file: the line with the rules and the lists
     open(f"{W}/rules.conf", "w").write("* -> allow\n")
     start(f"listen 127.0.0.1:{free_port()} proxy\nrules {W}/rules.conf\ndefault allow\n", "r")

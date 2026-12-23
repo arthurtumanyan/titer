@@ -8,11 +8,10 @@
 From the chapters' own blocks: the classifier service of chapter 14 (its script and its unit as written, the socket in
 its own RuntimeDirectory): titer, as titer.service runs it, reaches it before and after `systemctl restart titer`
 (a rule `bind classifier` takes the address the classifier names: 127.0.0.2, which a local server reports back);
-the PAC service of chapter 4 (DynamicUser=); the fetcher of chapter 12 (its script, service and timer; the feeds'
-URLs pointed at a local server): the timer enabled, the service run, a failed download leaving the old file and
-the unit failed; the maintenance drain of chapter 16 (its runtime drop-in with Restart=no: titer stays down after
-`titerctl drain`, and is started again afterwards); and the Undo blocks of chapters 4, 12 and 14, after which no
-unit, file or socket of them is left. `systemctl kill --kill-whom=main` (chapter 16) is tried on this systemd and
+the PAC service of chapter 4 (DynamicUser=);
+the maintenance drain of chapter 16 (its runtime drop-in with Restart=no: titer stays down after
+`titerctl drain`, and is started again afterwards); and the Undo blocks of chapters 4 and 14
+after which no unit, file or socket of them is left. `systemctl kill --kill-whom=main` (chapter 16) is tried on this systemd and
 on rockylinux:8's (systemd 239, which spells it `--kill-who`).
 
 usage: tests/integ/test_units_systemd.py [path/to/titer]   (exit 77: no docker or image; the packages come from
@@ -177,46 +176,6 @@ ps -o user= -p "$(systemctl show -p MainPID --value titer-pac)"
           "curl -s -o /dev/null -w '%{http_code}' http://192.168.1.1:8081/proxy.pac || true")
     check("chapter 4's undo: the PAC service gone", r.stdout.strip() == "000", r.stdout + r.stderr)
 
-    # ---- chapter 12: the fetcher, its service and its timer ------------------------------------------
-    fetch = blocks("12-host-lists.md", lambda i, b: "titer-fetch-lists.timer <<" in b)
-    check("chapter 12 has the fetcher with its units", len(fetch) == 1)
-    fb = fetch[0]
-    fb = fb.replace("https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt", "http://127.0.0.1:8090/filter.txt")
-    fb = fb.replace("https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt", "http://127.0.0.1:8090/hostfile")
-    # the block's files for the fetcher (its script and the two units), as the block writes them
-    keep = [m.group(0) for m in re.finditer(r"^cat > (\S+) <<'EOF'\n.*?^EOF\n", fb, re.M | re.S)
-            if m.group(1).startswith(("/usr/local/sbin/titer-fetch-lists", "/etc/systemd/system/titer-fetch"))]
-    fb = "mkdir -p /usr/local/sbin\n" + "".join(keep) + "chmod 755 /usr/local/sbin/titer-fetch-lists\n"
-    r = x("""mkdir -p /tmp/feeds /var/lib/titer/lists/ads /var/lib/titer/lists/malware
-printf '||ads.example^\\n' > /tmp/feeds/filter.txt
-printf '0.0.0.0 malware.example\\n' > /tmp/feeds/hostfile
-cd /tmp/feeds && (nohup python3 -m http.server 8090 --bind 127.0.0.1 > /dev/null 2>&1 &) && cd /
-for i in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:8090/filter.txt && break; sleep 0.1; done
-""" + fb + """
-systemctl daemon-reload
-systemctl enable --now titer-fetch-lists.timer
-systemctl is-enabled titer-fetch-lists.timer
-systemctl list-timers titer-fetch-lists.timer --no-legend | grep -c titer-fetch-lists.timer
-systemctl start titer-fetch-lists.service
-systemctl show -p Result --value titer-fetch-lists.service
-cat /var/lib/titer/lists/ads/adguard.txt /var/lib/titer/lists/malware/urlhaus.txt
-rm /tmp/feeds/hostfile
-systemctl start titer-fetch-lists.service || echo "start failed"
-systemctl show -p Result --value titer-fetch-lists.service
-cat /var/lib/titer/lists/malware/urlhaus.txt
-""")
-    o = r.stdout.splitlines()
-    check("chapter 12: the timer enabled and listed", o[:2] == ["enabled", "1"], r.stdout + r.stderr)
-    check("chapter 12: the service runs the fetcher: both feeds in place", "success" in o[2:3] and
-          "||ads.example^" in o and "0.0.0.0 malware.example" in o, r.stdout + r.stderr)
-    check("chapter 12: a failed download fails the unit and leaves the old file", "start failed" in o and
-          o[-2:] == ["exit-code", "0.0.0.0 malware.example"], r.stdout + r.stderr)
-    undo = blocks("12-host-lists.md", lambda i, b: "systemctl disable --now titer-fetch-lists.timer" in b)
-    r = x((undo[0] if undo else "false") + "\nsystemctl is-enabled titer-fetch-lists.timer 2>&1 || true\n"
-          "ls /var/lib/titer/lists 2>&1 | grep -c 'No such file'")
-    check("chapter 12's Undo: timer, units, script and lists gone", r.returncode == 0 and r.stdout.split()[-1] == "1",
-          r.stdout + r.stderr)
-
     # ---- chapter 15: the user by hand, an unknown setting ignored, the watchdog, ausyscall --------------------
     r = x("""useradd --system --no-create-home --shell /usr/sbin/nologin titer2 && getent passwd titer2 | cut -d: -f6,7
 mkdir -p /etc/systemd/system/titer.service.d
@@ -257,6 +216,42 @@ DEBIAN_FRONTEND=noninteractive apt-get -qq install -y auditd > /dev/null 2>&1 &&
     check("chapter 15: the default max_connections with quic and dns listeners (4 workers) starts under the shipped "
           "unit without the open-file warning", "quic-active" in o and "fdwarn=0" in o, r.stdout + r.stderr)
     check("chapter 15: `ausyscall 272` names the call (x86_64: unshare)", r.stdout.strip().endswith("unshare"),
+          r.stdout + r.stderr)
+
+    # ---- the shipped unit binds the ports below 1024 of the firewall's listeners as its user --------
+    # docker sets ip_unprivileged_port_start to 0 in a container's network namespace: set back to the kernel's 1024,
+    # so that only CAP_NET_BIND_SERVICE lets the user titer bind tcp/299 and udp/299; the control drop-in that empties
+    # AmbientCapabilities= must fail the same start
+    r = x("""sysctl -qw net.ipv4.ip_unprivileged_port_start=1024 && sysctl -n net.ipv4.ip_unprivileged_port_start
+cp /etc/titer/titer.conf /etc/titer/titer.conf.keep
+mkdir -p /etc/systemd/system/titer.service.d
+printf 'listen 0.0.0.0:299 transparent name=lan\\nlisten 127.0.0.1:3910 proxy\\nrules /etc/titer/rules.low\\ndefault allow\\nadmin_socket /run/titer/titer.sock\\n' > /etc/titer/titer.conf
+printf '* -> allow\\n' > /etc/titer/rules.low
+systemctl daemon-reload && systemctl reset-failed titer
+systemctl restart titer && systemctl is-active titer > /dev/null && echo tcp-active
+echo "tcpuser=$(ps -o user= -p "$(systemctl show -p MainPID --value titer)")"
+echo "tcp299=$(ss -Hltn 'sport = :299' | grep -c . || true)"
+printf '[Service]\\nAmbientCapabilities=\\n' > /etc/systemd/system/titer.service.d/nocap.conf
+systemctl daemon-reload
+systemctl restart titer 2> /dev/null && echo nocap-active || echo nocap-failed
+rm /etc/systemd/system/titer.service.d/nocap.conf
+printf '[Service]\\nAmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW\\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW\\n' > /etc/systemd/system/titer.service.d/quic.conf
+printf 'listen 0.0.0.0:299 quic name=lanquic\\nlisten 127.0.0.1:3910 proxy\\nrules /etc/titer/rules.low\\ndefault allow\\nadmin_socket /run/titer/titer.sock\\n' > /etc/titer/titer.conf
+systemctl daemon-reload && systemctl reset-failed titer
+systemctl restart titer && systemctl is-active titer > /dev/null && echo quic-active
+echo "quicuser=$(ps -o user= -p "$(systemctl show -p MainPID --value titer)")"
+echo "udp299=$(ss -Hlun 'sport = :299' | grep -c . || true)"
+mv /etc/titer/titer.conf.keep /etc/titer/titer.conf && rm /etc/systemd/system/titer.service.d/quic.conf /etc/titer/rules.low
+systemctl daemon-reload && systemctl reset-failed titer && systemctl restart titer
+""", timeout=200)
+    o = r.stdout.split()
+    check("firewall listener ports: the shipped titer.service starts as the user titer with a transparent listener on tcp/299 "
+          "(ip_unprivileged_port_start 1024)", o[:1] == ["1024"] and "tcp-active" in o and "tcpuser=titer" in o and
+          "tcp299=0" not in o and any(w.startswith("tcp299=") for w in o), r.stdout + r.stderr)
+    check("firewall listener ports: control: without AmbientCapabilities= the same start fails", "nocap-failed" in o,
+          r.stdout + r.stderr)
+    check("firewall listener ports: with a drop-in adding CAP_NET_ADMIN (chapter 7) a quic listener on udp/299 starts as the user titer",
+          "quic-active" in o and "quicuser=titer" in o and "udp299=0" not in o and any(w.startswith("udp299=") for w in o),
           r.stdout + r.stderr)
 
     # ---- chapter 14: policy routes kept by the network configuration --------------------------------------

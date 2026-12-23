@@ -15,6 +15,8 @@ set -u
 ETC=/etc/titer-monitoring
 TITER_CONF=/etc/titer/titer.conf
 USER_NAME=titer-monitoring
+# OpenBSD: the user and group of the package are _titermon (every system account there starts with an underscore)
+[ "$(uname -s)" != OpenBSD ] || USER_NAME=_titermon
 LOGIN=prometheus
 
 PROMETHEUS_LISTEN=127.0.0.1:9095
@@ -50,6 +52,8 @@ check_listen() {
 # the init system that runs the services
 if [ -d /run/systemd/system ]; then init=systemd
 elif command -v rc-service > /dev/null 2>&1; then init=openrc
+elif [ "$(uname -s)" = OpenBSD ]; then init=openbsd
+elif [ "$(uname -s)" = FreeBSD ]; then init=freebsd
 else init=none
 fi
 
@@ -57,6 +61,12 @@ fi
 # directive per line, # starts a comment line)
 directive() {
     awk -v d="$1" '$1 == d { print $2; exit }' "$TITER_CONF" 2> /dev/null
+}
+
+# FreeBSD: the service $1 is enabled in rc.conf (${1}_enable a yes of rc.subr(8))
+checkyesno_rc() {
+    case $(sysrc -n "${1}_enable" 2> /dev/null) in [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;; esac
+    return 1
 }
 
 # 48 hexadecimal digits from the kernel's random source
@@ -82,6 +92,8 @@ titer_login() {
     if [ ! -e "$users" ]; then
         # the format and owner titer.conf(5) asks for: titer's own user, mode 0600
         owner=titer; getent passwd titer > /dev/null 2>&1 || owner=root
+        # OpenBSD names titer's user _titer
+        getent passwd _titer > /dev/null 2>&1 && owner=_titer
         (umask 077; : > "$users") || die "cannot create $users"
         chown "$owner:" "$users" || die "cannot give $users to the user $owner"
     fi
@@ -103,10 +115,15 @@ reload_titer() {
     case $init in
         systemd) systemctl -q is-active titer.service 2> /dev/null && systemctl reload titer.service ;;
         openrc) rc-service -q titer status > /dev/null 2>&1 && rc-service -q titer reload ;;
+        openbsd) rcctl check titer > /dev/null 2>&1 && rcctl reload titer ;;
+        freebsd) service titer status > /dev/null 2>&1 && service titer reload ;;
     esac
 }
 
 services="titer-prometheus titer-grafana"
+# OpenBSD: rc.d names have no hyphen, and the node exporter of its package (Prometheus scrapes it, job node) is the third
+# (FreeBSD likewise: an rc.d name is a shell variable's prefix in rc.conf)
+case $init in openbsd|freebsd) services="titer_prometheus titer_grafana node_exporter" ;; esac
 
 cmd_enable() {
     [ "$(id -u)" = 0 ] || die "enable needs root"
@@ -150,7 +167,22 @@ cmd_enable() {
             systemctl enable -q titer-monitoring.target && systemctl start titer-monitoring.target || die "the services did not start (systemctl status titer-prometheus titer-grafana)" ;;
         openrc)
             for s in $services; do rc-update -q add "$s" default && rc-service -q "$s" start || die "$s did not start (rc-service $s status)"; done ;;
-        *) die "neither systemd nor OpenRC runs the services" ;;
+        openbsd)
+            # the packages' own prometheus and grafana services answer on the same ports: they are to be switched off first
+            for s in prometheus grafana; do
+                ! rcctl ls on 2> /dev/null | grep -qx "$s" || die "the service $s of the package $s is enabled; rcctl disable --now $s first (titer_$s replaces it)"
+            done
+            rcctl enable node_exporter && rcctl set node_exporter flags "--web.listen-address=127.0.0.1:9100" || die "rcctl set node_exporter flags failed"
+            for s in $services; do rcctl enable "$s" && rcctl restart "$s" || die "$s did not start (rcctl check $s)"; done ;;
+        freebsd)
+            for s in prometheus grafana; do
+                ! checkyesno_rc "$s" || die "the service $s of the package $s is enabled; service $s stop and sysrc -x ${s}_enable first (titer_$s replaces it)"
+            done
+            sysrc -q node_exporter_listen_address=127.0.0.1:9100 > /dev/null || die "sysrc node_exporter_listen_address failed"
+            for s in $services; do
+                sysrc -q "${s}_enable=YES" > /dev/null && service "$s" restart > /dev/null 2>&1 || die "$s did not start (service $s status)"
+            done ;;
+        *) die "neither systemd, OpenRC nor rcctl runs the services" ;;
     esac
     say "Prometheus http://$PROMETHEUS_LISTEN, Grafana http://$GRAFANA_LISTEN (login admin, password in $ETC/grafana-admin.password)"
 }
@@ -180,7 +212,9 @@ cmd_disable() {
     case $init in
         systemd) systemctl disable -q --now titer-monitoring.target && systemctl stop titer-prometheus.service titer-grafana.service ;;
         openrc) for s in $services; do rc-service -q "$s" stop 2> /dev/null; rc-update -q del "$s" default 2> /dev/null; done; true ;;
-        *) die "neither systemd nor OpenRC runs the services" ;;
+        openbsd) for s in $services; do rcctl stop "$s" > /dev/null 2>&1; rcctl disable "$s" > /dev/null 2>&1; done; true ;;
+        freebsd) for s in $services; do service "$s" onestop > /dev/null 2>&1; sysrc -q -x "${s}_enable" 2> /dev/null; done; true ;;
+        *) die "neither systemd, OpenRC nor rcctl runs the services" ;;
     esac
 }
 
@@ -188,6 +222,8 @@ active() {
     case $init in
         systemd) systemctl -q is-active "$1.service" 2> /dev/null ;;
         openrc) rc-service -q "$1" status > /dev/null 2>&1 ;;
+        openbsd) rcctl check "$1" > /dev/null 2>&1 ;;
+        freebsd) service "$1" onestatus > /dev/null 2>&1 ;;
         *) false ;;
     esac
 }
@@ -195,6 +231,8 @@ enabled() {
     case $init in
         systemd) systemctl -q is-enabled titer-monitoring.target 2> /dev/null ;;
         openrc) rc-update show default 2> /dev/null | grep -q "^ *$1 " ;;
+        openbsd) rcctl ls on 2> /dev/null | grep -qx "$1" ;;
+        freebsd) checkyesno_rc "$1" ;;
         *) false ;;
     esac
 }
@@ -218,7 +256,7 @@ cmd_status() {
     for s in $services; do
         if active "$s"; then st=active; running=$((running + 1)); else st=inactive; fi
         if enabled "$s"; then en=enabled; else en=disabled; fi
-        case $s in titer-prometheus) at=$PROMETHEUS_LISTEN ;; *) at=$GRAFANA_LISTEN ;; esac
+        case $s in titer?prometheus) at=$PROMETHEUS_LISTEN ;; node_exporter) at=127.0.0.1:9100 ;; *) at=$GRAFANA_LISTEN ;; esac
         printf '%-17s %-8s %-8s http://%s\n' "$s" "$st" "$en" "$at"
     done
     [ "$running" -gt 0 ] || return 3
@@ -228,7 +266,7 @@ cmd_status() {
         0) printf '%-17s %-8s %s\n' "titer target" down "$TITER_TARGET (the reason: http://$PROMETHEUS_LISTEN/targets)" ;;
         *) printf '%-17s %-8s %s\n' "titer target" unknown "$TITER_TARGET (no sample yet, or Prometheus does not answer)" ;;
     esac
-    [ "$running" = 2 ] && [ "$up" = 1 ] || return 1
+    [ "$running" = "$(set -- $services; echo $#)" ] && [ "$up" = 1 ] || return 1
 }
 
 # Grafana's program: grafana (its subcommand server), or grafana-server where a package has only that

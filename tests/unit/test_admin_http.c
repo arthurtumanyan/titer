@@ -15,6 +15,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include "t.h"
 #include "config.h"
 
@@ -561,6 +562,100 @@ static void prefixes(void)
     live_shutdown();
 }
 
+/* A good login clears the address's failures and its place among its network's failing addresses when they were all
+ * of the same login: a user who mistyped a password once, logged in and mistyped it again does not
+ * put the network in a backoff. Two failing addresses still do, and the network's running backoff stays when one of
+ * them logs in. A good login of another user clears nothing: an account does not reset the backoff of guesses at
+ * another one from the same address. */
+static void login_clear(void)
+{
+    /* proves: F-ADMIN-LOGIN */
+    char path[64], err[256], st[64];
+    snprintf(path, sizeof path, "/tmp/titer-admin-users-XXXXXX");
+    int fd = mkstemp(path);
+    static const char U[] = "prom:scrape-pw\nops:ops-pw\n";
+    CHECK(fd >= 0 && write(fd, U, sizeof U - 1) == (ssize_t)(sizeof U - 1));
+    close(fd);
+    config cfg = { 0 };
+    snprintf(cfg.admin_users, sizeof cfg.admin_users, "%s", path);
+    const config *lc = live_new(&cfg, err, sizeof err);
+    unlink(path);
+    CHECK(lc != NULL);
+    if (!lc)
+        return;
+    live_publish(lc);
+    hstate *h = calloc(1, sizeof *h);
+    static const char bad[] = "GET /metrics HTTP/1.1\r\nAuthorization: Basic cHJvbTp4\r\n\r\n";        /* prom:x */
+    static const char good[] = "GET /metrics HTTP/1.1\r\nAuthorization: Basic cHJvbTpzY3JhcGUtcHc=\r\n\r\n";
+    static const char obad[] = "GET /metrics HTTP/1.1\r\nAuthorization: Basic b3BzOng=\r\n\r\n";        /* ops:x */
+    static const char ogood[] = "GET /metrics HTTP/1.1\r\nAuthorization: Basic b3BzOm9wcy1wdw==\r\n\r\n";
+    uint64_t t = 1000000;
+    /* failure, good login, failure of one address and user: the address counted once, the count started again, the
+     * network not held (a new address of it logs in at once) */
+    hconn a = conn_of(h, "198.51.100.1", t);
+    CHECK_STR(request(h, &a, bad, t, st, sizeof st), "HTTP/1.0 401 Unauthorized");
+    int an = net_of(h, "198.51.100.1", t);
+    CHECK_EQ(h->pf[an].addrs, 1);
+    CHECK_STR(request(h, &a, good, t + 300, st, sizeof st), "HTTP/1.0 200 OK");
+    CHECK_EQ(h->pf[an].addrs, 0);
+    CHECK_STR(request(h, &a, bad, t + 600, st, sizeof st), "HTTP/1.0 401 Unauthorized");
+    CHECK_EQ(h->pf[an].addrs, 1);
+    CHECK(h->pf[an].blocked_until <= t + 600);
+    CHECK(h->cl[a.client].blocked_until == t + 600 + ADMIN_BACKOFF_MIN_MS);
+    hconn a2 = conn_of(h, "198.51.100.2", t + 601);
+    CHECK_STR(request(h, &a2, good, t + 601, st, sizeof st), "HTTP/1.0 200 OK");
+    /* the same address failing again and again in one row is still one failing address */
+    for (unsigned i = 0; i < 4; i++)
+        request(h, &a, bad, t + 10000 + i * 9000, st, sizeof st);
+    CHECK(h->pf[an].addrs == 1 && h->pf[an].blocked_until <= t + 40000);
+    /* two failing addresses hold the network; one of them logging in leaves the running backoff alone */
+    t += 200000;
+    hconn b1 = conn_of(h, "203.0.113.1", t), b2 = conn_of(h, "203.0.113.2", t + 1);
+    request(h, &b1, bad, t, st, sizeof st);
+    request(h, &b2, bad, t + 1, st, sizeof st);
+    int bn = net_of(h, "203.0.113.1", t + 1);
+    CHECK(h->pf[bn].addrs == 2 && h->pf[bn].blocked_until == t + 1 + ADMIN_BACKOFF_MIN_MS);
+    CHECK(h->cl[b2.client].blocked_until == t + 1 + ADMIN_BACKOFF_MIN_MS);
+    hconn b3 = conn_of(h, "203.0.113.3", t + 2);
+    request(h, &b3, bad, t + 2, st, sizeof st);     /* one of the network's checks: a third failing address */
+    uint64_t held = h->pf[bn].blocked_until;
+    CHECK(held > t + 2 + ADMIN_BACKOFF_MIN_MS);
+    CHECK_STR(request(h, &b1, good, t + 300, st, sizeof st), "HTTP/1.0 200 OK");
+    CHECK(h->pf[bn].addrs == 2 && h->pf[bn].blocked_until == held);
+    /* a login of another user clears nothing: ops guessed, prom logs in, ops guesses on doubled */
+    t += 200000;
+    hconn g = conn_of(h, "192.0.2.10", t);
+    request(h, &g, obad, t, st, sizeof st);
+    int gn = net_of(h, "192.0.2.10", t);
+    CHECK_STR(request(h, &g, good, t + 300, st, sizeof st), "HTTP/1.0 200 OK");
+    CHECK(h->cl[g.client].fails == 1 && h->pf[gn].addrs == 1);
+    request(h, &g, obad, t + 600, st, sizeof st);
+    CHECK(h->cl[g.client].blocked_until == t + 600 + 2 * ADMIN_BACKOFF_MIN_MS);
+    uint64_t tg = t + 2000;
+    for (unsigned i = 0; i < 6; i++, tg += ADMIN_BACKOFF_MAX_MS + 100) {
+        CHECK_STR(request(h, &g, good, tg, st, sizeof st), "HTTP/1.0 200 OK");
+        request(h, &g, obad, tg + 1, st, sizeof st);
+    }
+    CHECK(h->cl[g.client].blocked_until == tg - ADMIN_BACKOFF_MAX_MS - 100 + 1 + ADMIN_BACKOFF_MAX_MS);
+    CHECK_EQ(h->pf[gn].addrs, 1);
+    /* failures of two users, then a good login of one of them: not cleared either */
+    t += 200000;
+    hconn m = conn_of(h, "192.0.2.20", t);
+    request(h, &m, bad, t, st, sizeof st);
+    request(h, &m, obad, t + 300, st, sizeof st);
+    CHECK_STR(request(h, &m, ogood, t + 1000, st, sizeof st), "HTTP/1.0 200 OK");
+    CHECK_EQ(h->cl[m.client].fails, 2);
+    /* only failures of ops: its own good login clears them */
+    hconn o = conn_of(h, "192.0.2.30", t + 1001);
+    request(h, &o, obad, t + 1001, st, sizeof st);
+    CHECK_STR(request(h, &o, ogood, t + 1300, st, sizeof st), "HTTP/1.0 200 OK");
+    CHECK_EQ(h->cl[o.client].fails, 0);
+    for (int i = 0; i < ADMIN_CACHE_N; i++)
+        body_release(h->cache[i].body);
+    free(h);
+    live_shutdown();
+}
+
 static int listener(struct sockaddr_in *a)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -578,6 +673,17 @@ static int dial(const struct sockaddr_in *a)
     return fd;
 }
 
+/* dial, and the connection queued on the listener lfd once this returns: OpenBSD completes the loopback handshake
+ * before connect(2) returns but may queue the connection on the listener a moment later, so that an accept at once
+ * finds nothing; for a test that accepts itself */
+static int dial_queued(const struct sockaddr_in *a, int lfd)
+{
+    int fd = dial(a);
+    struct pollfd p = { lfd, POLLIN, 0 };
+    CHECK(poll(&p, 1, 2000) == 1);
+    return fd;
+}
+
 static void accepts(void)
 {
     /* proves: F-ADMIN-LIMITS */
@@ -588,11 +694,11 @@ static void accepts(void)
     struct sockaddr_storage lo = addr("127.0.0.1");
     client_ent *e = &h->cl[client_find(h, &lo, 5000)];
     e->blocked_until = 5000;                        /* the backoff ends now: accepted */
-    int fd = dial(&a);
+    int fd = dial_queued(&a, g_tcp);
     hconn_accept(h, 5000);
     CHECK(h->n == 1 && e->conns == 1);
     e->blocked_until = 5001;                        /* in a backoff: still accepted, the request decides */
-    int fd2 = dial(&a);
+    int fd2 = dial_queued(&a, g_tcp);
     hconn_accept(h, 5000);
     CHECK(h->n == 2 && e->conns == 2);
     close(fd2);
@@ -632,6 +738,8 @@ static void io(void)
     /* sending: a full socket buffer (EAGAIN) keeps the connection, a peer that is gone ends it */
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp) == 0);
     c = (hconn){ .fd = sp[0] };
+    int sndbuf = 65536;                             /* net.core.wmem_default may be 1 MiB or more */
+    CHECK(setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf) == 0);
     sbuf_init(&c.out, (size_t)8 << 20);
     for (int i = 0; i < 1 << 16; i++)
         sbuf_add(&c.out, "0123456789abcdef", 16);   /* 1 MiB: more than the socket takes */
@@ -700,6 +808,7 @@ int main(void)
     refusals();
     backoff();
     prefixes();
+    login_clear();
     accepts();
     io();
     thread();

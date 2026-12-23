@@ -51,7 +51,7 @@ titer -m "host www.example.com client 10.0.0.5 time wed 10:00"
 
 `-V, --version`
 
-The version and the features this binary was built with are printed, and titer exits. A configuration that uses a feature the binary was built without is refused with the feature's name.
+The version and the features this binary was built with are printed, and titer exits; a line build: follows with the release revision of its package and the commit the binary was built from, when the build knew them. A configuration that uses a feature the binary was built without is refused with the feature's name.
 
 `--licences, --licenses`
 
@@ -123,7 +123,7 @@ A pattern added with list add is removed; entries of the list's own source are c
 
 `titerctl changes [--json]`
 
-The system changes recorded in titer's journal /var/lib/titer/changes.json (the firewall and forwarding of titer system apply), read from the file without titer (titer system status; titer(8), SYSTEM CHANGES). Build feature firewall.
+The system changes recorded in titer's journal /var/lib/titer-system/changes.json (the firewall and forwarding of titer system apply), read from the file without titer (titer system status; titer(8), SYSTEM CHANGES). Build feature firewall.
 
 `titerctl undo`
 

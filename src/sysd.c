@@ -113,6 +113,8 @@ static bool same_addr(const struct sockaddr_storage *x, const struct sockaddr_st
            !memcmp(&a->sin6_addr, &b->sin6_addr, sizeof a->sin6_addr);
 }
 
+/* An option's value, -1 when it cannot be read. SO_ACCEPTCONN is nonzero for a listening socket (POSIX): 1 on
+ * Linux and FreeBSD, the option's bit (2) on OpenBSD. */
 static int sockopt(int fd, int level, int name)
 {
     int v = -1;
@@ -139,7 +141,7 @@ bool sysd_listens_at(int fd, const void *addr)
 {
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
-    return sockopt(fd, SOL_SOCKET, SO_TYPE) == SOCK_STREAM && sockopt(fd, SOL_SOCKET, SO_ACCEPTCONN) == 1 &&
+    return sockopt(fd, SOL_SOCKET, SO_TYPE) == SOCK_STREAM && sockopt(fd, SOL_SOCKET, SO_ACCEPTCONN) > 0 &&
            getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 && same_addr(&ss, addr);
 }
 
@@ -171,7 +173,7 @@ static bool listen_fds(const config *c, sysd_sock **out, size_t *nout, char *err
     for (int fd = LISTEN_FDS_START; fd < LISTEN_FDS_START + (int)n; fd++) {
         struct sockaddr_storage ss;
         socklen_t sl = sizeof ss;
-        if (sockopt(fd, SOL_SOCKET, SO_TYPE) != SOCK_STREAM || sockopt(fd, SOL_SOCKET, SO_ACCEPTCONN) != 1 ||
+        if (sockopt(fd, SOL_SOCKET, SO_TYPE) != SOCK_STREAM || sockopt(fd, SOL_SOCKET, SO_ACCEPTCONN) <= 0 ||
             getsockname(fd, (struct sockaddr *)&ss, &sl) != 0 ||
             (ss.ss_family != AF_INET && ss.ss_family != AF_INET6)) {
             snprintf(err, errlen, "socket %d from systemd is not a listening TCP socket", fd);

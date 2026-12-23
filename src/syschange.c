@@ -20,8 +20,12 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
+#ifdef __linux__
 #include <sys/random.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -30,27 +34,59 @@
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#ifdef __linux__
 #include <linux/fib_rules.h>
 #include <linux/inet_diag.h>
 #include <linux/netfilter/nf_conntrack_common.h>
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
 #include <linux/netlink.h>
+/* NLMSG_OK with a signed length: a length NLMSG_NEXT took below zero (NLMSG_ALIGN past the last message) ends the walk
+ * instead of reading as a huge unsigned value */
+#define NL_OK(h, len) ((len) >= (int)sizeof(struct nlmsghdr) && NLMSG_OK((h), (unsigned)(len)))
 #include <linux/rtnetlink.h>
 #include <linux/sock_diag.h>
+#else                                       /* FreeBSD and OpenBSD: the pf anchor titer, sysctl(3) */
+#if !defined(__FreeBSD__) && !defined(__OpenBSD__)
+#error "build feature firewall: the system layer is Linux's, FreeBSD's or OpenBSD's, not yet this system's"
+#endif
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <net/pfvar.h>
+#ifdef __FreeBSD__
+#include <netlink/netlink.h>
+#include <netlink/netlink_generic.h>
+#include <netlink/netlink_snl.h>
+#include <netlink/netlink_snl_generic.h>
+#include <netpfil/pf/pf_nl.h>
+#include <sys/endian.h>
+#include <sys/procctl.h>
+#else
+#include <sys/ioctl.h>
+#include <endian.h>
+#endif
+#include <sys/sysctl.h>
+#endif
 
+#include "titer.h"
 #include "config.h"
 #include "feature.h"
 #include "json.h"
 #include "log.h"
 #include "sbuf.h"
 #include "syschange.h"
+#include "capsicum.h"
 
-#define DEFAULT_CONFIG "/etc/titer/titer.conf"
+#define DEFAULT_CONFIG TITER_CONF_DEFAULT
+#define IPFW_SET "30"                  /* FreeBSD, keep_client_ip: titer's ipfw rules (ipfw_text) */
+#define IPFW_NAME "50-59 of set " IPFW_SET
+#define IPFW_PORT "1023"               /* the loopback port the answers are sent to: titer's sockets alone take them */
 #define NFT_WAIT_MS 30000           /* a tool run as root (nft -f): at most this long each */
 
-enum { K_NFT = 1, K_RULE, K_ROUTE, K_SYSCTL, K_MODULE, K_LAST = K_MODULE };
-static const char *const KIND[] = { "", "nft-table", "ip-rule", "ip-route", "sysctl", "kernel-module" };
+enum { K_NFT = 1, K_RULE, K_ROUTE, K_SYSCTL, K_MODULE, K_PF, K_IPFW, K_LAST = K_IPFW };
+static const char *const KIND[] = { "", "nft-table", "ip-rule", "ip-route", "sysctl", "kernel-module", "pf-anchor",
+                                    "ipfw-rules" };
 enum { O_TITER = 0, O_N };
 static const char *const OWNER[O_N] = { "titer" };
 /* the kernel module titer loads (firewall_forward deny: its drops reach titer through NFLOG), the file that loads it at
@@ -60,8 +96,16 @@ static const char *const OWNER[O_N] = { "titer" };
 #define FW_MODULE_FILE "titer.conf"
 #define FW_MODULE_TEXT "# titer: firewall_forward deny hands its drops to titer through NFLOG (titer system apply)\n" \
                        FW_MODULE "\n"
+#ifdef __linux__
 /* the sysctl keys titer changes (forwarding); nothing else is read or written under /proc/sys */
 static const char *const SYSCTL[] = { "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding" };
+#else
+/* the sysctl(3) keys titer changes (forwarding, as gateway_enable and ipv6_gateway_enable of rc.conf set them at
+ * boot); nothing else is written */
+static const char *const SYSCTL[] = { "net.inet.ip.forwarding", "net.inet6.ip6.forwarding" };
+/* the pf anchor titer loads its rules into (PF_ANCHOR, syschange.h): the one titer writes; pf.conf calls it (anchor
+ * "titer"), titer never edits pf.conf; pflog0 carries the drops of firewall_forward deny to titer (src/fwlog.c) */
+#endif
 
 typedef struct {
     uint8_t  kind, owner, family;   /* family: 4 or 6 (ip-rule, ip-route) */
@@ -96,6 +140,69 @@ static const char *journal_path(void)
 }
 
 /* "BOOTID/NETNS": the boot and the network namespace runtime state belongs to; "" when unknown */
+#ifdef __OpenBSD__
+/* OpenBSD: the boot, as a random id titer system keeps in /var/run, which /etc/rc empties at every boot (OpenBSD has
+ * no boot id; kern.boottime moves with a step of the clock, ntpd's at the start among them, and a journal that took
+ * the same boot for another would drop live changes without their undo). Made by root when missing (the first command
+ * of a boot), never by another user (/var/run is root's alone): "" for a command that cannot read or make it, whose
+ * journal then keeps every entry. pf and the forwarding sysctls are the machine's (one pf for every rdomain) */
+#define BOOT_ID_FILE "/var/run/titer-system.boot"
+static void here(char *out, size_t cap)
+{
+    out[0] = '\0';
+    char id[40] = "";
+    for (int tries = 0; tries < 2 && !id[0]; tries++) {
+        int fd = open(BOOT_ID_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            ssize_t k = -1;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022))
+                k = read(fd, id, 32);
+            close(fd);
+            id[k == 32 ? 32 : 0] = '\0';
+            if (strspn(id, "0123456789abcdef") != 32)
+                id[0] = '\0';
+            break;                              /* a file that is not root's id is not replaced: unknown */
+        }
+        if (errno != ENOENT || geteuid() != 0)
+            break;
+        unsigned char r[16];
+        if (getentropy(r, sizeof r) != 0)
+            break;
+        char hex[33];
+        for (size_t i = 0; i < sizeof r; i++)
+            snprintf(hex + 2 * i, sizeof hex - 2 * i, "%02x", r[i]);
+        fd = open(BOOT_ID_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd < 0 && errno != EEXIST)
+            break;
+        if (fd >= 0) {
+            bool ok = write(fd, hex, 32) == 32;
+            close(fd);
+            if (!ok) {
+                unlink(BOOT_ID_FILE);
+                break;
+            }
+        }                                       /* made, or made by a command running at the same time: read */
+    }
+    if (id[0] && cap > 32)
+        snprintf(out, cap, "%s", id);
+}
+#elif !defined(__linux__)
+/* FreeBSD: the boot, as kern.boot_id (16 random bytes drawn at each boot; kern.boottime moves with a step of the
+ * clock, and a journal that took the same boot for another would drop live changes without their undo); pf and the
+ * forwarding sysctls are those of the vnet the command runs in, one journal per file system (a vnet jail has its
+ * own, or TITER_JOURNAL) */
+static void here(char *out, size_t cap)
+{
+    unsigned char id[16];
+    size_t len = sizeof id;
+    out[0] = '\0';
+    if (sysctlbyname("kern.boot_id", id, &len, NULL, 0) != 0 || len != sizeof id || cap < 2 * sizeof id + 1)
+        return;
+    for (size_t i = 0; i < sizeof id; i++)
+        snprintf(out + 2 * i, cap - 2 * i, "%02x", id[i]);
+}
+#else
 static void here(char *out, size_t cap)
 {
     char boot[40] = "";
@@ -113,6 +220,7 @@ static void here(char *out, size_t cap)
     }
     snprintf(out, cap, "%s/%llu", boot, (unsigned long long)st.st_ino);
 }
+#endif
 
 /* ---- the journal: parsed and checked, written atomically ------------------------------------------------------ */
 
@@ -137,6 +245,10 @@ static bool change_valid(const change *c, char *err, size_t errlen)
 {
     if (c->owner >= O_N)
         return fail(err, errlen, "unknown owner");
+#ifndef __linux__
+    if (c->kind == K_NFT || c->kind == K_RULE || c->kind == K_ROUTE || c->kind == K_MODULE)
+        return fail(err, errlen, "%s: a change of Linux, not of this system", KIND[c->kind]);
+#endif
     switch (c->kind) {
     case K_NFT:
         if (strcmp(c->name, "titer"))
@@ -153,6 +265,22 @@ static bool change_valid(const change *c, char *err, size_t errlen)
             strspn(c->before, "0123456789") != strlen(c->before) || strspn(c->value, "0123456789") != strlen(c->value))
             return fail(err, errlen, "sysctl '%s': not a key titer changes, or values that are not numbers", c->name);
         break;
+    case K_PF:
+#ifndef __linux__
+        if (c->owner != O_TITER || strcmp(c->name, PF_ANCHOR))
+            return fail(err, errlen, "pf-anchor '%s': titer writes only the anchor " PF_ANCHOR, c->name);
+        break;
+#else
+        return fail(err, errlen, "pf-anchor: not a change of this system");
+#endif
+    case K_IPFW:
+#ifdef __FreeBSD__
+        if (c->owner != O_TITER || strcmp(c->name, IPFW_NAME))
+            return fail(err, errlen, "ipfw-rules '%s': titer writes only its rules " IPFW_NAME, c->name);
+        break;
+#else
+        return fail(err, errlen, "ipfw-rules: not a change of this system");
+#endif
     case K_MODULE:
         if (c->owner != O_TITER || strcmp(c->name, FW_MODULE) || c->boot[0])
             return fail(err, errlen, "kernel-module '%s': titer loads only " FW_MODULE ", recorded without a boot",
@@ -238,7 +366,7 @@ static bool parse_journal(const char *text, size_t len, journal *j, char *err, s
             return fail(err, errlen, "change %u: time", i + 1);
         const char *nk = c->kind == K_SYSCTL ? "key" : "name";
         if (!str_member(&d, e, nk, c->name, sizeof c->name, c->kind == K_NFT || c->kind == K_SYSCTL ||
-                        c->kind == K_MODULE) ||
+                        c->kind == K_MODULE || c->kind == K_PF || c->kind == K_IPFW) ||
             !str_member(&d, e, "before", c->before, sizeof c->before, false) ||
             !str_member(&d, e, "value", c->value, sizeof c->value, false) ||
             !str_member(&d, e, "boot", c->boot, sizeof c->boot, false) ||
@@ -252,12 +380,123 @@ static bool parse_journal(const char *text, size_t len, journal *j, char *err, s
     return true;
 }
 
+/* the journal's directory made with mode 0711 whatever the umask: the units' UMask=0027 would leave 0710, which the
+ * service's user (not in root's group) cannot enter to read the journal at the start or the accepted copy. Only a
+ * directory made here is changed (EEXIST: left as it is, and checked by journal_dir_ok). */
+static int make_root_dir(const char *dir)
+{
+    if (mkdir(dir, 0711) != 0)
+        return -1;
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int r = fd >= 0 ? fchmod(fd, 0711) : -1;
+    int e = errno;
+    if (fd >= 0)
+        close(fd);
+    errno = e;
+    return r;
+}
+
+/* the journal's directory: root's and written by no one else, else nothing is read or written there (a user that may
+ * write it could take root's journal away, or swap it, between two commands) */
+static bool journal_dir_ok(char *err, size_t errlen)
+{
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s", journal_path());
+    char *sl = strrchr(dir, '/');
+    if (!sl || sl == dir)
+        return true;
+    *sl = '\0';
+    struct stat st;
+    if (lstat(dir, &st) != 0) {
+        if (errno == ENOENT)
+            return true;                        /* made by save or the lock, for root, 0755 */
+        return fail(err, errlen, "%s: %s", dir, strerror(errno));
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022))
+        return fail(err, errlen, "%s: not a directory of root's that only root writes; the journal of titer system is "
+                    "kept there", dir);
+    return true;
+}
+
+#ifdef TITER_CHANGES_LEGACY
+/* The journal of revision 56 and earlier, in the service's state directory, moved to the directory of root's once:
+ * read from the descriptor it was checked on (a regular file of root's, written by no one else, one link) and written
+ * there whole, then taken away; never renamed by name (the service's user may write the old directory). Only for the
+ * default journal (not TITER_JOURNAL) and only by root. Once: the first root command writes the marker
+ * TITER_CHANGES_MOVED in the directory of root's, moved or not, and the old path is never read after it, so a copy
+ * the service's user kept of an old journal (another name of the file) cannot come back as root's journal later,
+ * when an undo has taken the new one away. */
+static void journal_migrate(void)
+{
+    if (geteuid() != 0 || strcmp(journal_path(), TITER_CHANGES_FILE))
+        return;
+    struct stat st;
+    if (lstat(TITER_CHANGES_MOVED, &st) == 0 || errno != ENOENT)
+        return;                                 /* done before, or a path not a marker: left alone */
+    char dir[256], tmp[300], e[160];
+    snprintf(dir, sizeof dir, "%s", TITER_CHANGES_FILE);
+    *strrchr(dir, '/') = '\0';
+    if ((make_root_dir(dir) != 0 && errno != EEXIST) || !journal_dir_ok(e, sizeof e))
+        return;                                 /* the command itself refuses the directory and says why */
+    char *buf = NULL;
+    ssize_t n = -1;
+    bool move = lstat(TITER_CHANGES_FILE, &st) != 0 && errno == ENOENT;
+    int fd = move ? open(TITER_CHANGES_LEGACY, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1;
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022) && st.st_nlink == 1 &&
+            st.st_size <= (off_t)SYS_JOURNAL_MAX && (buf = malloc((size_t)st.st_size + 1)))
+            n = read(fd, buf, (size_t)st.st_size + 1);
+        close(fd);
+        if (n < 0 || n != st.st_size) {
+            fprintf(stderr, "titer system: %s not moved to %s: not a regular file of root's that no one else may "
+                    "write, with one link, of at most %u bytes (not trusted as titer's journal; the changes it names "
+                    "are not taken back)\n", TITER_CHANGES_LEGACY, TITER_CHANGES_FILE, SYS_JOURNAL_MAX);
+            free(buf);
+            buf = NULL;
+        }
+    } else if (move && errno != ENOENT) {
+        fprintf(stderr, "titer system: %s not moved to %s: %s\n", TITER_CHANGES_LEGACY, TITER_CHANGES_FILE,
+                strerror(errno));
+    }
+    if (buf) {
+        snprintf(tmp, sizeof tmp, "%s.new", TITER_CHANGES_FILE);
+        unlink(tmp);
+        int o = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        /* 0644 as every write of the journal: open() applies the umask of the unit (UMask=0027 made it 0640, which
+         * the service's own user cannot read), fchmod does not */
+        bool ok = o >= 0 && fchmod(o, 0644) == 0 && write(o, buf, (size_t)n) == n && fsync(o) == 0;
+        if (o >= 0)
+            ok = close(o) == 0 && ok;
+        free(buf);
+        if (!ok || rename(tmp, TITER_CHANGES_FILE) != 0) {
+            unlink(tmp);
+            return;                             /* no marker: the next command tries again */
+        }
+        unlink(TITER_CHANGES_LEGACY);
+        fprintf(stderr, "titer system: the journal moved from %s to %s (a directory of root's alone)\n",
+                TITER_CHANGES_LEGACY, TITER_CHANGES_FILE);
+    }
+    int m = open(TITER_CHANGES_MOVED, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (m >= 0) {
+        (void)fchmod(m, 0644);
+        close(m);
+    }
+}
+#else
+static void journal_migrate(void) {}
+#endif
+
 /* the journal file: missing = empty; anything but a regular file of root's (this process's uid) not writable by
  * others, at most SYS_JOURNAL_MAX bytes, is refused */
 static bool load(journal *j, bool check_owner, char *err, size_t errlen)
 {
     const char *p = journal_path();
     memset(j, 0, sizeof *j);
+    if (check_owner) {
+        journal_migrate();
+        if (!journal_dir_ok(err, errlen))
+            return false;
+    }
     int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT)
@@ -323,7 +562,7 @@ static bool save(const journal *j, char *err, size_t errlen)
             sbuf_printf(&b, ", \"mark\": %u", c->mark);
         if (c->kind == K_RULE || c->kind == K_ROUTE)
             sbuf_printf(&b, ", \"table\": %u", c->table);
-        if (c->kind == K_NFT || c->kind == K_MODULE)
+        if (c->kind == K_NFT || c->kind == K_MODULE || c->kind == K_PF || c->kind == K_IPFW)
             put_str(&b, "name", c->name);
         if (c->kind == K_SYSCTL) {
             put_str(&b, "key", c->name);
@@ -341,16 +580,20 @@ static bool save(const journal *j, char *err, size_t errlen)
         sbuf_free(&b);
         return fail(err, errlen, "%s: the journal would be longer than %u bytes", p, SYS_JOURNAL_MAX);
     }
-    /* the directory: made for root when missing (OpenWrt: /var/lib is in memory) */
+    /* the directory: made for root when missing (OpenWrt: /var/lib is in memory), 0711 as for the accepted plans */
     char dir[256];
     snprintf(dir, sizeof dir, "%s", p);
     char *sl = strrchr(dir, '/');
     if (sl && sl != dir) {
         *sl = '\0';
-        if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        if (make_root_dir(dir) != 0 && errno != EEXIST) {
             sbuf_free(&b);
             return fail(err, errlen, "%s: %s", dir, strerror(errno));
         }
+    }
+    if (!journal_dir_ok(err, errlen)) {
+        sbuf_free(&b);
+        return false;
     }
     char tmp[256];
     snprintf(tmp, sizeof tmp, "%s.new", p);
@@ -403,14 +646,23 @@ static int lock_journal(char *err, size_t errlen)
     char *sl = strrchr(dir, '/');
     if (sl && sl != dir) {
         *sl = '\0';
-        if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        if (make_root_dir(dir) != 0 && errno != EEXIST) {
             fail(err, errlen, "%s: %s", dir, strerror(errno));
             return -1;
         }
     }
+    journal_migrate();
+    if (!journal_dir_ok(err, errlen))
+        return -1;
     int fd = open(lp, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (fd < 0) {
         fail(err, errlen, "%s: %s", lp, strerror(errno));
+        return -1;
+    }
+    struct stat lst;
+    if (fstat(fd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_uid != 0 || lst.st_nlink != 1) {
+        close(fd);
+        fail(err, errlen, "%s: not a regular file of root's with one link: refused (it is not titer's lock)", lp);
         return -1;
     }
     for (int i = 0; i < 300; i++) {
@@ -429,9 +681,14 @@ static int lock_journal(char *err, size_t errlen)
 /* ---- the primitives -------------------------------------------------------------------------------------------- */
 
 /* runs PROG (looked up in the system's directories only) with args and input on stdin; its output (stderr and
- * stdout, at most outcap-1 bytes) into out; the exit status, -1 when it could not run or took too long */
-static int run(const char *prog, const char *const *args, const char *input, char *out, size_t outcap)
+ * stdout, at most outcap-1 bytes) into out; the exit status, -1 when it could not run or took too long. Output beyond
+ * outcap-1 bytes is read and dropped: *cut (when given) tells whether any was, so that a caller deciding from the
+ * output never takes a missing line for an absent one */
+static int run_x(const char *prog, const char *const *args, const char *input, char *out, size_t outcap, bool lines,
+                 bool *cut)
 {
+    if (cut)
+        *cut = false;
     static const char *const dirs[] = { "/usr/sbin", "/sbin", "/usr/bin", "/bin" };
     char path[64] = "";
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0] && !path[0]; i++) {
@@ -444,11 +701,7 @@ static int run(const char *prog, const char *const *args, const char *input, cha
         snprintf(out, outcap, "%s: not found in /usr/sbin, /sbin, /usr/bin or /bin", prog);
         return -1;
     }
-    size_t inlen = input ? strlen(input) : 0;
-    if (inlen > 60000) {
-        snprintf(out, outcap, "%s: input too long", prog);
-        return -1;
-    }
+    size_t inlen = input ? strlen(input) : 0;     /* any length: written as the program reads it (below) */
     int in[2], o[2];
     if (pipe2(in, O_CLOEXEC) != 0)
         return -1;
@@ -478,10 +731,17 @@ static int run(const char *prog, const char *const *args, const char *input, cha
     }
     close(in[0]);
     close(o[1]);
-    if (inlen && write(in[1], input, inlen) != (ssize_t)inlen) {
-        /* the program ended early: its output says why */
+    /* the input is written as the program takes it, its output read meanwhile, in one deadline: a text larger than
+     * a pipe's buffer (a pf table of every address of a machine with thousands) neither blocks nor is refused. A
+     * program that ends before reading all of it says why in its output (EPIPE, SIGPIPE ignored meanwhile) */
+    struct sigaction ign = { .sa_handler = SIG_IGN }, old_pipe;
+    sigemptyset(&ign.sa_mask);
+    sigaction(SIGPIPE, &ign, &old_pipe);
+    size_t sent = 0;
+    if (!inlen || fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK) != 0) {
+        close(in[1]);
+        in[1] = -1;
     }
-    close(in[1]);
     size_t got = 0;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -494,25 +754,43 @@ static int run(const char *prog, const char *const *args, const char *input, cha
             late = true;
             break;
         }
-        struct pollfd pf = { .fd = o[0], .events = POLLIN };
-        int r = poll(&pf, 1, (int)left);
+        struct pollfd pf[2] = { { .fd = o[0], .events = POLLIN }, { .fd = in[1], .events = POLLOUT } };
+        int r = poll(pf, in[1] >= 0 ? 2 : 1, (int)left);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0) {
             late = r == 0;
             break;
         }
+        if (in[1] >= 0 && pf[1].revents) {
+            bool can = (pf[1].revents & POLLOUT) != 0;
+            ssize_t w = can ? write(in[1], input + sent, inlen - sent) : -1;
+            if (w > 0)
+                sent += (size_t)w;
+            if (sent == inlen || !can || (w < 0 && errno != EAGAIN && errno != EINTR)) {
+                close(in[1]);                   /* all of it, or the program stopped reading */
+                in[1] = -1;
+            }
+        }
+        if (!pf[0].revents)
+            continue;
         char buf[1024];
         ssize_t k = read(o[0], buf, sizeof buf);
         if (k < 0 && errno == EINTR)
             continue;
         if (k <= 0)
             break;
-        for (ssize_t i = 0; i < k && got + 1 < outcap; i++)
+        ssize_t i = 0;
+        for (; i < k && got + 1 < outcap; i++)
             out[got++] = buf[i];
         out[got] = '\0';
+        if (i < k && cut)
+            *cut = true;
     }
     close(o[0]);
+    if (in[1] >= 0)
+        close(in[1]);
+    sigaction(SIGPIPE, &old_pipe, NULL);
     if (late)
         kill(pid, SIGKILL);
     int st;
@@ -520,7 +798,7 @@ static int run(const char *prog, const char *const *args, const char *input, cha
         ;
     while (got && (out[got - 1] == '\n' || out[got - 1] == ' '))
         out[--got] = '\0';
-    for (size_t i = 0; i < got; i++)                /* one line for the messages */
+    for (size_t i = 0; i < got && !lines; i++)     /* one line for the messages */
         if (out[i] == '\n' || (unsigned char)out[i] < 0x20)
             out[i] = ' ';
     if (late) {
@@ -530,6 +808,207 @@ static int run(const char *prog, const char *const *args, const char *input, cha
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+/* the program's output as one line, for the messages: a caller that decides from the output uses run_x with cut */
+static int run(const char *prog, const char *const *args, const char *input, char *out, size_t outcap)
+{
+    return run_x(prog, args, input, out, outcap, false, NULL);
+}
+
+#if !defined(__linux__) || defined(TITER_PF_TEXT)
+/* whether pf's main ruleset calls the anchor: out is pfctl -s rules made one line by run (each rule after a space),
+ * holding anchor "ANCHOR" as a word of its own (the loaded line anchor "titer", with or without its options) */
+static bool pf_calls_anchor(const char *out)
+{
+    static const char call[] = "anchor \"" PF_ANCHOR "\"";
+    for (const char *q = out; (q = strstr(q, call)) != NULL; q += sizeof call - 1)
+        if ((q == out || q[-1] == ' ') && (q[sizeof call - 1] == ' ' || q[sizeof call - 1] == '\0'))
+            return true;
+    return false;
+}
+#endif
+
+#ifndef __linux__
+/* the anchor's rules from stdin: checked first (pfctl -n), then loaded, which replaces the anchor's rules and tables
+ * at once */
+static bool pf_load(const char *rules, char *err, size_t errlen)
+{
+    static const char *const check[] = { "-n", "-a", PF_ANCHOR, "-f", "-", NULL };
+    static const char *const load[] = { "-a", PF_ANCHOR, "-f", "-", NULL };
+    char out[2048];
+    if (run("pfctl", check, rules, out, sizeof out) != 0)
+        return fail(err, errlen, "pfctl -n -a " PF_ANCHOR " -f -: %s", out[0] ? out : "failed");
+    if (run("pfctl", load, rules, out, sizeof out) != 0)
+        return fail(err, errlen, "pfctl -a " PF_ANCHOR " -f -: %s", out[0] ? out : "failed");
+    return true;
+}
+
+/* the anchor emptied: its rules and its tables. Never its states: a connection redirected to titer keeps its state
+ * until it ends, and pfctl -F all or -F states would end every connection of this machine (SSH among them) */
+static bool pf_flush(char *err, size_t errlen)
+{
+    static const char *const rules[] = { "-a", PF_ANCHOR, "-F", "rules", NULL };
+    static const char *const tables[] = { "-a", PF_ANCHOR, "-F", "Tables", NULL };
+    char out[1024];
+    if (run("pfctl", rules, NULL, out, sizeof out) != 0)
+        return fail(err, errlen, "pfctl -a " PF_ANCHOR " -F rules: %s", out[0] ? out : "failed");
+    if (run("pfctl", tables, NULL, out, sizeof out) != 0)
+        return fail(err, errlen, "pfctl -a " PF_ANCHOR " -F Tables: %s", out[0] ? out : "failed");
+    return true;
+}
+
+#ifdef __OpenBSD__
+#define PF_ENABLE_HINT "pfctl -e; pf=YES in rc.conf.local, the default"
+#define PF_RELOAD_HINT "pfctl -f /etc/pf.conf"
+#define PFLOG_HINT "ifconfig pflog0 create; rcctl enable pflogd"
+#else
+#define PF_ENABLE_HINT "sysrc pf_enable=YES; service pf start"
+#define PF_RELOAD_HINT "service pf reload"
+#define PFLOG_HINT "sysrc pflog_enable=YES; service pflog start"
+#endif
+
+/* pf enabled, and its main ruleset calls the anchor (the line anchor "titer" of pf.conf, loaded): titer loads only its
+ * own anchor and never edits pf.conf; without the call the anchor's rules would be loaded and never evaluated */
+static bool pf_ready(char *err, size_t errlen)
+{
+    static const char *const info[] = { "-s", "info", NULL };
+    static const char *const rules[] = { "-s", "rules", NULL };
+    static char out[1 << 18];
+    if (run("pfctl", info, NULL, out, sizeof out) != 0)
+        return fail(err, errlen, "pfctl -s info: %s", out[0] ? out : "failed");
+    if (strncmp(out, "Status: Enabled", 15) != 0)
+        return fail(err, errlen, "pf is not enabled: firewall yes loads its rules into pf (" PF_ENABLE_HINT "; "
+                    "/etc/pf.conf with the line anchor \"" PF_ANCHOR "\")");
+    bool cut;
+    if (run_x("pfctl", rules, NULL, out, sizeof out, false, &cut) != 0)
+        return fail(err, errlen, "pfctl -s rules: %s", out[0] ? out : "failed");
+    if (pf_calls_anchor(out))
+        return true;
+    if (cut)
+        return fail(err, errlen, "pfctl -s rules printed more than %zu KiB and the call of the anchor " PF_ANCHOR " is "
+                    "not in that part: whether pf's rules call it is not known, nothing loaded", sizeof out >> 10);
+    return fail(err, errlen, "pf's rules do not call the anchor " PF_ANCHOR ": add the line\n    anchor \"" PF_ANCHOR "\"\n"
+                "to /etc/pf.conf, before the rules that pass or block the traffic of firewall_interfaces, and load it "
+                "(" PF_RELOAD_HINT "); titer never edits pf.conf");
+}
+#ifdef __FreeBSD__
+/* keep_client_ip: titer's connections leave from a client's address (IP_BINDANY), and pf has no divert-reply, so
+ * the servers' answers to that address would be forwarded to the client. ipfw beside pf takes them to titer: an
+ * outgoing packet of this machine whose source is not one of its addresses (only root's IP_BINDANY sockets send such;
+ * a forwarded packet came in on an interface and is left out) records a state; an incoming packet of such a state is
+ * sent to the local stack (fwd to the loopback address), which delivers it to the socket bound to the client's
+ * address. ipfw's fwd through a state applies only in the state's own direction, so the state's action is a skipto
+ * to a rule of its own for the incoming packets. Rules 50-59 of set 30, titer's alone; every other packet leaves
+ * them at rule 52 or after rule 59 and meets the system's own rules as before.
+ * Only titer's sockets record a state: they carry SO_USER_COOKIE (sockarg), so the answers of a connection pf
+ * redirected (whose source pf rewrites on the way out, before or after ipfw) record none. The fwd names a port
+ * (IPFW_PORT): the kernel delivers to the socket of the packet's own addresses and ports first and else looks for a
+ * listener on the fwd's address and port, never on the packet's port, so a packet that rides a state (a client
+ * sending to the server from titer's source port, a server's late answer after titer's socket closed) reaches no
+ * other local service. */
+enum { IPFW_TCP4 = 1, IPFW_TCP6 = 2, IPFW_UDP4 = 4, IPFW_UDP6 = 8 };
+
+static void ipfw_text(sbuf *b, unsigned keep)
+{
+    static const struct { unsigned bit; const char *proto, *me, *ipv; int to; } st[] = {
+        { IPFW_TCP4, "tcp", "me", "ip4", 58 }, { IPFW_TCP6, "tcp", "me6", "ip6", 59 },
+        { IPFW_UDP4, "udp", "me", "ip4", 58 }, { IPFW_UDP6, "udp", "me6", "ip6", 59 },
+    };
+    sbuf_printf(b, "add 50 set " IPFW_SET " skipto 53 ip from any to any out\n"
+                   "add 51 set " IPFW_SET " check-state :titer\n"
+                   "add 52 set " IPFW_SET " skipto 60 ip from any to any\n");
+    for (unsigned i = 0; i < sizeof st / sizeof st[0]; i++)
+        if (keep & st[i].bit)
+            sbuf_printf(b, "add %u set " IPFW_SET " skipto %d %s from not %s to any %s out not recv * sockarg "
+                        "record-state :titer defer-action\n", 53 + i, st[i].to, st[i].proto, st[i].me, st[i].ipv);
+    if (keep & (IPFW_TCP4 | IPFW_UDP4))
+        sbuf_printf(b, "add 58 set " IPFW_SET " fwd 127.0.0.1," IPFW_PORT " ip4 from any to any in\n");
+    if (keep & (IPFW_TCP6 | IPFW_UDP6))
+        sbuf_printf(b, "add 59 set " IPFW_SET " fwd ::1," IPFW_PORT " ip6 from any to any in\n");
+}
+
+static bool ipfw_loaded(void)
+{
+    int v = 0;
+    size_t len = sizeof v;
+    return sysctlbyname("net.inet.ip.fw.enable", &v, &len, NULL, 0) == 0;
+}
+
+/* the rules of 50-59 that are not titer's (another set): their numbers, at most one line; 0 when none, -1 when
+ * ipfw could not be read (nums: the reason) */
+static int ipfw_foreign(char *nums, size_t cap)
+{
+    static const char *const args[] = { "-S", "list", "50-59", NULL };
+    static char out[1 << 14];
+    int n = 0;
+    nums[0] = '\0';
+    bool cut;
+    if (run_x("ipfw", args, NULL, out, sizeof out, false, &cut) != 0) {
+        if (strstr(out, "no rules in range 50-59"))
+            return 0;
+        snprintf(nums, cap, "%s", out[0] ? out : "failed");
+        return -1;
+    }
+    if (cut) {                                  /* rules past the part read would go unseen */
+        snprintf(nums, cap, "printed more than %zu KiB: not read whole", sizeof out >> 10);
+        return -1;
+    }
+    for (char *q = out; (q = strstr(q, " set ")) != NULL; q += 5) {
+        /* each rule: NNNNN set S ... (run() made the lines one) */
+        if (q - out < 5 || strspn(q - 5, "0123456789") != 5 || (q - out > 5 && q[-6] != ' '))
+            continue;
+        if (!strncmp(q + 5, IPFW_SET " ", sizeof IPFW_SET))
+            continue;
+        size_t l = strlen(nums);
+        snprintf(nums + l, cap - l, "%s%.5s", n ? ", " : "", q - 5);
+        n++;
+    }
+    return n;
+}
+
+static bool ipfw_ready(char *err, size_t errlen)
+{
+    if (!ipfw_loaded())
+        return fail(err, errlen, "ipfw is not loaded: keep_client_ip takes the servers' answers to titer with ipfw "
+                    "beside pf (kenv net.inet.ip.fw.default_to_accept=1; kldload ipfw; at boot ipfw_load=\"YES\" and "
+                    "net.inet.ip.fw.default_to_accept=1 in /boot/loader.conf)");
+    char nums[128];
+    int nf = ipfw_foreign(nums, sizeof nums);
+    if (nf < 0)
+        return fail(err, errlen, "ipfw -S list 50-59: %s", nums);
+    if (nf)
+        return fail(err, errlen, "ipfw rules %s are not titer's (another set than " IPFW_SET "): titer's rules for "
+                    "keep_client_ip are " IPFW_NAME, nums);
+    return true;
+}
+
+/* titer's rules replaced: 50-59 of set 30 deleted (never another rule of set 30), the new ones added, in one run of
+ * ipfw */
+static bool ipfw_load(unsigned keep, char *err, size_t errlen)
+{
+    static const char *const args[] = { "-q", "/dev/stdin", NULL };
+    sbuf b;
+    sbuf_init(&b, 4096);
+    sbuf_printf(&b, "set " IPFW_SET " delete 50-59\n");
+    ipfw_text(&b, keep);
+    char out[1024];
+    bool ok = !b.failed && run("ipfw", args, b.p, out, sizeof out) == 0;
+    sbuf_free(&b);
+    return ok || fail(err, errlen, "ipfw -q /dev/stdin: %s", out[0] ? out : "failed");
+}
+
+/* titer's rules gone, 50-59 of set 30 (also when ipfw is no longer loaded: nothing is left of them then) */
+static bool ipfw_flush(char *err, size_t errlen)
+{
+    static const char *const args[] = { "-q", "set", IPFW_SET, "delete", "50-59", NULL };
+    char out[1024];
+    if (!ipfw_loaded())
+        return true;
+    if (run("ipfw", args, NULL, out, sizeof out) != 0)
+        return fail(err, errlen, "ipfw -q set " IPFW_SET " delete 50-59: %s", out[0] ? out : "failed");
+    return true;
+}
+#endif
+#else
 static bool nft(const char *ruleset, char *err, size_t errlen)
 {
     static const char *const args[] = { "-f", "-", NULL };
@@ -572,7 +1051,7 @@ static int nl_request(void *msg, size_t len)
             close(fd);
             return -e;
         }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)k); h = NLMSG_NEXT(h, k))
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NL_OK(h, k); h = NLMSG_NEXT(h, k))
             if (h->nlmsg_type == NLMSG_ERROR) {
                 int e = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
                 close(fd);
@@ -659,7 +1138,7 @@ static int nl_count(int family, uint32_t table, uint32_t mark)
             close(fd);
             return -e;
         }
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)k); h = NLMSG_NEXT(h, k)) {
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NL_OK(h, k); h = NLMSG_NEXT(h, k)) {
             if (h->nlmsg_type == NLMSG_DONE) {
                 close(fd);
                 return count;
@@ -687,6 +1166,64 @@ static int nl_count(int family, uint32_t table, uint32_t mark)
     }
 }
 
+#endif
+
+#ifndef __linux__
+#ifdef __OpenBSD__
+/* OpenBSD has no sysctlbyname: the MIB of each key of SYSCTL */
+static int sysctlbyname(const char *key, void *old, size_t *oldlen, void *nv, size_t newlen)
+{
+    int mib4[] = { CTL_NET, PF_INET, IPPROTO_IP, IPCTL_FORWARDING };
+    int mib6[] = { CTL_NET, PF_INET6, IPPROTO_IPV6, IPV6CTL_FORWARDING };
+    bool six = !strcmp(key, SYSCTL[1]);
+    if (!six && strcmp(key, SYSCTL[0])) {
+        errno = ENOENT;
+        return -1;
+    }
+    return sysctl(six ? mib6 : mib4, 4, old, oldlen, nv, newlen);
+}
+#endif
+/* sysctl(3) by name: the integer forwarding keys of SYSCTL alone */
+static bool sysctl_read(const char *key, char *val, size_t cap, char *err, size_t errlen)
+{
+    if (!sysctl_known(key))
+        return fail(err, errlen, "sysctl %s: not a key titer changes", key);
+    int v;
+    size_t len = sizeof v;
+    if (sysctlbyname(key, &v, &len, NULL, 0) != 0)
+        return fail(err, errlen, "sysctl %s: %s", key, strerror(errno));
+    if (len != sizeof v || v < 0)
+        return fail(err, errlen, "sysctl %s: not a number", key);
+    snprintf(val, cap, "%d", v);
+    return true;
+}
+
+static bool sysctl_write(const char *key, const char *val, char *err, size_t errlen)
+{
+    if (!sysctl_known(key))
+        return fail(err, errlen, "sysctl %s: not a key titer changes", key);
+    char *end;
+    long l = strtol(val, &end, 10);
+    if (*end || l < 0 || l > 1)
+        return fail(err, errlen, "sysctl %s=%s: not 0 or 1", key, val);
+    int v = (int)l;
+    if (sysctlbyname(key, NULL, NULL, &v, sizeof v) != 0)
+        return fail(err, errlen, "sysctl %s=%s: %s", key, val, strerror(errno));
+    char now[24];
+    if (!sysctl_read(key, now, sizeof now, err, errlen))
+        return false;
+    if (strcmp(now, val) != 0)
+        return fail(err, errlen, "sysctl %s=%s: the key holds %s after the write", key, val, now);
+    return true;
+}
+
+/* a key this kernel does not have (no INET6): nothing to take back */
+static bool sysctl_absent(const char *key)
+{
+    size_t len = 0;
+    return sysctlbyname(key, NULL, &len, NULL, 0) != 0 && errno == ENOENT;
+}
+#else
 static bool sysctl_path(const char *key, char *path, size_t cap)
 {
     if (!sysctl_known(key))
@@ -744,8 +1281,16 @@ static bool sysctl_write(const char *key, const char *val, char *err, size_t err
     return true;
 }
 
+static bool sysctl_absent(const char *key)
+{
+    char path[96];
+    return sysctl_path(key, path, sizeof path) && access(path, F_OK) != 0 && errno == ENOENT;
+}
+#endif
+
 /* ---- one change: made, and taken back -------------------------------------------------------------------------- */
 
+#ifdef __linux__
 static const char *fam_any(int family) { return family == 6 ? "::/0" : "0.0.0.0/0"; }
 
 /* the directory of systemd-modules-load's files */
@@ -798,16 +1343,23 @@ static void module_load(void)
         fprintf(stderr, "titer system apply: warning: %s: %s (" FW_MODULE " is loaded at each start of titer all "
                 "the same)\n", path, strerror(errno));
 }
+#endif
 
 static void describe(const change *c, char *out, size_t cap)
 {
     switch (c->kind) {
+#ifdef __linux__
     case K_NFT: snprintf(out, cap, "nftables table inet %s", c->name); break;
     case K_RULE: snprintf(out, cap, "policy rule IPv%u fwmark 0x%x lookup %u", c->family, c->mark, c->table); break;
     case K_ROUTE: snprintf(out, cap, "route IPv%u local %s dev lo table %u", c->family, fam_any(c->family), c->table); break;
     case K_SYSCTL: snprintf(out, cap, "sysctl %s %s -> %s", c->name, c->before, c->value); break;
     case K_MODULE: snprintf(out, cap, "kernel module %s, loaded at boot by %s/" FW_MODULE_FILE, c->name,
                             modules_dir()); break;
+#else
+    case K_PF: snprintf(out, cap, "pf anchor %s", c->name); break;
+    case K_IPFW: snprintf(out, cap, "ipfw rules %s (keep_client_ip: the servers' answers to titer)", c->name); break;
+    case K_SYSCTL: snprintf(out, cap, "sysctl %s %s -> %s", c->name, c->before, c->value); break;
+#endif
     default: snprintf(out, cap, "?"); break;
     }
 }
@@ -818,6 +1370,18 @@ static bool undo_one(const change *c, char *err, size_t errlen)
     int rc;
     char why[256];
     switch (c->kind) {
+#ifndef __linux__
+    case K_PF:
+        (void)rc;
+        (void)why;
+        return pf_flush(err, errlen);
+#ifdef __FreeBSD__
+    case K_IPFW:
+        (void)rc;
+        (void)why;
+        return ipfw_flush(err, errlen);
+#endif
+#else
     case K_NFT:
         return nft_drop(c->name, err, errlen);
     case K_RULE:
@@ -834,9 +1398,10 @@ static bool undo_one(const change *c, char *err, size_t errlen)
         if (rc && rc != -ESRCH && rc != -ENOENT && rc != -EAFNOSUPPORT)
             return fail(err, errlen, "ip route del local %s table %u: %s", fam_any(c->family), c->table, strerror(-rc));
         return true;
+#endif
     case K_SYSCTL: {
-        char now[24], path[96];
-        if (sysctl_path(c->name, path, sizeof path) && access(path, F_OK) != 0 && errno == ENOENT)
+        char now[24];
+        if (sysctl_absent(c->name))
             return true;                        /* no IPv6 in this kernel (any more): nothing to take back */
         if (!sysctl_read(c->name, now, sizeof now, why, sizeof why))
             return fail(err, errlen, "%s", why);
@@ -845,6 +1410,7 @@ static bool undo_one(const change *c, char *err, size_t errlen)
             return true;
         return sysctl_write(c->name, c->before, err, errlen);
     }
+#ifdef __linux__
     case K_MODULE: {
         /* the file, while it is titer's text; the module stays loaded (another program may read NFLOG) */
         char path[CFG_PATH_MAX + 32], cur[256];
@@ -856,6 +1422,7 @@ static bool undo_one(const change *c, char *err, size_t errlen)
             return fail(err, errlen, "%s: %s", path, strerror(errno));
         return true;
     }
+#endif
     default:
         return fail(err, errlen, "unknown change");
     }
@@ -919,6 +1486,12 @@ static bool make_plan(const config *c, plan *p, char *err, size_t errlen)
         if ((k == P_TPROXY || k == P_QUIC) && is_loopback(&l->addr))
             return fail(err, errlen, "firewall: the %s listener %s is on a loopback address: TPROXY hands it nothing "
                         "(it takes the LAN's connections in prerouting)", what[k], l->name[0] ? l->name : "");
+#ifndef __linux__
+        if (k == P_LOCAL)
+            return fail(err, errlen, "firewall: the transparent listener %s is on a loopback address, for this "
+                        "machine's own connections: pf redirects what arrives on an interface, not what this machine "
+                        "sends (a listener on a LAN address or on any takes the LAN's)", l->name[0] ? l->name : "");
+#endif
         bool v6only = l->addr.ss_family == AF_INET6 && !l->dual_stack;
         for (int f = 0; f < 2; f++) {
             if ((f == 0 && v6only) || (f == 1 && l->addr.ss_family == AF_INET))
@@ -956,6 +1529,38 @@ bool sys_config_check(const config *c, const char *origin, char *err, size_t err
     if (lan && !c->n_fw_ifaces && !c->fw_any_iface)
         return fail(err, errlen, "%s: firewall yes with a listener for the LAN: firewall_interfaces names the "
                     "interfaces whose connections it takes (or any)", origin);
+#ifndef __linux__
+    /* pf names an interface, or the group of a driver (em: every em interface): a prefix is a driver's name */
+    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+        const char *n = c->fw_ifaces[i];
+        size_t l = strlen(n);
+        if (strpbrk(n, ":@") || (n[l - 1] == '*' && strspn(n, "abcdefghijklmnopqrstuvwxyz") != l - 1))
+            return fail(err, errlen, "%s: firewall_interfaces '%s': pf names an interface (em1, vlan10) or the "
+                        "interfaces of one driver as a prefix of letters (em*: the group em)", origin, n);
+    }
+#endif
+#ifdef __OpenBSD__
+    /* pf's divert-to reaches only a socket bound to the address the rule names (src/config.c
+     * config_divert_warning): a listener on any address would get no connection */
+    for (int k = 0; k < P_N; k++)
+        for (int f = 0; f < 2; f++)
+            if (p.l[k][f] && k != P_LOCAL && is_any(&p.l[k][f]->addr))
+                return fail(err, errlen, "%s: firewall yes with the listener %s on any address: pf's divert-to "
+                            "reaches only a socket bound to the address the rule names; the listener is given an "
+                            "address of this machine (one of the LAN's)", origin,
+                            p.l[k][f]->name[0] ? p.l[k][f]->name : f ? "[::]" : "0.0.0.0");
+#endif
+#ifdef __FreeBSD__
+    /* an IPv6 packet pf redirects to ::1 is dropped by the kernel (a loopback destination on another interface: a
+     * scope violation): an IPv6 listener on any address is sent to the address of the interface the packet came in
+     * on, (IF) in pf, so the interfaces are named */
+    for (int k = 0; k < P_N; k++)
+        if (p.l[k][1] && k != P_LOCAL && is_any(&p.l[k][1]->addr) && c->fw_any_iface)
+            return fail(err, errlen, "%s: firewall_interfaces any with an IPv6 listener on any address (%s): pf "
+                        "redirects IPv6 to an address of the interface it arrives on, not to ::1, which the kernel "
+                        "drops there; firewall_interfaces names the interfaces", origin,
+                        p.l[k][1]->name[0] ? p.l[k][1]->name : "[::]");
+#endif
     if (c->fw_forward_deny && (!lan || c->fw_any_iface || !c->n_fw_ifaces))
         return fail(err, errlen, "%s: firewall_forward deny needs a listener for the LAN and firewall_interfaces "
                     "naming the LAN's interfaces (not any: the uplink's replies would be dropped too)", origin);
@@ -1133,13 +1738,375 @@ static void forward_deny(sbuf *b, const config *c)
                    "\t\tcounter reject with icmpx admin-prohibited\n\t}\n", FW_NFLOG_GROUP);
 }
 
+#if !defined(__linux__) || defined(TITER_PF_TEXT)
+/* ---- the rules of the pf anchor titer (FreeBSD) -------------------------------------------------------------------
+ * What titer takes is redirected with rdr-to as the anchor's rules are evaluated (pass in quick ... rdr-to: the
+ * connection is titer's whatever rules follow); titer finds the address the client asked for in the state
+ * (DIOCNATLOOK, src/pfnat.c). The destinations taken are any but <titer_local> (this machine's addresses when the
+ * anchor is loaded, multicast and broadcast) and the packets tagged titer_self: to or from an address this machine
+ * has now, as pf's dynamic (self) names them (pf_tag_self). A
+ * connection of the redirected ports that passes titer by (one of before the anchor, whose state the apply ends, or
+ * a packet without a state) is refused in both directions (block return: a reset, an ICMP unreachable); with
+ * firewall_forward deny every TCP and UDP connection the LAN would have forwarded past titer is refused and logged to
+ * pflog0 (titer counts them, src/fwlog.c): what stays here or in the LAN (<titer_stay>: <titer_local> and the networks
+ * of firewall_interfaces) and firewall_bypass pass on to the rules after the anchor. */
+
+/* the text of OpenBSD's pf (divert-to, the self tag) or FreeBSD's (rdr-to); tests/unit/test_pfrules.c builds both
+ * (TITER_PF_TEXT), with the addresses and the interfaces it gives */
+#if defined(TITER_PF_TEXT)
+static bool pf_obsd;
+static const char *pf_test_here = "", *pf_test_ifs = "";
+#define PF_OBSD pf_obsd
+#elif defined(__OpenBSD__)
+#define PF_OBSD 1
+#else
+#define PF_OBSD 0
+#endif
+
+#ifdef __OpenBSD__
+/* whether the interface name is in the routing domain this command runs in (getrtable(2)): pf has one ruleset for
+ * every rdomain, and its self names the addresses of all of them; titer's own are those of its rdomain. The rdomain
+ * is the one of the interface's link entry in ia (getifaddrs(3): struct if_data's ifi_rdomain, from the routing
+ * sysctl), not ioctl(SIOCGIFRDOMAIN), which pledge(2) refuses the daemon (GET /status computes the plans) */
+static bool if_here(const struct ifaddrs *ia, const char *name)
+{
+    for (const struct ifaddrs *x = ia; x; x = x->ifa_next)
+        if (x->ifa_addr && x->ifa_addr->sa_family == AF_LINK && x->ifa_data && !strcmp(x->ifa_name, name))
+            return ((const struct if_data *)x->ifa_data)->ifi_rdomain == (u_int32_t)getrtable();
+    return true;                                /* unknown: counted as this machine's (never diverted) */
+}
+#endif
+
+#if defined(__OpenBSD__) && !defined(TITER_PF_TEXT)
+/* the addresses of this rdomain's interfaces, in place of pf's self (link-local ones as fe80::/10) */
+static void pf_self(sbuf *b)
+{
+    struct ifaddrs *ia = NULL;
+    if (getifaddrs(&ia) == 0)
+        for (struct ifaddrs *x = ia; x; x = x->ifa_next) {
+            if (!x->ifa_addr || (x->ifa_addr->sa_family != AF_INET && x->ifa_addr->sa_family != AF_INET6) ||
+                !if_here(ia, x->ifa_name))
+                continue;
+            char a[INET6_ADDRSTRLEN];
+            if (x->ifa_addr->sa_family == AF_INET)
+                inet_ntop(AF_INET, &((const struct sockaddr_in *)(const void *)x->ifa_addr)->sin_addr, a, sizeof a);
+            else if (IN6_IS_ADDR_LINKLOCAL(&((const struct sockaddr_in6 *)(const void *)x->ifa_addr)->sin6_addr))
+                continue;
+            else
+                inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)(const void *)x->ifa_addr)->sin6_addr, a, sizeof a);
+            sbuf_printf(b, "%s, ", a);
+        }
+    freeifaddrs(ia);
+    sbuf_printf(b, "fe80::/10");
+}
+
+/* the interfaces of this rdomain, each with f called on its name */
+static void pf_here_ifs(sbuf *b, const config *c, void (*f)(sbuf *, const config *, const char *))
+{
+    struct ifaddrs *ia = NULL;
+    if (getifaddrs(&ia) == 0)
+        for (struct ifaddrs *x = ia; x; x = x->ifa_next)       /* one link entry per interface, in index order */
+            if (x->ifa_addr && x->ifa_addr->sa_family == AF_LINK && if_here(ia, x->ifa_name))
+                f(b, c, x->ifa_name);
+    freeifaddrs(ia);
+}
+#else
+/* FreeBSD: pf's self (one ruleset per vnet); the unit test: the addresses and interfaces it gives */
+static void pf_self(sbuf *b)
+{
+#ifdef TITER_PF_TEXT
+    const char *t = PF_OBSD ? pf_test_here : "self";
+    sbuf_add(b, t, strlen(t));
+#else
+    sbuf_printf(b, "self");
+#endif
+}
+
+static void pf_here_ifs(sbuf *b, const config *c, void (*f)(sbuf *, const config *, const char *))
+{
+#ifdef TITER_PF_TEXT
+    char n[IFNAMSIZ];
+    for (const char *p = pf_test_ifs; *p; ) {
+        size_t l = strcspn(p, " ");
+        snprintf(n, sizeof n, "%.*s", (int)l, p);
+        f(b, c, n);
+        p += l + (p[l] == ' ');
+    }
+#else
+    (void)b, (void)c, (void)f;
+#endif
+}
+#endif
+
+/* the tag of the packets to (in) or from (out) an address of this machine, one pair of rules per interface of
+ * titer's rdomain: pf updates an interface's addresses in parentheses, (em0), whenever one is added or removed (a new
+ * DHCP lease, a SLAAC temporary address, an alias), with titer running or not, where the table <titer_local> holds
+ * those of when the anchor was loaded; the rules below that send to titer or refuse are for untagged packets only.
+ * On OpenBSD pf's (self) names the addresses of every rdomain, which are destinations like any other for this rdomain's
+ * clients: not used. An interface made after the load is not named: titer refuses a connection to an address of this machine
+ * (src/proxy.c), the next titer system apply names it */
+#define PF_SELF_TAG "titer_self"
+/* the mark of the states of the anchor's divert-to rules, read back from DIOCGETSTATES (which exports neither a tag
+ * nor a label, and the number of a rule in an anchor as -1): the largest MSS, which no segment exceeds (no change of
+ * a packet); the rule numbers would change when pf.conf is loaded again */
+#define PF_OURS_MSS 65535u
+static void pf_on(sbuf *b, const config *c);
+static void pf_tag_if(sbuf *b, const config *c, const char *ifn)
+{
+    for (int d = 0; d < 2; d++) {
+        sbuf_printf(b, "match %s", d ? "out" : "in");
+        pf_on(b, c);
+        sbuf_printf(b, " %s (%s) tag " PF_SELF_TAG "\n", d ? "from" : "to", ifn);
+    }
+}
+#define PF_NOT_SELF " ! tagged " PF_SELF_TAG
+
+#ifdef __OpenBSD__
+#define PF_RTABLE() getrtable()                 /* titer's rdomain: the one this command runs in (pf_here_ifs) */
+#else
+#define PF_RTABLE() 0
+#endif
+
+/* the guard of titer-opener's sockets (pf_ruleset): UDP leaving from an address of an interface of titer's rdomain */
+#define PF_OWN_TAG "titer_own"
+static void pf_own_tag(sbuf *b, const config *c, const char *ifn)
+{
+    (void)c;
+    sbuf_printf(b, "match out on rdomain %d from (%s) tag " PF_OWN_TAG "\n", PF_RTABLE(), ifn);
+}
+
+/* FreeBSD: the same tag through pf's dynamic (self), which names the addresses of every interface of the vnet, made
+ * after the load too (pf's interface group all), updated by pf at every address change: one pf and one set of local
+ * addresses per vnet, whatever the FIB of an interface (an address of any interface is delivered locally) */
+static void pf_tag_self(sbuf *b, const config *c)
+{
+    for (int d = 0; d < 2; d++) {
+        sbuf_printf(b, "match %s", d ? "out" : "in");
+        pf_on(b, c);
+        sbuf_printf(b, " %s (self) tag " PF_SELF_TAG "\n", d ? "from" : "to");
+    }
+}
+
+/* " on { em1, em2 }", or nothing for every interface; a prefix (em*) is the group of its driver (em) */
+static void pf_on(sbuf *b, const config *c)
+{
+    if (c->fw_any_iface || !c->n_fw_ifaces)
+        return;
+    sbuf_printf(b, " on { ");
+    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+        const char *n = c->fw_ifaces[i];
+        size_t l = strlen(n);
+        sbuf_printf(b, "%s%.*s", i ? ", " : "", (int)(n[l - 1] == '*' ? l - 1 : l), n);
+    }
+    sbuf_printf(b, " }");
+}
+
+/* " port { lo:hi, ... }": every port but those of firewall_bypass of pr and, with dns, 53 and 853 (pf has no negated
+ * list: the ranges between them); nothing when no port is left out */
+static void pf_but(sbuf *b, const config *c, uint8_t pr, bool dns)
+{
+    static uint8_t out[65536 / 8];
+    memset(out, 0, sizeof out);
+    bool any = false;
+    for (uint32_t i = 0; i < c->n_fw_bypass; i++) {
+        const fw_bypass_t *e = &c->fw_bypass[i];
+        if (e->proto != pr)
+            continue;
+        for (uint32_t p = e->lo; p <= e->hi && p <= 65535; p++)
+            out[p / 8] |= (uint8_t)(1u << (p % 8));
+        any = true;
+    }
+    if (dns) {
+        out[53 / 8] |= (uint8_t)(1u << (53 % 8));
+        out[853 / 8] |= (uint8_t)(1u << (853 % 8));
+        any = true;
+    }
+    if (!any)
+        return;
+    sbuf_printf(b, " port { ");
+    bool first = true;
+    for (uint32_t p = 1; p <= 65535;) {
+        if (out[p / 8] & (1u << (p % 8))) {
+            p++;
+            continue;
+        }
+        uint32_t lo = p;
+        while (p <= 65535 && !(out[p / 8] & (1u << (p % 8))))
+            p++;
+        if (lo == p - 1) sbuf_printf(b, "%s%u", first ? "" : ", ", lo);
+        else sbuf_printf(b, "%s%u:%u", first ? "" : ", ", lo, p - 1);
+        first = false;
+    }
+    sbuf_printf(b, " }");
+}
+
+/* the ports a rule takes: firewall_ports (u: firewall_quic_ports), or all but excluded() */
+static void pf_taken(sbuf *b, const config *c, bool u)
+{
+    if (!(u ? c->fw_quic_all : c->fw_ports_all)) {
+        sbuf_printf(b, " port ");
+        if (u) ports(b, c->fw_quic_ports, c->n_fw_quic_ports);
+        else ports(b, c->fw_ports, c->n_fw_ports);
+        return;
+    }
+    if (excluded(c, u))
+        pf_but(b, c, u ? IPPROTO_UDP : IPPROTO_TCP, c->fw_forward_deny);
+}
+
+/* the marker of a ruleset with the forward guard: apply ends the states it refuses (pf_states_end) */
+#define PF_GUARD "# the forward guard\n"
+
+static void pf_ruleset(const config *c, const plan *p, uid_t uid, sbuf *b)
+{
+    static const char *const fam[2] = { "inet", "inet6" }, *const lo[2] = { "127.0.0.1", "::1" };
+    sbuf_printf(b, "# titer system apply: the anchor " PF_ANCHOR " (titer.conf(5) firewall)\n");
+    /* pf negates one table, not a list: <titer_stay> repeats <titer_local> with the LAN's networks */
+    for (int t = 0; t < (c->fw_forward_deny ? 2 : 1); t++) {
+        sbuf_printf(b, "table <%s> const { ", t ? "titer_stay" : "titer_local");
+        pf_self(b);
+        sbuf_printf(b, ", 224.0.0.0/4, 255.255.255.255, ff00::/8");
+        for (uint32_t i = 0; !c->fw_any_iface && i < c->n_fw_ifaces; i++) {
+            const char *n = c->fw_ifaces[i];
+            size_t l = strlen(n);
+            if (!strchr(n, '*'))
+                sbuf_printf(b, ", %s:broadcast", n);
+            if (t)
+                sbuf_printf(b, ", %.*s:network", (int)(n[l - 1] == '*' ? l - 1 : l), n);
+        }
+        sbuf_printf(b, " }\n");
+    }
+    /* OpenBSD: the guard of titer-opener's sockets bound to a foreign address (titer-opener(8)): UDP made on this
+     * machine, leaving through an interface of titer's rdomain from an address that is none of that rdomain's
+     * interfaces, passes only in a flow pf diverted to a quic listener (its replies match the flow's state before
+     * any rule). The interfaces' own addresses are told by a tag through (IF), which pf updates at every address
+     * change (a lease, a SLAAC address, an alias made after the apply): the machine's own UDP stays allowed. Both
+     * families and every port whenever a quic listener is configured; only titer's rdomain, where the opener's
+     * sockets are. Before the titer_self tags below: a packet carries one tag. A socket its holder connected again
+     * is bound to an address of this machine: the guard of titer-opener's own anchor refuses that one */
+    if (PF_OBSD && (p->l[P_QUIC][0] || p->l[P_QUIC][1])) {
+        pf_here_ifs(b, c, pf_own_tag);
+        for (int f = 0; f < 2; f++)
+            sbuf_printf(b, "block return out quick on rdomain %d %s proto udp ! received-on any ! tagged " PF_OWN_TAG
+                        "\n", PF_RTABLE(), fam[f]);
+    }
+    if (PF_OBSD)
+        pf_here_ifs(b, c, pf_tag_if);
+    else
+        pf_tag_self(b, c);
+    /* the redirects: TCP to the transparent or tproxy listener, UDP to the quic listener, per family */
+    bool tcp[2], udp[2];
+    for (int f = 0; f < 2; f++) {
+        tcp[f] = p->l[P_NAT][f] || p->l[P_TPROXY][f];
+        udp[f] = p->l[P_QUIC][f] != NULL;
+    }
+    for (int u = 0; u < 2; u++)
+        for (int f = 0; f < 2; f++) {
+            const listener_cfg *l = u ? p->l[P_QUIC][f] : p->l[P_NAT][f] ? p->l[P_NAT][f] : p->l[P_TPROXY][f];
+            if (!l)
+                continue;
+            char a[INET6_ADDRSTRLEN] = "";
+            if (PF_OBSD) {
+            /* divert-to: the connection is delivered unchanged to the socket bound to the address the rule names
+             * (the listener's, never any: sys_config_check); titer reads the original destination with getsockname */
+            if (l->addr.ss_family == AF_INET)
+                inet_ntop(AF_INET, &((const struct sockaddr_in *)&l->addr)->sin_addr, a, sizeof a);
+            else
+                inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&l->addr)->sin6_addr, a, sizeof a);
+            sbuf_printf(b, "pass in quick");
+            pf_on(b, c);
+            sbuf_printf(b, " %s proto %s from any to ! <titer_local>", fam[f], u ? "udp" : "tcp");
+            pf_taken(b, c, u);
+            sbuf_printf(b, "%s scrub (max-mss %u) divert-to %s port %u\n", PF_NOT_SELF, PF_OURS_MSS, a,
+                        port_of(&l->addr));
+            continue;
+            }
+            if (f == 1 && is_any(&l->addr)) {
+                /* IPv6 to a listener on any address: the address of the interface the packet arrives on, (IF) in
+                 * pf, one rule per interface (the kernel drops a packet redirected to ::1 there) */
+                for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+                    const char *n = c->fw_ifaces[i];
+                    int nl = (int)strlen(n) - (n[strlen(n) - 1] == '*');
+                    sbuf_printf(b, "pass in quick on %.*s %s proto %s from any to ! <titer_local>", nl, n, fam[f],
+                                u ? "udp" : "tcp");
+                    pf_taken(b, c, u);
+                    sbuf_printf(b, "%s rdr-to (%.*s) port %u\n", PF_NOT_SELF, nl, n, port_of(&l->addr));
+                }
+                continue;
+            }
+            if (is_any(&l->addr))
+                snprintf(a, sizeof a, "%s", lo[f]);
+            else if (l->addr.ss_family == AF_INET)
+                inet_ntop(AF_INET, &((const struct sockaddr_in *)&l->addr)->sin_addr, a, sizeof a);
+            else
+                inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&l->addr)->sin6_addr, a, sizeof a);
+            sbuf_printf(b, "pass in quick");
+            pf_on(b, c);
+            sbuf_printf(b, " %s proto %s from any to ! <titer_local>", fam[f], u ? "udp" : "tcp");
+            pf_taken(b, c, u);
+            sbuf_printf(b, "%s rdr-to %s port %u\n", PF_NOT_SELF, a, port_of(&l->addr));
+        }
+    /* keep_client_ip: titer's connections from a client's address (SO_BINDANY) get their replies through
+     * divert-reply; titer runs as root then (uid: keep_client_ip is refused together with user) */
+    for (int f = 0; PF_OBSD && f < 2; f++)
+        if (p->l[P_TPROXY][f] && p->l[P_TPROXY][f]->keep_client_ip)
+            sbuf_printf(b, "pass out quick %s proto tcp from ! <titer_local> to any user %u%s divert-reply\n", fam[f],
+                        (unsigned)uid, PF_NOT_SELF);
+    bool guard = tcp[0] || tcp[1] || udp[0] || udp[1];
+    if (guard || c->fw_forward_deny)
+        sbuf_printf(b, PF_GUARD);
+    for (int u = 0; u < 2; u++) {
+        const bool *on = u ? udp : tcp;
+        if (!on[0] && !on[1])
+            continue;
+        for (int d = 0; d < 2; d++) {
+            sbuf_printf(b, "block return %s quick", d ? "out" : "in");
+            pf_on(b, c);
+            if (!(on[0] && on[1]))
+                sbuf_printf(b, " %s", fam[on[1]]);
+            /* in: the client's packets to the ports; out: the server's replies from them, towards the LAN */
+            sbuf_printf(b, " proto %s from %s", u ? "udp" : "tcp", d ? "! <titer_local>" : "any to ! <titer_local>");
+            pf_taken(b, c, u);
+            sbuf_printf(b, "%s%s\n", d ? " to any" : "", PF_NOT_SELF);
+        }
+    }
+    if (c->fw_forward_deny) {
+        for (int u = 0; u < 2; u++) {
+            sbuf_printf(b, "block return in log quick");
+            pf_on(b, c);
+            sbuf_printf(b, " proto %s from any to ! <titer_stay>", u ? "udp" : "tcp");
+            pf_but(b, c, u ? IPPROTO_UDP : IPPROTO_TCP, false);
+            sbuf_printf(b, "%s\n", PF_NOT_SELF);
+        }
+        if (c->fw_forward_strict) {
+            /* every other protocol but ICMP, ICMPv6 and those firewall_bypass names */
+            sbuf_printf(b, "block return in log quick");
+            pf_on(b, c);
+            sbuf_printf(b, " proto {");
+            bool first = true;
+            for (unsigned pr = 1; pr < 255; pr++) {
+                if (pr == IPPROTO_TCP || pr == IPPROTO_UDP || pr == IPPROTO_ICMP || pr == IPPROTO_ICMPV6 ||
+                    sys_bypassed_any(c, (uint8_t)pr))
+                    continue;
+                sbuf_printf(b, "%s %u", first ? "" : ",", pr);
+                first = false;
+            }
+            sbuf_printf(b, " } from any to ! <titer_stay>%s\n", PF_NOT_SELF);
+        }
+    }
+}
+#endif
+
 /* the ruleset of table inet titer (empty when the configuration has no firewall); the families TPROXY's policy
- * routing is needed for in *route (bit 0 IPv4, bit 1 IPv6) */
+ * routing is needed for in *route (bit 0 IPv4, bit 1 IPv6). FreeBSD: the rules of the pf anchor titer */
 static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned *route)
 {
     *route = 0;
     if (!c->firewall)
         return;
+#ifndef __linux__
+    pf_ruleset(c, p, uid, b);
+    return;
+#endif
     static const char *const fam[2] = { "ipv4", "ipv6" }, *const ip[2] = { "ip", "ip6" };
     char r[1024], a[64];
     sbuf_printf(b, "table inet titer\ndelete table inet titer\ntable inet titer {\n");
@@ -1279,6 +2246,53 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
     sbuf_printf(b, "}\n");
 }
 
+#ifdef __FreeBSD__
+/* the protocols and families whose keep_client_ip listeners need ipfw's rules (IPFW_TCP4...); 0 for none */
+static unsigned ipfw_keep(const plan *p)
+{
+    unsigned k = 0;
+    for (int f = 0; f < 2; f++) {
+        if (p->l[P_TPROXY][f] && p->l[P_TPROXY][f]->keep_client_ip)
+            k |= f ? IPFW_TCP6 : IPFW_TCP4;
+        if (p->l[P_QUIC][f] && p->l[P_QUIC][f]->keep_client_ip)
+            k |= f ? IPFW_UDP6 : IPFW_UDP4;
+    }
+    return k;
+}
+#endif
+
+#ifdef __FreeBSD__
+static long ipfw_sysctl(const char *name)
+{
+    int v = 0;
+    size_t len = sizeof v;
+    return sysctlbyname(name, &v, &len, NULL, 0) == 0 && len == sizeof v ? v : -1;
+}
+
+/* what the system's ipfw settings would cost titer's keep_client_ip connections, on stderr (the apply stands): a
+ * state table smaller than the connections (a packet whose state cannot be made is dropped), TCP keep-alives off or
+ * slower than the states' lifetime (ipfw's own keep-alive probes of an idle state reach the real client, whose reset
+ * ends the state), and the states of UDP, which end after net.inet.ip.fw.dyn_udp_lifetime seconds of quiet */
+static void ipfw_warn(const config *c, unsigned keep)
+{
+    long max = ipfw_sysctl("net.inet.ip.fw.dyn_max"), ack = ipfw_sysctl("net.inet.ip.fw.dyn_ack_lifetime"),
+         udp = ipfw_sysctl("net.inet.ip.fw.dyn_udp_lifetime");
+    if (max >= 0 && (uint64_t)max < c->max_connections)
+        fprintf(stderr, "titer system apply: warning: net.inet.ip.fw.dyn_max %ld is below max_connections %u: a "
+                "keep_client_ip connection past %ld states is dropped (sysctl net.inet.ip.fw.dyn_max=%u)\n", max,
+                c->max_connections, max, c->max_connections);
+    if ((keep & (IPFW_TCP4 | IPFW_TCP6)) && ack > 0 && (!c->keepalive_cnt || c->keepalive_idle_s + 20 >= (uint64_t)ack))
+        fprintf(stderr, "titer system apply: warning: keepalive %s: an idle keep_client_ip connection outlives ipfw's "
+                "state (net.inet.ip.fw.dyn_ack_lifetime %ld s), and its server's next answer goes to the client "
+                "(keepalive with IDLE below %ld s)\n", c->keepalive_cnt ? "slower than the state" : "off", ack, ack - 20);
+    if ((keep & (IPFW_UDP4 | IPFW_UDP6)) && udp > 0 && (uint64_t)udp * 1000 < c->idle_timeout_ms)
+        fprintf(stderr, "titer system apply: warning: net.inet.ip.fw.dyn_udp_lifetime %ld s is shorter than "
+                "idle_timeout: a server's datagram after that long a quiet goes to the client, until titer sends on "
+                "the flow again (sysctl net.inet.ip.fw.dyn_udp_lifetime=%llu)\n", udp,
+                (unsigned long long)(c->idle_timeout_ms / 1000));
+}
+#endif
+
 /* the changes c asks for, in the order they are made (taken back in the reverse order) */
 static unsigned wanted(const config *c, const plan *p, unsigned route, const char *src, change *w)
 {
@@ -1308,6 +2322,24 @@ static unsigned wanted(const config *c, const plan *p, unsigned route, const cha
             n++;
         }
     (void)p;
+#ifndef __linux__
+    if (c->firewall) {
+        memset(&w[n], 0, sizeof w[n]);
+        w[n].kind = K_PF;
+        snprintf(w[n].name, sizeof w[n].name, PF_ANCHOR);
+        n++;
+    }
+#ifdef __FreeBSD__
+    unsigned keep = ipfw_keep(p);
+    if (c->firewall && keep) {
+        memset(&w[n], 0, sizeof w[n]);
+        w[n].kind = K_IPFW;
+        snprintf(w[n].name, sizeof w[n].name, IPFW_NAME);
+        w[n].mark = keep;                       /* which protocols and families: not journaled (undo drops the set) */
+        n++;
+    }
+#endif
+#else
     if (c->firewall) {
         memset(&w[n], 0, sizeof w[n]);
         w[n].kind = K_NFT;
@@ -1320,6 +2352,7 @@ static unsigned wanted(const config *c, const plan *p, unsigned route, const cha
         snprintf(w[n].name, sizeof w[n].name, FW_MODULE);
         n++;
     }
+#endif
     for (unsigned i = 0; i < n; i++) {
         w[i].owner = O_TITER;
         if (w[i].kind != K_MODULE)              /* a file: it outlives the boot */
@@ -1369,6 +2402,61 @@ static bool root_dir(const struct stat *st)
  * to another user than that directory's owner (a hard link to a file of root's or of someone else, whatever its link
  * count when the descriptor is examined), or when it has more than one link. The text, or NULL with the reason in
  * err; the resolved path in real (CFG_PATH_MAX), the file's owner in owner. */
+#ifdef __OpenBSD__
+/* OpenBSD has no O_PATH: the walks below open directories to be read, and look at every other name (a link, the file
+ * at the end) through its directory, never opened */
+#define O_PATH 0
+#endif
+#define WALK_NOFD (-2)
+
+/* a name of a walk, looked at without following a link: its descriptor with its stat in *st (O_PATH | O_NOFOLLOW;
+ * OpenBSD: a directory, opened and checked to be the one looked at, else WALK_NOFD), -1 with errno */
+static int walk_name(int dfd, const char *name, struct stat *st)
+{
+#ifdef __OpenBSD__
+    if (fstatat(dfd, name, st, AT_SYMLINK_NOFOLLOW) != 0)
+        return -1;
+    if (!S_ISDIR(st->st_mode))
+        return WALK_NOFD;
+    int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat o;
+    if (fd >= 0 && (fstat(fd, &o) != 0 || o.st_dev != st->st_dev || o.st_ino != st->st_ino)) {
+        close(fd);
+        errno = ESTALE;                         /* replaced while it was looked at */
+        return -1;
+    }
+    return fd;
+#else
+    int fd = openat(dfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && fstat(fd, st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+#endif
+}
+
+/* the target of the link name of dfd that walk_name gave fd for */
+static ssize_t walk_link(int dfd, const char *name, int fd, char *to, size_t cap)
+{
+#ifdef __OpenBSD__
+    (void)fd;
+    return readlinkat(dfd, name, to, cap);
+#else
+    (void)dfd;
+    (void)name;
+    return readlinkat(fd, "", to, cap);
+#endif
+}
+
+static void walk_close(int fd)
+{
+    if (fd >= 0)
+        close(fd);
+}
+
 static char *read_config(const char *conf, char *real, bool *trusted, uid_t *owner, char *why, size_t whylen,
                          char *err, size_t errlen)
 {
@@ -1443,14 +2531,12 @@ static char *read_config(const char *conf, char *real, bool *trusted, uid_t *own
             return NULL;
         }
         struct stat fs;
-        int fd = openat(dfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0 || fstat(fd, &fs) != 0) {
+        int fd = walk_name(dfd, name, &fs);
+        if (fd == -1) {
             if (last)
                 fail(err, errlen, "%s: %s", here, strerror(errno));
             else
                 fail(err, errlen, "%s: its directory %s: %s", conf, here, strerror(errno));
-            if (fd >= 0)
-                close(fd);
             close(dfd);
             return NULL;
         }
@@ -1463,9 +2549,9 @@ static char *read_config(const char *conf, char *real, bool *trusted, uid_t *own
                      user_name(ds.st_uid, who, sizeof who), (unsigned)(ds.st_mode & 07777));
             else if (links == 8)
                 fail(err, errlen, "%s: more than 8 symbolic links", conf);
-            else if ((n = readlinkat(fd, "", to, sizeof to - 1)) <= 0)
+            else if ((n = walk_link(dfd, name, fd, to, sizeof to - 1)) <= 0)
                 fail(err, errlen, "%s: %s", here, n < 0 ? strerror(errno) : "an empty link");
-            close(fd);
+            walk_close(fd);
             if (n > 0) {
                 to[n] = '\0';
                 if (snprintf(next, sizeof next, "%s%s", to, p) >= (int)sizeof next) {
@@ -1494,9 +2580,9 @@ static char *read_config(const char *conf, char *real, bool *trusted, uid_t *own
             continue;
         }
         if (!last) {
-            if (!S_ISDIR(fs.st_mode)) {
+            if (!S_ISDIR(fs.st_mode) || fd < 0) {
                 fail(err, errlen, "%s: its directory %s: %s", conf, here, strerror(ENOTDIR));
-                close(fd);
+                walk_close(fd);
                 close(dfd);
                 return NULL;
             }
@@ -1506,7 +2592,7 @@ static char *read_config(const char *conf, char *real, bool *trusted, uid_t *own
             memcpy(rpath, here, strlen(here) + 1);
             continue;
         }
-        close(fd);
+        walk_close(fd);
         if (!S_ISREG(fs.st_mode)) {
             fail(err, errlen, "%s is not a regular file: not opened", here);
             close(dfd);
@@ -1602,9 +2688,14 @@ static int cmd_show(const char *conf)
         return 1;
     }
     sbuf b;
-    sbuf_init(&b, 1 << 16);
+    sbuf_init(&b, 1 << 20);
     unsigned route;
     ruleset(&c, &p, uid, &b, &route);
+    if (b.failed) {
+        fprintf(stderr, "titer system show: the firewall's rules could not be made (out of memory or over 1 MiB)\n");
+        sbuf_free(&b);
+        return 1;
+    }
     change w[8];
     unsigned n = wanted(&c, &p, route, conf, w);
     if (!n) {
@@ -1614,6 +2705,21 @@ static int cmd_show(const char *conf)
     }
     printf("# the system changes of %s (titer system apply)\n", conf);
     for (unsigned i = 0; i < n; i++) {
+#ifndef __linux__
+        if (w[i].kind == K_SYSCTL)
+            printf("sysctl %s=%s\n", w[i].name, w[i].value);
+        else if (w[i].kind == K_PF)
+            printf("pfctl -a " PF_ANCHOR " -f - <<'EOF'\n%sEOF\n", b.p ? b.p : "");
+#ifdef __FreeBSD__
+        else if (w[i].kind == K_IPFW) {
+            sbuf r;
+            sbuf_init(&r, 4096);
+            ipfw_text(&r, w[i].mark);
+            printf("ipfw -q /dev/stdin <<'EOF'\n%sEOF\n", r.p ? r.p : "");
+            sbuf_free(&r);
+        }
+#endif
+#else
         if (w[i].kind == K_ROUTE)
             printf("ip -%u route add local %s dev lo table %u\n", w[i].family, fam_any(w[i].family), w[i].table);
         else if (w[i].kind == K_RULE)
@@ -1624,6 +2730,7 @@ static int cmd_show(const char *conf)
             printf("nft -f - <<'EOF'\n%sEOF\n", b.p ? b.p : "");
         else if (w[i].kind == K_MODULE)
             printf("modprobe " FW_MODULE "; echo " FW_MODULE " > %s/" FW_MODULE_FILE "\n", modules_dir());
+#endif
     }
     sbuf_free(&b);
     return 0;
@@ -1649,6 +2756,7 @@ static bool make(journal *j, const change *w, const char *rules, char *err, size
             snprintf(c.before, sizeof c.before, "%s", now);
         }
     }
+#ifdef __linux__
     if (c.kind == K_RULE && at < 0) {
         int r = nl_count(c.family, c.table, c.mark);
         if (r < 0 && r != -EAFNOSUPPORT)
@@ -1665,6 +2773,14 @@ static bool make(journal *j, const change *w, const char *rules, char *err, size
             return fail(err, errlen, "routing table %u (IPv%u) has routes titer did not make: another firewall_table",
                         c.table, c.family);
     }
+#else
+    if (c.kind == K_PF && !pf_ready(err, errlen))
+        return false;                           /* before the journal names it: nothing was made */
+#ifdef __FreeBSD__
+    if (c.kind == K_IPFW && !ipfw_ready(err, errlen))
+        return false;
+#endif
+#endif
     if (at < 0) {
         if (j->n == SYS_MAX_CHANGES)
             return fail(err, errlen, "the journal is full (%d changes)", SYS_MAX_CHANGES);
@@ -1678,6 +2794,16 @@ static bool make(journal *j, const change *w, const char *rules, char *err, size
     switch (c.kind) {
     case K_SYSCTL:
         return sysctl_write(c.name, c.value, err, errlen);
+#ifndef __linux__
+    case K_PF:
+        (void)rc;
+        return pf_load(rules, err, errlen);
+#ifdef __FreeBSD__
+    case K_IPFW:
+        (void)rc;
+        return ipfw_load(c.mark, err, errlen);
+#endif
+#else
     case K_ROUTE:
         rc = nl_route(true, c.family, c.table);
         if (rc == -EEXIST && at >= 0)
@@ -1700,6 +2826,7 @@ static bool make(journal *j, const change *w, const char *rules, char *err, size
     case K_MODULE:
         module_load();
         return true;
+#endif
     default:
         return fail(err, errlen, "unknown change");
     }
@@ -1753,6 +2880,36 @@ static bool titer_runtime(const change *c, const void *arg)
     return c->owner == O_TITER && c->boot[0] && !strcmp(c->src, (const char *)arg);
 }
 
+static bool if_name_match(const config *c, const char *name)
+{
+    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+        const char *p = c->fw_ifaces[i];
+        size_t n = strlen(p);
+        if (n && p[n - 1] == '*' ? !strncmp(p, name, n - 1) : !strcmp(p, name))
+            return true;
+    }
+    return false;
+}
+
+static bool port_in(const uint16_t *list, uint32_t n, uint16_t port)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (list[i] == port)
+            return true;
+    return false;
+}
+
+static bool ct_taken(const config *c, bool u, uint16_t port)
+{
+    if (!(u ? c->fw_quic_all : c->fw_ports_all))
+        return u ? port_in(c->fw_quic_ports, c->n_fw_quic_ports, port) : port_in(c->fw_ports, c->n_fw_ports, port);
+    return !sys_bypassed(c, u ? IPPROTO_UDP : IPPROTO_TCP, port) &&
+           !(c->fw_forward_deny && (port == 53 || port == 853));
+}
+
+typedef struct { long gone, left; int err; } ct_result;
+
+#ifdef __linux__
 /* ---- connection tracking (ctnetlink) -------------------------------------------------------------------------------
  * The forward guard sees a connection's packets at the forward chain. A connection a flowtable switches (flow offload:
  * OpenWrt fw4's flow_offloading, any "flow add @ft") never reaches that chain again, so a connection forwarded and
@@ -1766,18 +2923,7 @@ static bool titer_runtime(const change *c, const void *arg)
  * not count). A lookup that fails decides nothing and the entry is deleted: a connection deleted wrongly is only
  * tracked anew. Deleting an entry ends its flowtable entry too; the connection's
  * next packet is tracked anew and meets the table (redirected, or rejected by the guard). */
-typedef struct { bool tcp[2], udp[2]; const config *c; int rt, diag; } ct_match;
-
-static bool if_name_match(const config *c, const char *name)
-{
-    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
-        const char *p = c->fw_ifaces[i];
-        size_t n = strlen(p);
-        if (n && p[n - 1] == '*' ? !strncmp(p, name, n - 1) : !strcmp(p, name))
-            return true;
-    }
-    return false;
-}
+typedef struct { bool tcp[2], udp[2]; const config *c; int rt, diag; bool diag_tcp, diag_udp; } ct_match;
 
 /* the route to addr (family AF_INET or AF_INET6): its type and output interface; false without one */
 static bool ct_route(int fd, int family, const unsigned char *addr, unsigned char *type, unsigned *oif)
@@ -1806,7 +2952,7 @@ static bool ct_route(int fd, int family, const unsigned char *addr, unsigned cha
         if (k <= 0)
             return false;
         struct nlmsghdr *h = (struct nlmsghdr *)buf;
-        if (!NLMSG_OK(h, (unsigned)k) || h->nlmsg_type == NLMSG_ERROR)
+        if (!NL_OK(h, k) || h->nlmsg_type == NLMSG_ERROR)
             return false;
         if (h->nlmsg_type != RTM_NEWROUTE)
             continue;
@@ -1854,7 +3000,7 @@ static bool ct_socket(int fd, int family, unsigned char proto, const unsigned ch
         if (k <= 0)
             return false;
         bool exact = false, done = false;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)k); h = NLMSG_NEXT(h, k)) {
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NL_OK(h, k); h = NLMSG_NEXT(h, k)) {
             if (h->nlmsg_type == SOCK_DIAG_BY_FAMILY && h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct inet_diag_msg))) {
                 const struct inet_diag_msg *d = NLMSG_DATA(h);
                 exact |= d->idiag_state != 10 /* TCP_LISTEN */ && d->id.idiag_sport == htons(lport) &&
@@ -1870,12 +3016,40 @@ static bool ct_socket(int fd, int family, unsigned char proto, const unsigned ch
     }
 }
 
-static bool port_in(const uint16_t *list, uint32_t n, uint16_t port)
+/* whether the kernel can look up sockets of proto (tcp_diag, udp_diag), asked once per apply. A kernel built without
+ * one (some distributions leave out udp_diag) runs modprobe for every single lookup, minutes for a full table, and answers
+ * ENOENT, as for a socket that does not exist; a dump (of no state: no socket is listed) ends with the error only
+ * where the lookup is missing. No answer counts as missing: ct_socket would answer no, and the entry is deleted */
+static bool ct_diag_has(int fd, unsigned char proto)
 {
-    for (uint32_t i = 0; i < n; i++)
-        if (list[i] == port)
-            return true;
-    return false;
+    struct { struct nlmsghdr h; struct inet_diag_req_v2 r; } m;
+    memset(&m, 0, sizeof m);
+    m.h.nlmsg_len = sizeof m;
+    m.h.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+    m.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    m.r.sdiag_family = AF_INET;
+    m.r.sdiag_protocol = proto;
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    if (sendto(fd, &m, sizeof m, 0, (struct sockaddr *)&sa, sizeof sa) != (ssize_t)sizeof m)
+        return false;
+    char buf[8192];
+    for (;;) {
+        ssize_t k = recv(fd, buf, sizeof buf, 0);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return false;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NL_OK(h, k); h = NLMSG_NEXT(h, k)) {
+            if (h->nlmsg_type == NLMSG_ERROR)
+                return false;
+            if (h->nlmsg_type == NLMSG_DONE) {
+                int e = 0;
+                if (h->nlmsg_len >= NLMSG_LENGTH(sizeof e))
+                    memcpy(&e, NLMSG_DATA(h), sizeof e);
+                return e >= 0;
+            }
+        }
+    }
 }
 
 /* the attribute of type t among the attributes at p (len bytes), or NULL */
@@ -1896,19 +3070,12 @@ static const struct nlattr *nla_find(const void *p, int len, unsigned short t)
 
 /* whether titer takes TCP (u: UDP) to port: one of firewall_ports (firewall_quic_ports), with all any but those
  * excluded() names */
-static bool ct_taken(const config *c, bool u, uint16_t port)
-{
-    if (!(u ? c->fw_quic_all : c->fw_ports_all))
-        return u ? port_in(c->fw_quic_ports, c->n_fw_quic_ports, port) : port_in(c->fw_ports, c->n_fw_ports, port);
-    return !sys_bypassed(c, u ? IPPROTO_UDP : IPPROTO_TCP, port) &&
-           !(c->fw_forward_deny && (port == 53 || port == 853));
-}
 
 /* whether the conntrack entry of message h (family f: 0 IPv4, 1 IPv6) is one the guard or firewall_forward deny
  * rejects */
 static bool ct_wanted(const ct_match *cm, int f, const struct nlmsghdr *h)
 {
-    const void *p = (const char *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(struct nfgenmsg));
+    const void *p = (const char *)h + NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(struct nfgenmsg));
     int len = (int)h->nlmsg_len - NLMSG_SPACE(sizeof(struct nfgenmsg));
     const struct nlattr *st = nla_find(p, len, CTA_STATUS), *orig = nla_find(p, len, CTA_TUPLE_ORIG);
     if (!st || NLA_LEN(st) < 4 || !orig)
@@ -1970,7 +3137,8 @@ static bool ct_wanted(const ct_match *cm, int f, const struct nlmsghdr *h)
         if (if_indextoname(od, name) && if_name_match(cm->c, name))
             return false;
     }
-    if (tu && ct_socket(cm->diag, family, proto, NLA_DATA(dst), dport, NLA_DATA(src), sport))
+    if (tu && (proto == IPPROTO_TCP ? cm->diag_tcp : cm->diag_udp) &&
+        ct_socket(cm->diag, family, proto, NLA_DATA(dst), dport, NLA_DATA(src), sport))
         return false;                       /* titer's own (TPROXY): delivered here, never forwarded */
     return true;
 }
@@ -1988,12 +3156,11 @@ static int ct_ack(int fd, void *msg, size_t len, char *buf, size_t cap)
         if (k <= 0)
             return k < 0 ? -errno : -EIO;
         struct nlmsghdr *h = (struct nlmsghdr *)buf;
-        if (NLMSG_OK(h, (unsigned)k) && h->nlmsg_type == NLMSG_ERROR)
+        if (NL_OK(h, k) && h->nlmsg_type == NLMSG_ERROR)
             return ((struct nlmsgerr *)NLMSG_DATA(h))->error;
     }
 }
 
-typedef struct { long gone, left; int err; } ct_result;
 enum { CT_TUPLE_MAX = 160, CT_PASSES = 8 };
 typedef struct { unsigned char t[CT_TUPLE_MAX]; uint16_t tlen; uint32_t id; uint8_t family; } ct_entry;
 
@@ -2025,6 +3192,8 @@ static ct_result ct_flush(const config *c, const plan *p)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(cm.rt, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(cm.diag, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    cm.diag_tcp = ct_diag_has(cm.diag, IPPROTO_TCP);
+    cm.diag_udp = ct_diag_has(cm.diag, IPPROTO_UDP);
     static char buf[1 << 16];
     for (int pass = 0; pass < CT_PASSES; pass++) {
         ct_entry *del = NULL;
@@ -2055,7 +3224,7 @@ static ct_result ct_flush(const config *c, const plan *p)
                         res.err = k < 0 ? -errno : -EIO;
                     break;
                 }
-                for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)k); h = NLMSG_NEXT(h, k)) {
+                for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NL_OK(h, k); h = NLMSG_NEXT(h, k)) {
                     if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
                         int e = h->nlmsg_type == NLMSG_ERROR ? ((struct nlmsgerr *)NLMSG_DATA(h))->error : 0;
                         if (e && !res.err)
@@ -2133,6 +3302,331 @@ out:
         close(cm.diag);
     return res;
 }
+#else
+/* ---- the states of pf (FreeBSD, OpenBSD) -------------------------------------------------------------------------
+ * pf passes a packet of a connection it holds a state for without evaluating the rules: a connection forwarded
+ * before the anchor was loaded (or before a wider guard) would go on past titer. Every apply that loads the guard
+ * therefore ends the states of the connections the anchor refuses, as ct_flush does on Linux: created inbound on an
+ * interface of firewall_interfaces (any, with firewall_interfaces any), not translated (a redirect of titer's, a
+ * port forward: the state's two keys differ), neither address one of this machine's, TCP to the ports titer takes
+ * (UDP to the quic ports) of a family with such a listener, or with firewall_forward deny any TCP and UDP but
+ * firewall_bypass (strict: every protocol but ICMP, ICMPv6 and those firewall_bypass names) whose destination is
+ * not in a network of firewall_interfaces. The states are read from pf's netlink family (pfctl, PFNL_CMD_GETSTATES,
+ * as pfctl -s states reads them; OpenBSD: DIOCGETSTATES of /dev/pf) and each is ended by its id (pfctl -k id); the
+ * connection's next packet meets the anchor. The connections of this machine (SSH to it among them) are never
+ * touched. OpenBSD's divert-to translates nothing: the connections titer took are told by the mark the anchor's
+ * divert-to rules leave in their states (PF_OURS_MSS), and the states of other rdomains (whose networks may be the
+ * LAN's too) are left alone. */
+typedef struct {
+    uint64_t id;                    /* as the netlink family sends them, the numbers pfctl -s states -v prints */
+    uint32_t creatorid;
+    uint8_t  af, proto, dir;
+    char     ifname[IFNAMSIZ], orig[IFNAMSIZ];
+    struct pf_addr addr[2][2];      /* [wire, stack][index]; inbound: index 0 the source, 1 the destination */
+    uint16_t port[2][2];            /* network order */
+    int32_t  rtable;                /* OpenBSD: the rdomain of its wire side */
+    bool     ours;                  /* OpenBSD: made by a divert-to rule of the anchor (PF_OURS_MSS) */
+} pf_st;
+typedef struct { struct sockaddr_storage a, m; bool lan; } pf_if_addr;
+
+static bool pf_addr_is(const struct pf_addr *x, int af, const struct sockaddr_storage *a,
+                       const struct sockaddr_storage *mask)
+{
+    if (a->ss_family != af)
+        return false;
+    const uint8_t *p = af == AF_INET ? (const uint8_t *)&((const struct sockaddr_in *)a)->sin_addr :
+                                       (const uint8_t *)&((const struct sockaddr_in6 *)a)->sin6_addr;
+    const uint8_t *m = NULL;
+    if (mask && mask->ss_family == af)
+        m = af == AF_INET ? (const uint8_t *)&((const struct sockaddr_in *)mask)->sin_addr :
+                            (const uint8_t *)&((const struct sockaddr_in6 *)mask)->sin6_addr;
+    size_t n = af == AF_INET ? 4 : 16;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t k = m ? m[i] : 0xff;
+        if ((x->addr8[i] & k) != (p[i] & k))
+            return false;
+    }
+    return true;
+}
+
+static bool pf_local(const struct pf_addr *x, int af, const pf_if_addr *ifs, size_t n)
+{
+    if (af == AF_INET ? (ntohl(x->v4.s_addr) >> 24) == 127 : IN6_IS_ADDR_LOOPBACK(&x->v6))
+        return true;
+    for (size_t i = 0; i < n; i++)
+        if (pf_addr_is(x, af, &ifs[i].a, NULL))
+            return true;
+    return false;
+}
+
+static bool pf_in_lan(const struct pf_addr *x, int af, const pf_if_addr *ifs, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (ifs[i].lan && pf_addr_is(x, af, &ifs[i].a, &ifs[i].m))
+            return true;
+    return false;
+}
+
+static bool pf_state_refused(const config *c, const plan *p, const pf_st *st, const pf_if_addr *ifs, size_t nifs)
+{
+    if (st->dir != PF_IN || (st->af != AF_INET && st->af != AF_INET6) || st->ours)
+        return false;
+#ifdef __OpenBSD__
+    if (st->rtable != getrtable())
+        return false;                           /* another rdomain's, whose networks may be the LAN's too */
+#endif
+    int f = st->af == AF_INET6;
+    if (memcmp(st->addr[0], st->addr[1], sizeof st->addr[0]) || memcmp(st->port[0], st->port[1], sizeof st->port[0]))
+        return false;                           /* translated: titer's redirect, or a port forward */
+    const char *ifn = st->orig[0] ? st->orig : st->ifname;
+    const struct pf_addr *src = &st->addr[0][0], *dst = &st->addr[0][1];
+#ifdef __OpenBSD__
+    /* a floating state (state-policy floating, OpenBSD's default) names no interface ("all"): it is the LAN's when
+     * its source is in a network of firewall_interfaces */
+    if (!strcmp(ifn, "all")) {
+        if (!c->fw_any_iface && c->n_fw_ifaces && !pf_in_lan(src, st->af, ifs, nifs))
+            return false;
+    } else
+#endif
+    if (!c->fw_any_iface && c->n_fw_ifaces && !if_name_match(c, ifn))
+        return false;
+    if (pf_local(dst, st->af, ifs, nifs) || pf_local(src, st->af, ifs, nifs))
+        return false;
+    uint8_t proto = st->proto;
+    bool tu = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
+    uint16_t dport = tu ? ntohs(st->port[0][1]) : 0;
+    bool tcp = p->l[P_NAT][f] || p->l[P_TPROXY][f], udp = p->l[P_QUIC][f] != NULL;
+    bool guard = proto == IPPROTO_TCP ? tcp && ct_taken(c, false, dport) :
+                 proto == IPPROTO_UDP ? udp && ct_taken(c, true, dport) : false;
+    bool deny = c->fw_forward_deny &&
+                (tu ? !sys_bypassed(c, proto, dport)
+                    : c->fw_forward_strict && proto != IPPROTO_ICMP && proto != IPPROTO_ICMPV6 &&
+                      !sys_bypassed(c, proto, 0));
+    if (!guard && deny && pf_in_lan(dst, st->af, ifs, nifs))
+        return false;                           /* deny only: between the LAN's own networks it is not refused */
+    return guard || deny;
+}
+
+#ifdef __OpenBSD__
+/* every state of pf (DIOCGETSTATES, as pfctl -s states reads them); NULL with *err on failure */
+static pf_st *pf_states_read(size_t *count, int *err)
+{
+    *count = 0;
+    int dev = open("/dev/pf", O_RDWR | O_CLOEXEC);
+    if (dev < 0) {
+        *err = -errno;
+        return NULL;
+    }
+    struct pfioc_states ps;
+    char *buf = NULL;
+    size_t len = 0;
+    for (int tries = 0; tries < 16; tries++) {
+        ps.ps_len = len;
+        ps.ps_buf = buf;
+        if (ioctl(dev, DIOCGETSTATES, &ps) != 0) {
+            *err = -errno;
+            free(buf);
+            close(dev);
+            return NULL;
+        }
+        if (len && ps.ps_len + sizeof(struct pfioc_states) < len)
+            break;                              /* all of them fitted */
+        if (!len && !ps.ps_len)
+            break;                              /* no state */
+        len = (len ? len : ps.ps_len) * 2;
+        char *t = realloc(buf, len);
+        if (!t) {
+            *err = -ENOMEM;
+            free(buf);
+            close(dev);
+            return NULL;
+        }
+        buf = t;
+    }
+    close(dev);
+    size_t n = len ? ps.ps_len / sizeof(struct pfsync_state) : 0;
+    pf_st *v = n ? calloc(n, sizeof *v) : NULL;
+    if (n && !v) {
+        *err = -ENOMEM;
+        free(buf);
+        return NULL;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        struct pfsync_state ss;
+        memcpy(&ss, buf + i * sizeof ss, sizeof ss);
+        pf_st *st = &v[k];
+        st->id = be64toh(ss.id);
+        st->creatorid = ntohl(ss.creatorid);
+        st->af = ss.af;
+        st->proto = ss.proto;
+        st->dir = ss.direction;
+        snprintf(st->ifname, sizeof st->ifname, "%.*s", (int)strnlen(ss.ifname, sizeof ss.ifname), ss.ifname);
+        for (int w = 0; w < 2; w++)             /* PF_SK_WIRE, PF_SK_STACK */
+            for (int x = 0; x < 2; x++) {
+                memcpy(&st->addr[w][x], &ss.key[w].addr[x], sizeof st->addr[w][x]);
+                st->port[w][x] = ss.key[w].port[x];
+            }
+        st->rtable = ntohs(ss.key[PF_SK_WIRE].rdomain);
+        st->ours = ntohs(ss.max_mss) == PF_OURS_MSS && ss.direction == PF_IN;
+        if (st->id)
+            k++;
+    }
+    free(buf);
+    *count = k;
+    return v;
+}
+#else
+/* the attributes of one netlink message or nested attribute: a walk that stops at the first malformed one */
+#define PF_NLA_EACH(a, base, len) \
+    for (const struct nlattr *a = (const struct nlattr *)(base); \
+         (const char *)a + sizeof *a <= (const char *)(base) + (len) && a->nla_len >= sizeof *a && \
+         (const char *)a + a->nla_len <= (const char *)(base) + (len); \
+         a = (const struct nlattr *)((const char *)a + NLA_ALIGN(a->nla_len)))
+
+static const void *pf_nla_data(const struct nlattr *a) { return (const char *)a + NLA_HDRLEN; }
+static size_t pf_nla_len(const struct nlattr *a) { return a->nla_len - NLA_HDRLEN; }
+
+static void pf_nla_key(const struct nlattr *k, struct pf_addr addr[2], uint16_t port[2])
+{
+    PF_NLA_EACH(a, pf_nla_data(k), pf_nla_len(k)) {
+        size_t l = pf_nla_len(a);
+        int t = a->nla_type & NLA_TYPE_MASK;
+        if ((t == PF_STK_ADDR0 || t == PF_STK_ADDR1) && (l == 4 || l == 16))
+            memcpy(&addr[t == PF_STK_ADDR1], pf_nla_data(a), l);
+        else if ((t == PF_STK_PORT0 || t == PF_STK_PORT1) && l >= 2)
+            memcpy(&port[t == PF_STK_PORT1], pf_nla_data(a), 2);
+    }
+}
+
+/* every state of pf, from its netlink family (a dump of PFNL_CMD_GETSTATES); NULL with *err on failure */
+static pf_st *pf_states_read(size_t *count, int *err)
+{
+    *count = 0;
+    struct snl_state ss;
+    if (!snl_init(&ss, NETLINK_GENERIC)) {
+        *err = -errno;
+        return NULL;
+    }
+    uint16_t fam = snl_get_genl_family(&ss, PFNL_FAMILY_NAME);
+    struct snl_writer nw;
+    snl_init_writer(&ss, &nw);
+    struct nlmsghdr *h = fam ? snl_create_genl_msg_request(&nw, fam, PFNL_CMD_GETSTATES) : NULL;
+    if (h)
+        h->nlmsg_flags |= NLM_F_DUMP;
+    if (!h || !(h = snl_finalize_msg(&nw)) || !snl_send_message(&ss, h)) {
+        *err = fam ? -EIO : -ENOENT;
+        snl_free(&ss);
+        return NULL;
+    }
+    uint32_t seq = h->nlmsg_seq;
+    pf_st *v = NULL;
+    size_t n = 0, cap = 0;
+    struct nlmsghdr *m;
+    while ((m = snl_read_message(&ss)) != NULL) {
+        if (m->nlmsg_seq != seq)
+            continue;
+        if (m->nlmsg_type == NLMSG_DONE)
+            break;
+        if (m->nlmsg_type == NLMSG_ERROR) {
+            const struct nlmsgerr *e = (const struct nlmsgerr *)(m + 1);
+            if (m->nlmsg_len >= NLMSG_HDRLEN + sizeof *e && e->error) {
+                *err = e->error < 0 ? e->error : -e->error;
+                free(v);
+                snl_free(&ss);
+                return NULL;
+            }
+            break;
+        }
+        size_t off = NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(struct genlmsghdr));
+        if (m->nlmsg_len < off)
+            continue;
+        if (n == cap) {
+            pf_st *t = realloc(v, (cap = cap ? cap * 2 : 256) * sizeof *t);
+            if (!t) {
+                *err = -ENOMEM;
+                break;
+            }
+            v = t;
+        }
+        pf_st *st = &v[n];
+        memset(st, 0, sizeof *st);
+        PF_NLA_EACH(a, (const char *)m + off, m->nlmsg_len - off) {
+            size_t l = pf_nla_len(a);
+            const void *d = pf_nla_data(a);
+            switch (a->nla_type & NLA_TYPE_MASK) {
+            case PF_ST_ID: if (l == 8) memcpy(&st->id, d, 8); break;
+            case PF_ST_CREATORID: if (l == 4) memcpy(&st->creatorid, d, 4); break;
+            case PF_ST_IFNAME: snprintf(st->ifname, sizeof st->ifname, "%.*s", (int)strnlen(d, l), (const char *)d); break;
+            case PF_ST_ORIG_IFNAME: snprintf(st->orig, sizeof st->orig, "%.*s", (int)strnlen(d, l), (const char *)d); break;
+            case PF_ST_KEY_WIRE: pf_nla_key(a, st->addr[0], st->port[0]); break;
+            case PF_ST_KEY_STACK: pf_nla_key(a, st->addr[1], st->port[1]); break;
+            case PF_ST_AF: if (l >= 1) st->af = *(const uint8_t *)d; break;
+            case PF_ST_PROTO: if (l >= 1) st->proto = *(const uint8_t *)d; break;
+            case PF_ST_DIRECTION: if (l >= 1) st->dir = *(const uint8_t *)d; break;
+            default: break;
+            }
+        }
+        if (st->id)
+            n++;
+    }
+    snl_free(&ss);
+    *count = n;
+    return v;
+}
+#endif
+
+static ct_result pf_states_end(const config *c, const plan *p)
+{
+    ct_result res = { 0, 0, 0 };
+    struct ifaddrs *ia = NULL;
+    if (getifaddrs(&ia) != 0) {
+        res.err = -errno;
+        return res;
+    }
+    size_t nifs = 0, cap = 0;
+    pf_if_addr *ifs = NULL;
+    for (struct ifaddrs *x = ia; x; x = x->ifa_next) {
+        if (!x->ifa_addr || (x->ifa_addr->sa_family != AF_INET && x->ifa_addr->sa_family != AF_INET6))
+            continue;
+#ifdef __OpenBSD__
+        if (!if_here(ia, x->ifa_name))
+            continue;                           /* another rdomain's: not this machine's own for pf's rules */
+#endif
+        if (nifs == cap) {
+            pf_if_addr *t = realloc(ifs, (cap = cap ? cap * 2 : 32) * sizeof *t);
+            if (!t)
+                break;
+            ifs = t;
+        }
+        memset(&ifs[nifs], 0, sizeof ifs[nifs]);
+        size_t l = x->ifa_addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+        memcpy(&ifs[nifs].a, x->ifa_addr, l);
+        if (x->ifa_netmask)
+            memcpy(&ifs[nifs].m, x->ifa_netmask, l);
+        ifs[nifs].m.ss_family = x->ifa_addr->sa_family;
+        ifs[nifs].lan = !c->fw_any_iface && if_name_match(c, x->ifa_name);
+        nifs++;
+    }
+    freeifaddrs(ia);
+    size_t n = 0;
+    pf_st *sts = pf_states_read(&n, &res.err);
+    for (size_t i = 0; i < n; i++) {
+        if (!pf_state_refused(c, p, &sts[i], ifs, nifs))
+            continue;
+        char id[40], out[256];
+        snprintf(id, sizeof id, "%016jx/%08x", (uintmax_t)sts[i].id, sts[i].creatorid);
+        const char *args[] = { "-k", "id", "-k", id, NULL };
+        if (run("pfctl", args, NULL, out, sizeof out) == 0)
+            res.gone++;
+        else
+            res.left++;
+    }
+    free(sts);
+    free(ifs);
+    return res;
+}
+#endif
 
 /* applies the system plan of text (the configuration real, read by root): what it no longer asks for is taken
  * back, then each change is made; nothing half made on a failure. The exit status; the number of changes asked for
@@ -2151,9 +3645,15 @@ static int apply_text(const char *text, const char *real, unsigned *made, char *
     }
     snprintf(user, usercap, "%s", c.user[0] ? c.user : "titer");
     sbuf b;
-    sbuf_init(&b, 1 << 16);
+    sbuf_init(&b, 1 << 20);
     unsigned route;
     ruleset(&c, &p, uid, &b, &route);
+    if (b.failed) {
+        fprintf(stderr, "titer system apply: the firewall's rules could not be made (out of memory or over 1 MiB): "
+                "nothing changed\n");
+        sbuf_free(&b);
+        return 1;
+    }
     change w[8];
     unsigned n = wanted(&c, &p, route, real, w);
     *made = n;
@@ -2191,11 +3691,25 @@ static int apply_text(const char *text, const char *real, unsigned *made, char *
      * would keep switching them past the forward chain: connections forwarded before the table, or before a wider
      * guard); what stays is reported, the apply stands (the guard still resets them at their next packet, unless
      * they are offloaded) */
+#ifndef __linux__
+#ifdef __FreeBSD__
+    if (ok && c.firewall && ipfw_keep(&p))
+        ipfw_warn(&c, ipfw_keep(&p));
+#endif
+    if (ok && c.firewall && c.fw_forward_deny && if_nametoindex("pflog0") == 0)
+        fprintf(stderr, "titer system apply: warning: no pflog0: the drops of firewall_forward deny are made but not "
+                "counted nor logged (" PFLOG_HINT ")\n");
+    if (ok && b.p && strstr(b.p, PF_GUARD)) {
+        ct_result r = pf_states_end(&c, &p);
+        if (r.gone)
+            printf("titer system: %ld forwarded connection(s) of the redirected ports ended (pf states)\n", r.gone);
+#else
     if (ok && b.p && strstr(b.p, "\tchain forward {\n")) {
         ct_result r = ct_flush(&c, &p);
         if (r.gone)
             printf("titer system: %ld forwarded connection(s) of the redirected ports taken out of connection "
                    "tracking\n", r.gone);
+#endif
         if (r.left || (r.err && !r.gone))
             fprintf(stderr, "titer system apply: warning: %ld forwarded connection(s) of the redirected ports stay "
                     "tracked%s%s%s\n", r.left, r.err ? " (connection tracking: " : "", r.err ? strerror(-r.err) : "",
@@ -2326,6 +3840,41 @@ static int cmd_status(bool json)
         char what[320];
         describe(&j.c[i], what, sizeof what);
         const char *when = now[0] && strcmp(j.c[i].boot, now) ? "of an earlier boot: gone already" : "this boot";
+#ifndef __linux__
+        /* whether the anchor holds rules now, read from pf (root alone may: /dev/pf) */
+        if (j.c[i].kind == K_PF && geteuid() == 0) {
+            static const char *const args[] = { "-a", PF_ANCHOR, "-sr", NULL };
+            static char out[1 << 16];
+            unsigned rules = 0;
+            bool cut;
+            if (run_x("pfctl", args, NULL, out, sizeof out, false, &cut) == 0) {
+                for (const char *q = out; *q; q++)    /* run() made the lines one: each rule starts with its action */
+                    rules += (q == out || q[-1] == ' ') && (!strncmp(q, "pass ", 5) || !strncmp(q, "block ", 6) ||
+                                                           !strncmp(q, "match ", 6));
+                snprintf(what + strlen(what), sizeof what - strlen(what), cut ? ": loaded, at least %u rule(s)" :
+                         rules ? ": loaded, %u rule(s)" : ": not loaded (no rule in pf)", rules);
+            }
+        }
+#ifdef __FreeBSD__
+        /* whether ipfw holds titer's rules now (root alone may read them) */
+        if (j.c[i].kind == K_IPFW && geteuid() == 0) {
+            static const char *const args[] = { "-S", "list", "50-59", NULL };
+            static char out[1 << 14];
+            unsigned rules = 0;
+            bool cut = false;
+            if (ipfw_loaded() && run_x("ipfw", args, NULL, out, sizeof out, false, &cut) == 0)
+                for (const char *q = out; (q = strstr(q, " set " IPFW_SET " ")) != NULL; q++)
+                    rules++;
+            snprintf(what + strlen(what), sizeof what - strlen(what), cut ? ": loaded, at least %u rule(s)" :
+                     rules ? ": loaded, %u rule(s)" :
+                     !ipfw_loaded() ? ": not loaded (ipfw is not loaded)" : ": not loaded (no rule in set " IPFW_SET ")",
+                     rules);
+            char nums[128];
+            if (ipfw_loaded() && ipfw_foreign(nums, sizeof nums) > 0)
+                snprintf(what + strlen(what), sizeof what - strlen(what), "; rules %s of another set come first", nums);
+        }
+#endif
+#endif
         printf("  %2u. %s (%s%s%s, %s)\n", i + 1, what, OWNER[j.c[i].owner], j.c[i].src[0] ? " " : "", j.c[i].src, when);
     }
     return 0;
@@ -2389,12 +3938,31 @@ int sys_ctl(int argc, char **argv)
     return -1;
 }
 
+#ifdef __linux__
+#define FW_WHAT "table inet titer"
+#else
+#define FW_WHAT "pf anchor " PF_ANCHOR
+#endif
+
 void sys_start_check(const config *c)
 {
     if (!c->firewall && !c->forwarding)
         return;
     static journal j;
     char err[512];
+    if (geteuid() != 0) {
+        /* The journal is root's: a daemon of another user (User=titer) reads it only where its mode allows, and
+         * is never given more. Not readable: the check cannot be made from here, and the apply that precedes the
+         * service is the one to say it failed. */
+        int fd = open(journal_path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0)
+            close(fd);
+        else if (errno == EACCES || errno == EPERM) {
+            log_debug("system changes: %s is not readable by this user: the firewall check at the start is left to "
+                      "titer system apply", journal_path());
+            return;
+        }
+    }
     if (!load(&j, false, err, sizeof err)) {
         log_warn("system changes: %s", err);
         return;
@@ -2403,10 +3971,14 @@ void sys_start_check(const config *c)
     here(now, sizeof now);
     bool fw = !c->firewall;
     for (unsigned i = 0; i < j.n; i++)
+#ifdef __linux__
         if (j.c[i].kind == K_NFT && j.c[i].owner == O_TITER && (!now[0] || !strcmp(j.c[i].boot, now)))
+#else
+        if (j.c[i].kind == K_PF && j.c[i].owner == O_TITER && (!now[0] || !strcmp(j.c[i].boot, now)))
+#endif
             fw = true;
     if (!fw)
-        log_warn("firewall yes, but titer system apply has not loaded the table inet titer in this boot (the packaged "
-                 "services run it before titer; a titer started otherwise needs it first, as root): no connection is "
-                 "sent to titer yet");
+        log_warn("firewall yes, but titer system apply has not loaded the %s in this boot (the packaged services run "
+                 "it before titer; a titer started otherwise needs it first, as root): no connection is sent to titer "
+                 "yet", FW_WHAT);
 }

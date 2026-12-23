@@ -51,6 +51,9 @@ typedef struct denypage denypage;
 const denypage *live_deny_page(const config *cfg);
 /* The template of error_page read for this version; NULL: the built-in page. */
 const denypage *live_error_page(const config *cfg);
+/* The templates of auth_page and limit_page read for this version; NULL: the built-in page. */
+const denypage *live_auth_page(const config *cfg);
+const denypage *live_limit_page(const config *cfg);
 
 /* The names of the settings that differ between a and b and that only a new process can
  * apply, comma-separated ("listen, workers"); "" when none differ. */

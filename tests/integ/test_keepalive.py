@@ -6,8 +6,9 @@
 Two titers run on the router: one with `keepalive 2s 1s 2` (a peer that stops answering is gone after
 about 2 s + 2 * 1 s) and one with `keepalive off`, both with idle_timeout 60s, so that only keepalive can end
 a connection within the test. The client opens relayed connections through a proxy listener (CONNECT) and a
-transparent listener (an nft redirect), checks each with an echo, and then a few of them vanish without a FIN
-or a reset: nft in the client's namespace drops every packet of their client ports, as a pulled cable does
+transparent listener (a redirect: nftables, pf rdr on FreeBSD, divert-to on OpenBSD), checks each with an echo,
+and then a few of them vanish without a FIN or a reset: a filter of the client's namespace (netlab.drop_port) drops
+every packet of their client ports, as a pulled cable does
 (the client's sockets stay open; the router's interface stays up). In the same way the server's namespace
 drops every packet of one server port, so an upstream vanishes. One vanished connection is in the middle of
 a download, so titer's send queue towards the client is not empty: keepalive probes are not sent then, only
@@ -142,8 +143,8 @@ for line in sys.stdin:
         print("error %s" % e, flush=True)
 """
 
-lab = netlab.Lab("table ip ka {\n chain pre {\n  type nat hook prerouting priority dstnat;\n"
-                 "  iifname \"c0\" tcp dport 9100 redirect to :8443\n }\n}\n")
+lab = netlab.Lab("")
+netlab.redirect("c0", "10.2.0.2", 9100, "10.1.0.1", 8443)     # tp_gone's connection to the transparent listener
 srv = lab.start(lab.server, sys.executable, "-I", "-c", SERVER, stdout=subprocess.PIPE, text=True)
 assert srv.stdout.readline().strip() == "ready"
 
@@ -152,7 +153,9 @@ ERR = os.path.join(work, "titer.err")
 open(os.path.join(work, "r.conf"), "w").write("* -> allow\n")
 common = f"rules {work}/r.conf\nworkers 2\nidle_timeout 60s\nhello_timeout 2s\nconnect_timeout 2s\n"
 open(os.path.join(work, "k.conf"), "w").write(
-    "listen 10.1.0.1:3910 proxy\nlisten 10.1.0.1:3912 socks\nlisten 0.0.0.0:8443 transparent\nkeepalive 2s 1s 2\n"
+    "listen 10.1.0.1:3910 proxy\nlisten 10.1.0.1:3912 socks\n"
+    # OpenBSD's divert-to reaches only a socket bound to the address it names
+    f"listen {'10.1.0.1' if netlab.OPENBSD else '0.0.0.0'}:8443 transparent\nkeepalive 2s 1s 2\n"
     f"admin 127.0.0.1:9180\naccess_log {ACCESS_K}\n" + common)
 open(os.path.join(work, "o.conf"), "w").write(
     f"listen 10.1.0.1:3911 proxy\nkeepalive off\naccess_log {ACCESS_O}\n" + common)
@@ -184,36 +187,52 @@ check("stream_gone: the download runs", ask("stream", "stream_gone") == "ok")
 
 
 def ss(sport):
-    return netlab.sh("ss", "-Htno", "state", "established", f"( sport = :{sport} )").stdout
+    """the router's TCP sockets of local port sport, as `ss -Htno state established` prints them. FreeBSD: from
+    `netstat -anx`, a socket shown with timer:(keepalive,...) when its keep timer is below a minute: FreeBSD keeps
+    that timer on every socket (net.inet.tcp.always_keepalive) at the system's two hours, a socket with titer's
+    keepalive at its IDLE"""
+    if netlab.LINUX:
+        return netlab.sh("ss", "-Htno", "state", "established", f"( sport = :{sport} )").stdout
+    out = []
+    for x in (l.split() for l in netlab.sh("netstat", "-anx", "-p", "tcp").stdout.splitlines()):
+        if len(x) < 19 or not x[0].startswith("tcp") or x[4] == "*.*" or x[3].rsplit(".", 1)[-1] != str(sport):
+            continue
+        keep = float(x[15])
+        out.append("0 0 %s:%s %s:%s %s" % (*x[3].rsplit(".", 1), *x[4].rsplit(".", 1),
+                                           f"timer:(keepalive,{keep}s,0)" if 0 < keep < 60 else ""))
+    return "\n".join(out)
+
+
+# OpenBSD shows a socket's timers only through the kernel's memory (netstat -P, kmem), and its keepalive times are
+# the system's: the timers are not checked there, the ends of the vanished peers below are
+TIMERS = not netlab.OPENBSD
+if not TIMERS:
+    print("SKIP: the keepalive timers of the sockets (OpenBSD shows no socket's timers to the lab)", flush=True)
 
 
 # a socket shows its keepalive timer once its last data is acknowledged (until then the retransmission timer)
-check("keepalive timer on the sockets of the titer with keepalive",
+TIMERS and check("keepalive timer on the sockets of the titer with keepalive",
       wait_for(lambda: "timer:(keepalive" in ss(3910), 3), ss(3910))
 # the other TCP listeners: a socks listener's and the admin endpoint's accepted sockets (a connection that sent
 # nothing yet: its timer is the keepalive timer at once)
 sk = lab.start(lab.client, sys.executable, "-I", "-c", "import socket, sys\ns = socket.create_connection(('10.1.0.1', 3912), 5)\n"
                "print(s.getsockname()[1], flush=True)\nsys.stdin.read()", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 skp = sk.stdout.readline().strip()
-check("socks listener: the accepted socket has the keepalive timer",
+TIMERS and check("socks listener: the accepted socket has the keepalive timer",
       wait_for(lambda: any(f"10.1.0.2:{skp} " in r and "timer:(keepalive" in r for r in ss(3912).splitlines()), 3), ss(3912))
 adm = socket.create_connection(("127.0.0.1", 9180), 5)
 ap = adm.getsockname()[1]
-check("admin endpoint: the accepted socket has the keepalive timer",
+TIMERS and check("admin endpoint: the accepted socket has the keepalive timer",
       wait_for(lambda: any(f"127.0.0.1:{ap} " in r and "timer:(keepalive" in r for r in ss(9180).splitlines()), 3), ss(9180))
 adm.close()
 sk.kill()
-check("no keepalive timer with keepalive off", ss(3911).strip() and "keepalive" not in ss(3911), ss(3911))
+TIMERS and check("no keepalive timer with keepalive off", ss(3911).strip() and "keepalive" not in ss(3911), ss(3911))
 
 # vanish: every packet of those client ports dropped in the client's namespace, of the server port 9002 in
 # the server's (no FIN, no reset, the sockets stay open)
 gone = [ports["px_gone"], ports["tp_gone"], ports["stream_gone"], ports["off_gone"]]
-drop = ", ".join(str(p) for p in gone)
-lab.client.run("nft", "-f", "-", input="table inet vanish {\n chain o { type filter hook output priority 0; "
-               f"tcp sport {{ {drop} }} drop; }}\n chain i {{ type filter hook input priority 0; tcp dport {{ {drop} }} "
-               "drop; }\n}\n")
-lab.server.run("nft", "-f", "-", input="table inet vanish {\n chain o { type filter hook output priority 0; "
-               "tcp sport 9002 drop; }\n chain i { type filter hook input priority 0; tcp dport 9002 drop; }\n}\n")
+netlab.drop_port(lab.client, gone)
+netlab.drop_port(lab.server, 9002)
 t0 = time.monotonic()
 
 
@@ -234,6 +253,13 @@ def ended(log, port):
 
 
 want = {"px_gone": "client-gone", "tp_gone": "client-gone", "stream_gone": "client-gone", "up_gone": "upstream-gone"}
+# OpenBSD has no keepalive times per socket: an idle connection (no data waiting) whose peer vanished is ended by the
+# system's keepalive (sysctl net.inet.tcp.keepidle, two hours by default) or idle_timeout. stream_gone, with data
+# waiting, is titer's own check there too (titer.conf(5) keepalive).
+IDLE = not netlab.OPENBSD
+if not IDLE:
+    print("SKIP: px_gone, tp_gone, up_gone: idle peers, ended by OpenBSD's system-wide keepalive times", flush=True)
+    want = {"stream_gone": "client-gone"}
 wait_for(lambda: all(ended(ACCESS_K, ports[n]) for n in want), 15)
 dt = time.monotonic() - t0
 for n, w in want.items():
@@ -248,9 +274,10 @@ check("the vanished peers ended within 2-12 s (keepalive 2s 1s 2), not at idle_t
 wait_for(lambda: False, max(0.0, 8 - (time.monotonic() - t0)))
 check("alive: a quiet client is still relayed after 8 s", ask("echo", "alive") == "ok"
       and ended(ACCESS_K, ports["alive"]) is None)
-check("up_gone: the client of the vanished upstream got the close", ask("echo", "up_gone") != "ok")
+IDLE and check("up_gone: the client of the vanished upstream got the close", ask("echo", "up_gone") != "ok")
+off = [x for x in netlab.tcp_sockets() if x["state"] == "ESTAB" and x["lport"] == 3911 and x["fport"] == ports["off_gone"]]
 check("keepalive off: the vanished client is still established after 8 s",
-      f"10.1.0.2:{ports['off_gone']}" in ss(3911) and ended(ACCESS_O, ports["off_gone"]) is None, ss(3911))
+      off and ended(ACCESS_O, ports["off_gone"]) is None, off)
 
 metrics = urllib.request.urlopen("http://127.0.0.1:9180/metrics", timeout=5).read().decode()
 
@@ -260,8 +287,9 @@ def counter(result):
     return int(m.group(1)) if m else None
 
 
-check("metrics: client-gone counted three times", counter("client-gone") == 3, f"{counter('client-gone')}")
-check("metrics: upstream-gone counted once", counter("upstream-gone") == 1, f"{counter('upstream-gone')}")
+check(f"metrics: client-gone counted {3 if IDLE else 1} times", counter("client-gone") == (3 if IDLE else 1),
+      f"{counter('client-gone')}")
+IDLE and check("metrics: upstream-gone counted once", counter("upstream-gone") == 1, f"{counter('upstream-gone')}")
 
 # a reload applies to new sockets: the titer with keepalive off reloaded with keepalive on
 with open(os.path.join(work, "o.conf")) as f:
@@ -273,8 +301,9 @@ check("keepalive off -> on: reloaded", wait_for(lambda: "reloaded" in open(ERR).
 cl2 = lab.start(lab.client, sys.executable, "-I", "-c", CLIENT, "new=proxy:3911:10.2.0.2:9000", stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, text=True)
 newp = json.loads(cl2.stdout.readline() or "{}").get("new")
-row = [r for r in ss(3911).splitlines() if f"10.1.0.2:{newp} " in r]
-check("after the reload a new connection has the keepalive timer", newp and row and "timer:(keepalive" in row[0], row)
+row = [r for r in ss(3911).splitlines() if f"10.1.0.2:{newp} " in r] if TIMERS else []
+TIMERS and check("after the reload a new connection has the keepalive timer", newp and row and "timer:(keepalive" in row[0],
+                 row)
 print(f"test_keepalive: {passed} passed, {failed} failed")
 shutil.rmtree(work, ignore_errors=True)
 sys.exit(1 if failed else 0)

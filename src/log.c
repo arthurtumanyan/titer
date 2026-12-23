@@ -18,12 +18,16 @@
 #include <stdlib.h>
 
 #include "log.h"
+#ifdef __FreeBSD__
+#include "capsicum.h"
+#endif
 #ifdef __OpenBSD__
 /* <syslog.h> is not included: its LOG_INFO and LOG_DEBUG macros would replace log.h's levels */
 int sendsyslog(const char *msg, size_t len, int flags);
 #endif
 #include "sbuf.h"
 #include "upgrade.h"
+#include "util.h"
 
 static atomic_int g_level = LOG_INFO;     /* a reload changes it while threads log */
 static bool g_ts;
@@ -47,15 +51,36 @@ static void syslog_connect(void)
 
 /* One datagram per line, never blocking: a full syslog socket drops the line instead of stalling a
  * worker. A restarted syslog daemon refuses the old peer; connect() again on the same socket (the
- * descriptor never changes, so threads sending meanwhile are safe) and send once more. */
-static void syslog_send(int level, const char *msg, size_t len)
+ * descriptor never changes, so threads sending meanwhile are safe) and send once more. The old peer gone:
+ * ECONNREFUSED on Linux; ECONNRESET on FreeBSD, whose closed datagram socket drops its senders (unp_drop),
+ * then ENOTCONN. */
+static bool syslog_peer_gone(int e)
 {
-    char line[1200];
+    return e == ECONNREFUSED || e == ECONNRESET || e == ENOTCONN || e == EDESTADDRREQ;
+}
+
+/* The time of a syslog line. OpenBSD: none, as syslog(3) sends it there: syslogd stamps the line when it takes it,
+ * so that titer's lines carry the system's time whatever zone titer's process sees (a TZ in its environment, the
+ * zone of a chroot). Elsewhere the local time, as syslog(3) writes it. Returns the length written. */
+static int syslog_stamp(char *out, size_t size)
+{
+#ifdef __OpenBSD__
+    (void)out;
+    (void)size;
+    return 0;
+#else
     struct tm tm;
     time_t now = time(NULL);
     localtime_r(&now, &tm);
+    return (int)strftime(out, size, "%b %e %H:%M:%S ", &tm);
+#endif
+}
+
+static void syslog_send(int level, const char *msg, size_t len)
+{
+    char line[1200];
     int h = snprintf(line, sizeof line, "<%d>", PRI[level < 0 ? 0 : level > 3 ? 3 : level]);
-    h += (int)strftime(line + h, sizeof line - (size_t)h, "%b %e %H:%M:%S ", &tm);
+    h += syslog_stamp(line + h, sizeof line - (size_t)h);
     h += snprintf(line + h, sizeof line - (size_t)h, "titer[%ld]: ", (long)getpid());
     if (len > sizeof line - (size_t)h)
         len = sizeof line - (size_t)h;
@@ -67,7 +92,7 @@ static void syslog_send(int level, const char *msg, size_t len)
 #endif
     if (send(g_syslog, line, n, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0)
         return;
-    if (errno == ECONNREFUSED || errno == ENOTCONN || errno == EDESTADDRREQ) {
+    if (syslog_peer_gone(errno)) {
         syslog_connect();
         ssize_t r = send(g_syslog, line, n, MSG_DONTWAIT | MSG_NOSIGNAL);
         (void)r;
@@ -90,6 +115,13 @@ static bool syslog_open(char *err, size_t errlen, const char *who)
         snprintf(err, errlen, "%s syslog: socket: %s", who, strerror(errno));
         return false;
     }
+#ifdef __FreeBSD__
+    /* FreeBSD queues a connected datagram socket's unread datagrams in its own send buffer, net.local.dgram.maxdgram
+     * (8192 bytes) by default: a burst of lines while syslogd is busy would be dropped (ENOBUFS) past 8 KiB. 256 KiB,
+     * about what Linux's receiving socket holds (kern.ipc.maxsockbuf caps it; a refusal keeps the default) */
+    int sndbuf = 256 << 10;
+    (void)setsockopt(g_syslog, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+#endif
     struct sockaddr_un sa = { .sun_family = AF_UNIX, .sun_path = SYSLOG_PATH };
     if (connect(g_syslog, (struct sockaddr *)&sa, sizeof sa)) {
         snprintf(err, errlen, "%s syslog: %s: %s", who, SYSLOG_PATH, strerror(errno));
@@ -232,22 +264,25 @@ static void link_err(const char *who, const char *path, const char *link, char *
              "directories only root may change)", who, path, link, (unsigned)geteuid());
 }
 
-/* The directory of path (O_DIRLOOKUP), walked one name at a time from / (or the working directory):
- * missing directories made when mkdirs (mode 0750 before the umask, then handed to titer's user), no
- * link followed but those link_ok trusts. *last is the file's name in it; -1 with err naming who. */
-static int open_dir(const char *path, bool mkdirs, const char **last, const char *who, char *err, size_t errlen)
+/* The directory of path (O_DIRLOOKUP), walked one name at a time from / (or the working directory), or from the
+ * directory start that the first skip bytes of path name (start -1: none): missing directories made when mkdirs
+ * (mode 0750 before the umask, then handed to titer's user), no link followed but those link_ok trusts. *last is
+ * the file's name in it; -1 with err naming who. */
+static int open_dir_at(int start, size_t skip, const char *path, bool mkdirs, const char **last, const char *who,
+                       char *err, size_t errlen)
 {
     char buf[CFG_PATH_MAX];
-    if ((size_t)snprintf(buf, sizeof buf, "%s", path) >= sizeof buf) {
+    if ((size_t)snprintf(buf, sizeof buf, "%s", path) >= sizeof buf || skip > strlen(buf)) {
         snprintf(err, errlen, "%s %s: path too long", who, path);
         return -1;
     }
-    int dfd = open(buf[0] == '/' ? "/" : ".", O_DIRLOOKUP | O_DIRECTORY | O_CLOEXEC);
+    int dfd = start >= 0 ? fcntl(start, F_DUPFD_CLOEXEC, 3) :
+                           open(buf[0] == '/' ? "/" : ".", O_DIRLOOKUP | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         snprintf(err, errlen, "%s %s: %s", who, path, strerror(errno));
         return -1;
     }
-    char *p = buf, up[CFG_PATH_MAX + 2];
+    char *p = buf + (start >= 0 ? skip : 0), up[CFG_PATH_MAX + 2];
     for (;;) {
         while (*p == '/')
             p++;
@@ -271,11 +306,11 @@ static int open_dir(const char *path, bool mkdirs, const char **last, const char
             }
             fd = openat(dfd, p, fl | O_NOFOLLOW);
         }
-        if (fd < 0 && (errno == ELOOP || errno == ENOTDIR) && link_ok(dfd, p))
+        if (fd < 0 && (errno_is_link(errno) || errno == ENOTDIR) && link_ok(dfd, p))
             fd = openat(dfd, p, fl);
         if (fd < 0) {
             struct stat l;
-            if ((errno == ELOOP || errno == ENOTDIR) && fstatat(dfd, p, &l, AT_SYMLINK_NOFOLLOW) == 0 &&
+            if ((errno_is_link(errno) || errno == ENOTDIR) && fstatat(dfd, p, &l, AT_SYMLINK_NOFOLLOW) == 0 &&
                 S_ISLNK(l.st_mode))
                 link_err(who, path, buf, err, errlen);
             else
@@ -304,12 +339,39 @@ static int open_dir(const char *path, bool mkdirs, const char **last, const char
     return dfd;
 }
 
-#ifdef __OpenBSD__
-/* The access log's directory, reached by the walk of open_dir at the start (before unveil(2)) and kept open: a
- * reopen under unveil (a reload, a rotation) cannot walk from / again, since the directories above the unveiled
- * ones cannot be opened; it opens the file in this directory, with the same rules for links. */
+static int open_dir(const char *path, bool mkdirs, const char **last, const char *who, char *err, size_t errlen)
+{
+    return open_dir_at(-1, 0, path, mkdirs, last, who, err, errlen);
+}
+
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
+/* The access log's directory, reached by the walk of open_dir at the start (before unveil(2), before capability
+ * mode on FreeBSD) and kept open: a reopen under unveil or in capability mode (a reload, a rotation) cannot walk
+ * from / again, since the directories above the unveiled ones cannot be opened; it opens the file in this
+ * directory, with the same rules for links. */
+static bool sandboxed(void)
+{
+#ifdef __FreeBSD__
+    return capsicum_on();
+#else
+    return getenv("TITER_LANDLOCK") != NULL;
+#endif
+}
 static int g_access_dfd = -1;
 static char g_access_dir[CFG_PATH_MAX];
+
+/* a directory beneath the one kept (path starts with it and a slash): walked from the kept one, as Landlock's rule
+ * for the access log's directory allows (files and new directories beneath it). unveil(2) holds for everything
+ * beneath an unveiled directory, and capability mode lets openat(2) and mkdirat(2) reach beneath a directory's
+ * descriptor. 0: path is not beneath it; -1 with err; otherwise the directory's descriptor. */
+static int beneath_kept(const char *path, bool mkdirs, const char **last, const char *who, char *err, size_t errlen)
+{
+    size_t dl = strlen(g_access_dir);
+    if (g_access_dfd < 0 || !dl || strncmp(path, g_access_dir, dl) || path[dl] != '/' ||
+        !strchr(path + dl + 1, '/'))
+        return 0;
+    return open_dir_at(g_access_dfd, dl + 1, path, mkdirs, last, who, err, errlen);
+}
 
 /* the directory of path, open at the start for the access log: its descriptor and the file's name in it */
 static int kept_dir(const char *path, const char **last)
@@ -323,13 +385,41 @@ static int kept_dir(const char *path, const char **last)
 }
 #endif
 
+bool log_sandboxed(void)
+{
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
+    return sandboxed();
+#else
+    return false;
+#endif
+}
+
 static void close_dir(int dfd)
 {
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
     if (dfd == g_access_dfd)
         return;
 #endif
     close(dfd);
+}
+
+bool log_file_ok(int fd, bool regular, const char *who, const char *path, char *err, size_t errlen)
+{
+    struct stat st = { 0 };
+    if (fstat(fd, &st) != 0) {
+        snprintf(err, errlen, "%s %s: %s", who, path, strerror(errno));
+        return false;
+    }
+    if (regular && !S_ISREG(st.st_mode)) {
+        snprintf(err, errlen, "%s %s: not a regular file", who, path);
+        return false;
+    }
+    if (S_ISREG(st.st_mode) && (st.st_nlink != 1 || !owner_ok(st.st_uid))) {
+        snprintf(err, errlen, "%s %s: a file of uid %u with %u name(s); titer writes only to a file of root, of "
+                 "itself or of its user with one name", who, path, (unsigned)st.st_uid, (unsigned)st.st_nlink);
+        return false;
+    }
+    return true;
 }
 
 int log_open_file(const char *path, bool append, bool mkdirs, mode_t mode, const char *who, char *err,
@@ -337,11 +427,18 @@ int log_open_file(const char *path, bool append, bool mkdirs, mode_t mode, const
 {
     const char *name;
     int dfd;
-#ifdef __OpenBSD__
-    if (getenv("TITER_LANDLOCK")) {             /* unveil is in effect: only the directory kept since the start */
-        if ((dfd = kept_dir(path, &name)) < 0) {
-            snprintf(err, errlen, "%s %s: not in the directory open since the start; under unveil a new directory "
-                     "needs a restart", who, path);
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
+    if (sandboxed()) {                          /* unveil or capability mode: only the directory kept since the start */
+        if ((dfd = kept_dir(path, &name)) < 0 && (dfd = beneath_kept(path, mkdirs, &name, who, err, errlen)) <= 0) {
+            if (dfd < 0)
+                return -1;
+#ifdef __FreeBSD__
+            const char *box = "in capability mode";
+#else
+            const char *box = "under unveil";
+#endif
+            snprintf(err, errlen, "%s %s: not in or beneath the directory open since the start; %s a new directory "
+                     "elsewhere needs a restart", who, path, box);
             return -1;
         }
     } else
@@ -354,13 +451,13 @@ int log_open_file(const char *path, bool append, bool mkdirs, mode_t mode, const
     bool made = fd >= 0, exists = fd < 0 && errno == EEXIST;
     if (exists)
         fd = openat(dfd, name, fl | O_NOFOLLOW);
-    if (fd < 0 && errno == ELOOP && link_ok(dfd, name)) {
+    if (fd < 0 && errno_is_link(errno) && link_ok(dfd, name)) {
         fd = openat(dfd, name, fl);
         if (fd < 0 && errno == ENOENT)          /* root's link to a file still to be made */
             made = (fd = openat(dfd, name, fl | O_CREAT, mode)) >= 0;
     }
     if (fd < 0) {
-        if (errno == ELOOP)
+        if (errno_is_link(errno))
             link_err(who, path, path, err, errlen);
         else {                          /* the file's mode, or the directory's for a new one */
             char dir[CFG_PATH_MAX + 2];
@@ -372,10 +469,7 @@ int log_open_file(const char *path, bool append, bool mkdirs, mode_t mode, const
         return -1;
     }
     close_dir(dfd);
-    struct stat st = { 0 };
-    if (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) && (st.st_nlink != 1 || !owner_ok(st.st_uid)))) {
-        snprintf(err, errlen, "%s %s: a file of uid %u with %u name(s); titer writes only to a file of root, of "
-                 "itself or of its user with one name", who, path, (unsigned)st.st_uid, (unsigned)st.st_nlink);
+    if (!log_file_ok(fd, false, who, path, err, errlen)) {
         close(fd);
         return -1;
     }
@@ -440,10 +534,10 @@ bool access_log_open(const char *path, char *err, size_t errlen)
     }
     if ((g_access = log_file_open(path, "access_log", err, errlen)) < 0)
         return false;
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
     const char *name;
     char e[256];
-    if (g_access_dfd < 0 && !getenv("TITER_LANDLOCK") && (g_access_dfd = open_dir(path, false, &name, "access_log", e,
+    if (g_access_dfd < 0 && !sandboxed() && (g_access_dfd = open_dir(path, false, &name, "access_log", e,
                                                                                     sizeof e)) >= 0)
         snprintf(g_access_dir, sizeof g_access_dir, "%.*s", (int)(name - path > 0 ? name - path - 1 : 0), path);
 #endif

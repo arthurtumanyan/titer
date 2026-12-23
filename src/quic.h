@@ -41,6 +41,8 @@ typedef struct {
     uint8_t    iv[12];
     uint32_t   need;                 /* 0 until the handshake header is in, then 4 + body length */
     uint64_t   pns;                  /* packet numbers 0..63 already used (RFC 9000 section 12.3) */
+    bool       small;                /* the last feed authenticated an Initial in a datagram below
+                                      * QUIC_MIN_DGRAM and skipped it */
     uint8_t    seen[QUIC_HELLO_MAX / 8];
     uint8_t    buf[QUIC_HELLO_MAX];
 } quic_hello_state;

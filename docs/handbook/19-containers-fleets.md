@@ -32,11 +32,11 @@ The same titer runs on a server, in a container, in a Kubernetes pod and on a ro
 
 | What | Memory in titer | Kernel |
 |---|---|---|
-| relayed connection | 2144 bytes of state (2539 bytes measured per open connection) | two sockets and two pipes; pipe pages only while data waits |
+| relayed connection | 2176 bytes of state (2548 bytes measured per open connection) | two sockets and two pipes; pipe pages only while data waits |
 | connection waiting for its hello | the same and a `hello_max` buffer (16704 bytes by default) | one socket |
-| quic flow | 1152 bytes; 9624 more while its hello is read | two UDP sockets |
-| host list name | a list of a million names: 42.8 MiB | |
-| rule | 446 bytes per host rule, its text included | |
+| quic flow | 1296 bytes; 9752 more while its hello is read | two UDP sockets |
+| host list name | a list of a million names: 42.7 MiB | |
+| rule | 447 bytes per host rule, its text included | |
 
 A reload holds the old and the new rule set until the last connection decided by the old one ends, so a large rule set or list needs twice its size at a reload. The socket buffers of the kernel (`tcp_rmem`, `tcp_wmem`) usually cost more than titer's own state; `ss -tm` shows them.
 
@@ -57,7 +57,7 @@ What each listener mode needs in a container:
 
 **Several customers on one service.** A proxy sold to several customers keeps them apart in one of two ways:
 
-- **One instance per customer** (`titer@customer.service`): separate configuration, logins, rules, logs, limits and admin endpoint; a reload, an error in one customer's rules or a restart touches no one else. This is the safer form, and the cost is small (a titer with no connections had a resident size of 2692 KiB).
+- **One instance per customer** (`titer@customer.service`): separate configuration, logins, rules, logs, limits and admin endpoint; a reload, an error in one customer's rules or a restart touches no one else. This is the safer form, and the cost is small (a titer with no connections had a resident size of 3160 KiB).
 - **One instance, one listener per customer**: each listener has its own address or port and `name=`; rules with `listener NAME` give each customer its own policy, and the access log, events and accounting carry the listener's name. The logins (`proxy_users`) and the global limits are shared.
 
 ```titer-rules
@@ -316,7 +316,7 @@ titer follows the symbolic links of a mounted ConfigMap and watches the link the
 
 **A load balancer in front of a gateway** that sends the PROXY protocol (AWS NLB with proxy protocol v2, the options of other providers; the NLB's header with AWS's TLVs emulated by HAProxy in tests/integ/test_aws_proxyv2.py, no real NLB run) gives titer the clients' addresses on reverse and sni listeners (`listen 0.0.0.0:8443 reverse proxy_protocol`, chapter 8); proxy and socks listeners take no PROXY header, and `externalTrafficPolicy: Local` keeps the clients' addresses for them.
 
-**OpenWrt**: the package installs titer with a transparent listener on 8443, an HTTP proxy and SOCKS5 on loopback and the control socket; `/etc/config/titer` turns on the redirect of the LAN's ports 80 and 443 to it:
+**OpenWrt**: the package installs titer with a transparent listener on 299, an HTTP proxy and SOCKS5 on loopback and the control socket; `/etc/config/titer` turns on the redirect of the LAN's ports 80 and 443 to it:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS                     # the release's checksums (chapter 2)

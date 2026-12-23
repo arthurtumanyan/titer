@@ -11,7 +11,7 @@ titer is one program, `titer`, with `titerctl` as a second name of the same file
 | Way | For | What it carries |
 |---|---|---|
 | a package: rpm (Fedora, RHEL, CentOS Stream), deb (Debian, Ubuntu; amd64, arm64), apk (Alpine, with OpenRC) | servers and desktops | the `full` features, the service, the user `titer`, man pages, log rotation |
-| the container image | Docker, Kubernetes | `full`, static, about 0.8 MB, uid 65532 |
+| the container image | Docker, Kubernetes | `full`, static, about 1 MB, uid 65532 |
 | an OpenWrt package (ipk for 24.10, apk for 25.12) | routers | `full`, or the smaller `titer-forward` and `titer-mini` |
 | a static binary (x86_64, aarch64, armv7, mipsel, mips) | any Linux | `full` |
 | a build from the source tree | other systems, a smaller binary | the feature set chosen |
@@ -119,9 +119,9 @@ make                                   # the default feature set (FEATURES=full)
 |---|---|
 | `FEATURES=minimal`, `forward` | the presets for routers; `minimal` has no binary upgrade (a restart replaces titer) |
 | `SMALL=1` | the smallest binary (`-Os`, link-time optimization, no unwind tables); the hardening flags stay |
-| `FEATURES=full` (the default) | the default feature set: `ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers upgrade dns quic firewall` |
+| `FEATURES=full` (the default) | the default feature set: `ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers upgrade dns quic firewall pages` |
 
-Measured with gcc 13.3.0 on x86_64, stripped, `SMALL=1`: minimal 239,928 bytes, forward 268,600 bytes, full 387,512 bytes (`make sizes` measures them again). The features and what each adds are listed in docs/DEVELOPER.md.
+Measured with gcc 13.3.0 on x86_64, stripped, `SMALL=1`: minimal 289,096 bytes, forward 321,864 bytes, full 547,384 bytes (`make sizes` measures them again). The features and what each adds are listed in docs/DEVELOPER.md.
 
 ## Client side
 
@@ -164,7 +164,7 @@ titer's own messages go to its standard error, which systemd keeps in the journa
 
 | Metric | Shows |
 |---|---|
-| `titer_build_info{version}` | always 1; the version as a label (several values: a fleet in the middle of an upgrade) |
+| `titer_build_info{version,commit,package,revision}` | always 1; the version, the commit of the build, the version of its package and its release revision as labels (several values: a fleet in the middle of an upgrade) |
 | `titer_uptime_seconds` | seconds since the process started |
 
 ## Troubleshooting

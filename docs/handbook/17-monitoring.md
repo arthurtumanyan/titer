@@ -60,7 +60,7 @@ dst 127.0.0.0/8,::1/128,169.254.0.0/16,fe80::/10 -> deny
 host .ads.example -> deny
 *                 -> allow
 EOF
-titer -t -c /etc/titer/titer.conf | grep valid
+runuser -u titer -- titer -t -c /etc/titer/titer.conf | grep valid
 systemctl restart titer
 ```
 ```
@@ -75,7 +75,7 @@ titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 3 rule(s) fr
 | `events_format FIELD...` | the fields of an event (as for the access log; by default every field of the JSON line and `conn`, `user`, `alpn`, `ja4`, `tls`, `ech`, `socks`) | no addresses beyond the client's hash |
 | `account_max N` | rows per accounting table (hosts, clients; default 1024, 0: off); a full table counts further names as `(other)` | 4096 |
 | `account_clients yes\|no` | the per-client table (no: only hosts) | yes |
-| `account_redis URL` | the totals added to Redis hashes `PREFIX:host:NAME`, `PREFIX:client:ADDRESS` (fields conns, denied, up, down) | the fleet's Redis |
+| `account_redis URL` | the totals added to Redis hashes `PREFIX:host:NAME`, `PREFIX:client:ADDRESS` (fields conns, denied, up, down); a push ends within 10 times `source_timeout`, as a delivery of `events`, since both run in one thread that titer's stop waits for | the fleet's Redis |
 | `account_interval DURATION` | how often they are added (default 60 s, 1 s to 1 day) | 1 s, for the check |
 | `client_address hash KEYFILE` | every record names a client `h:` and 16 hex digits (SipHash under the key); `truncate` keeps the network, `full` the address; the key file belongs to root or titer's user, mode 0600 (whoever reads it can undo the names), else titer does not start | a key kept for the fleet |
 | `events URL` | a destination for deny events: `http://`, `unix:PATH`, `redis://.../CHANNEL`; up to four | an HTTP collector |

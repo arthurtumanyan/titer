@@ -6,7 +6,7 @@ This chapter covers formats and sources (files, directories, HTTP, Redis, Riak),
 
 ## What it does and when to use it
 
-A rule per name does not scale to the blocklists others publish, with hundreds of thousands of names. A host list does: `list NAME PATH` in titer.conf reads a file or a directory of files, and the rule condition `hostlist NAME` holds for a connection whose name is in it, at the cost of one look-up per label of the name whatever the list's size (a list of a million names took 42.8 MiB, and 71.2 MiB of resident memory at the peak while it was read). Typical uses: ads, trackers and malware off a guest network, a company's list of forbidden services, a list of the only names a group of devices may reach.
+A rule per name does not scale to the blocklists others publish, with hundreds of thousands of names. A host list does: `list NAME PATH` in titer.conf reads a file or a directory of files, and the rule condition `hostlist NAME` holds for a connection whose name is in it, at the cost of one look-up per label of the name whatever the list's size (a list of a million names took 42.7 MiB, and 71.6 MiB of resident memory at the peak while it was read). Typical uses: ads, trackers and malware off a guest network, a company's list of forbidden services, a list of the only names a group of devices may reach.
 
 Rules and lists come from three kinds of source, mixed freely:
 
@@ -36,12 +36,24 @@ A list is a file or a directory; a directory's files are read in name order, hid
 |---|---|---|
 | `hosts` | `0.0.0.0 ads.example.com` (several names after one address too) | each name exactly |
 | `plain` | `ads.example.com`, `*.ads.example.com`, `.ads.example.com` | the name exactly, the names below it, both (as `host` patterns) |
-| `adblock` | `\|\|ads.example.com^` | the name and the names below it; exceptions (`@@`), options, paths and cosmetic filters are skipped |
-| `auto` (default) | any of these, line by line by its look | as above |
+| `filter` | `\|\|ads.example.com^`, `\|ads.example.com^` (the domain rules of common ad-blocking filter lists) | the name and the names below it (`\|\|`), the name only (`\|`); `@@` before either is an exception (below); `$important` and `$badfilter` are read, rules with other options, wildcards, regular expressions, paths and cosmetic filters are skipped |
+| `auto` (default) | any of these, line by line by its look (filter: a line that starts with `\|`, `@@`, `!` or `[`) | as above |
 
-`#` starts a comment (also after an entry; in adblock lists `!` and `[` too). Lines titer cannot use are skipped, counted, and the first is logged with its file and line; the rest of the list is used.
+`format adblock`, the former name of `filter`, is still read as `filter`, so that a configuration written with it keeps working; `titerctl lists` shows such a list as `format filter`.
 
-On the titer machine, as root: the configuration with two lists in directories, the rules, and a fetcher that keeps the directories filled.
+`#` starts a comment (also after an entry, and also a cosmetic rule such as `##.banner`; in filter lists `!` and `[` too). Lines titer cannot use are skipped, counted, and the first is logged with its file and line; the rest of the list is used.
+
+**Exception rules.** Published DNS filter lists block a domain and let some names below it through with an exception rule: `||example.org^` with `@@||cdn.example.org^` blocks `example.org` and `www.example.org` but not `cdn.example.org` or `a.cdn.example.org`. titer applies them in this order: important rules, then exceptions, then the other rules:
+
+- an exception wins over every blocking line of its file, also over one that names a name below it (`@@||example.net^` with `||ads.example.net^`: `ads.example.net` is not blocked) and over the file's hosts and plain lines;
+- an exception applies only within the file (or network source) it is in: a name another file of the same directory blocks stays blocked, so two feeds in one category directory do not lift each other's names;
+- `||name^$important` blocks also where an exception of its file applies; an exception with `$important` is skipped;
+- `||name^$badfilter` turns off the rule `||name^` of the same file (the rule that equals it without that option);
+- a rule with another option (`$client`, `$dnstype`, `$denyallow`, `$dnsrewrite`, `$ctag`), with a wildcard (`@@||cdn*.example^`) or a regular expression is skipped and counted, never applied in part: a rule whose option titer does not use is not read without that option, and a wildcard exception that is skipped leaves its names blocked.
+
+The log line of a list counts the exceptions and the rules `$badfilter` turned off: `list ads: 205255 name(s) from 1 file(s), 204 exception(s), 1 rule(s) turned off by $badfilter, 653 line(s) skipped (first: lists/ads/filter-list.txt:462: filter rule without ^)` for a published DNS filter list (version 1.0.90.12 of 15 December 2026, 4.8 MB), read by `titer -t` in 0.06 s with at most 15.6 MB resident.
+
+On the titer machine, as root: the configuration with two lists in directories, the rules, and a small fetcher of two feeds that keeps the directories filled. It shows the mechanism; the packages install a fuller fetcher with checks of each download and units of its own (`titer-fetch-lists`, below in "Blocklists by category"), so this one has other names (`fetch-two-lists`): a unit of the same name in /etc/systemd/system would take the place of the packaged one.
 
 ```sh lab router
 mkdir -p /etc/titer /var/log/titer /run/titer /var/lib/titer/lists/ads /var/lib/titer/lists/malware
@@ -64,23 +76,24 @@ hostlist malware -> deny alert log
 *                -> allow
 EOF
 # the fetcher: each feed downloaded to a hidden name, renamed into place when it is complete
-cat > /usr/local/sbin/titer-fetch-lists <<'EOF'
+cat > /usr/local/sbin/fetch-two-lists <<'EOF'
 #!/bin/sh
 # fetch the blocklists into the directories of titer's lists; titer reads a file once it is renamed into place
 set -u
 fetch() {   # URL DIRECTORY FILE
     curl -fsSL --max-time 120 --max-filesize 64M -o "$2/.$3" "$1" && [ -s "$2/.$3" ] &&
-        mv "$2/.$3" "$2/$3" || { rm -f "$2/.$3"; echo "titer-fetch-lists: $1 not fetched" >&2; return 1; }
+        mv "$2/.$3" "$2/$3" || { rm -f "$2/.$3"; echo "fetch-two-lists: $1 not fetched" >&2; return 1; }
 }
 L=/var/lib/titer/lists
 ok=0
-fetch https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt "$L/ads" adguard.txt || ok=1
+# a DNS filter list in the filter format, with exception rules
+fetch https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt "$L/ads" filter.txt || ok=1
 # URLhaus in hosts format (malware-filter); abuse.ch's own exports need an Auth-Key since 2026-10-21
 fetch https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt "$L/malware" urlhaus.txt || ok=1
 exit $ok
 EOF
-chmod 755 /usr/local/sbin/titer-fetch-lists
-cat > /etc/systemd/system/titer-fetch-lists.service <<'EOF'
+chmod 755 /usr/local/sbin/fetch-two-lists
+cat > /etc/systemd/system/fetch-two-lists.service <<'EOF'
 [Unit]
 Description=fetch titer's blocklists
 After=network-online.target
@@ -88,9 +101,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/titer-fetch-lists
+ExecStart=/usr/local/sbin/fetch-two-lists
 EOF
-cat > /etc/systemd/system/titer-fetch-lists.timer <<'EOF'
+cat > /etc/systemd/system/fetch-two-lists.timer <<'EOF'
 [Unit]
 Description=fetch titer's blocklists every 6 hours
 
@@ -102,25 +115,25 @@ RandomizedDelaySec=10min
 [Install]
 WantedBy=timers.target
 EOF
-/usr/local/sbin/titer-fetch-lists
+/usr/local/sbin/fetch-two-lists
 titer -t -c /etc/titer/titer.conf | grep valid
 systemctl restart titer
 journalctl -u titer | grep -o 'list .*'
 ```
 ```
 titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 4 rule(s) from 1 file(s), 2 list(s) with 4 name(s)
-list ads: 2 name(s) from 1 file(s), 1 line(s) skipped (first: /var/lib/titer/lists/ads/adguard.txt:4: adblock exception rules are not used)
+list ads: 2 name(s) from 1 file(s), 1 exception(s)
 list malware: 2 name(s) from 1 file(s)
 ```
 
-The timer is turned on with `systemctl enable --now titer-fetch-lists.timer`. A failed download leaves the old file in place (the script exits 1 and systemd records the failure: `systemctl status titer-fetch-lists`), so titer keeps the list it has. The adblock exception of the feed is skipped and logged: `allowed.example` is not in the list. A `hosts` entry covers only that name: `cdn.malware.example` passes; a `plain` list with `.malware.example` would cover the names below it.
+The timer is turned on with `systemctl enable --now fetch-two-lists.timer`. A failed download leaves the old file in place (the script exits 1 and systemd records the failure: `systemctl status fetch-two-lists`), so titer keeps the list it has. The feed blocks `tracker.example` and the names below it, and its exception `@@||cdn.tracker.example^` lets `cdn.tracker.example` through. A `hosts` entry covers only that name: `cdn.malware.example` passes; a `plain` list with `.malware.example` would cover the names below it.
 
 | Value | Meaning | Here |
 |---|---|---|
 | `ads`, `malware` | the list names the rules use (`hostlist ads`); 1-31 of `A-Z a-z 0-9 _ -`, at most 64 lists | |
 | `/var/lib/titer/lists/ads` | a directory: every file in it is part of the list (or one file) | the fetcher's target |
 | `format hosts` | how each line is read; `auto` takes each line by its look | the URLhaus feed is a hosts file |
-| the feed URLs | any list in one of the formats | AdGuard DNS filter, URLhaus |
+| the feed URLs | any list in one of the formats | the DNS filter list of the publisher at that URL, URLhaus in hosts form by malware-filter |
 | `OnUnitActiveSec=6h` | how often the feeds are fetched | the feeds' own update rate |
 
 ### A fleet: rules and lists from Redis
@@ -223,7 +236,9 @@ curl -fsS -X PUT -H 'Content-Type: text/plain' --data-binary @ads.txt \
     http://10.0.0.6:8098/types/conf/buckets/titer/keys/ads
 ```
 
-A bucket type of Riak 2.x allows siblings unless it is made without them: a second `PUT` without the object's `X-Riak-Vclock` then keeps both versions, and titer refuses the object (at the start) or keeps the copy it fetched last (a warning). Buckets without a type (`riak://HOST/BUCKET/KEY`) do not allow siblings by default. Riak has no channel to announce a change: each titer sees it within `source_interval`. These commands and the URLs are those tests/integ/test_servers.py runs against Riak KV 2.2.3 and 3.2.6 (`make integ-servers`, opt-in, with Docker; Riak 3 spells the command `riak admin bucket-type`, and activates a new type a moment after its creation, once it has spread over the ring); the lab of this chapter has no Riak.
+A bucket type of Riak 2.x allows siblings unless it is made without them: a second `PUT` without the object's `X-Riak-Vclock` then keeps both versions, and titer refuses the object (at the start) or keeps the copy it fetched last (a warning). Buckets without a type (`riak://HOST/BUCKET/KEY`) do not allow siblings by default. A path with segments after the key (`.../keys/KEY/extra`) is refused when the configuration is read: it names no object, and fetching the first six segments would read another one. An object larger than the limit of its use is refused whether Riak sends its `Content-Length` or ends the body with the connection (256 MiB for rules and lists; for logins 256 bytes a user of `proxy_users_max`, at least 1 MiB). An IPv6 address of the URL (`riak://[2001:db8::6]:8098/...`) is written in brackets in the `Host` header of the request, as in the URL. Riak has no channel to announce a change: each titer sees it within `source_interval`. These commands and the URLs are those tests/integ/test_servers.py runs against Riak KV 2.2.3 and 3.2.6 (`make integ-servers`, opt-in, with Docker; Riak 3 spells the command `riak admin bucket-type`, and activates a new type a moment after its creation, once it has spread over the ring); the lab of this chapter has no Riak.
+
+A Riak path of another form, such as one with segments after the key (`.../keys/rules/old`), is refused by `titer -t`, at the start and at a reload until titer.conf is corrected: titer fetches no other object than the one written. A malformed URL that holds an `@` where no credentials end (a Redis password with a `/`, an `http://` URL of `events`) is reported with `(not shown)` in place of the host, port, database or parameter it names, since that `@` may belong to a password.
 
 ## Client side
 
@@ -234,14 +249,14 @@ The clients change nothing: they use the listener as before (chapters 4 to 9 sho
 From a client, through the proxy: listed names are denied, the others pass.
 
 ```sh lab client
-for h in ads.example pixel.tracker.example allowed.example malware.example cdn.malware.example www.example.com; do
+for h in ads.example pixel.tracker.example cdn.tracker.example malware.example cdn.malware.example www.example.com; do
   echo "$h $(curl -s -o /dev/null -w '%{http_code}' -x http://192.168.1.1:3910 http://$h/)"
 done
 ```
 ```
 ads.example 403
 pixel.tracker.example 403
-allowed.example 200
+cdn.tracker.example 200
 malware.example 403
 cdn.malware.example 200
 www.example.com 200
@@ -259,7 +274,7 @@ list ads /var/lib/titer/lists/ads format auto: 0 entries added with list add
 list malware /var/lib/titer/lists/malware format hosts: 0 entries added with list add
 ads.example rule=2 denied
 pixel.tracker.example rule=2 denied
-allowed.example rule=4 ok
+cdn.tracker.example rule=4 ok
 malware.example rule=3 denied
 cdn.malware.example rule=4 ok
 www.example.com rule=4 ok
@@ -325,7 +340,7 @@ rules reloaded (a source changed): 2 rule(s), 1 list(s) with 3 name(s)
 Each read of a list is logged at level info with its size, and the first line it skipped:
 
 ```
-titer[info]: list ads: 152031 name(s) from 3 file(s), 4127 line(s) skipped (first: /var/lib/titer/lists/ads/easylist.txt:12: not a ||NAME^ rule)
+titer[info]: list ads: 152031 name(s) from 3 file(s), 4127 line(s) skipped (first: /var/lib/titer/lists/ads/filters.txt:12: not a ||NAME^ rule)
 ```
 
 A reload logs what caused it (`a source changed` for a file, a PUBLISH or the poll, `SIGHUP`, `titerctl reload`) and the result; a source that cannot be fetched is a warning, and the copy fetched last stays:
@@ -343,8 +358,9 @@ Passwords never appear in titer's messages. In the access log a listed connectio
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `N line(s) skipped` in the log | the feed has lines of another format (adblock exceptions, cosmetic filters, paths) | nothing, when the skipped lines are such rules; `format` set to the feed's own when `auto` misreads it |
-| a name under a listed one passes | a `hosts` or `plain` entry covers the name only | a `plain` list with `.name`, or an adblock feed (`\|\|name^`) |
+| `N line(s) skipped` in the log | the feed has lines of another format (filter rules with wildcards, regular expressions or options other than `$important` and `$badfilter`, cosmetic filters, paths) | nothing, when the skipped lines are such rules; `format` set to the feed's own when `auto` misreads it |
+| a name still blocked after its category was turned off, or still reachable after it was turned on | the client keeps the earlier answer (titer's own answers carry a TTL of 60 s) | the TTL passes, or the client's cache is flushed (`resolvectl flush-caches`) |
+| a name under a listed one passes | a `hosts` or `plain` entry covers the name only | a `plain` list with `.name`, or a filter list (`\|\|name^`) |
 | the list does not change after the fetcher ran | the file was written in place under its final name, or into a directory titer does not read | the download to a hidden name, then `mv` (as the script); the directory named in `list` |
 | `titer does not start` with a source error | a Redis or Riak source cannot be fetched at the start | the URL, the password, `redis-cli -h HOST --user titer-src GET titer:rules` with the password in `REDISCLI_AUTH` (`read -rs REDISCLI_AUTH; export REDISCLI_AUTH`; `--pass` would put it on a command line every local user can read); at the start titer refuses to run without its rules |
 | `password_file /etc/titer/redis.pw: readable or writable by others than its owner (chmod 600: it holds secrets)` | the password file is open to its group or others | `chmod 600 /etc/titer/redis.pw` |
@@ -352,6 +368,7 @@ Passwords never appear in titer's messages. In the access log a listed connectio
 | `password_file /etc/titer/redis.pw: Permission denied` at a reload | a file of root's, which titer read at the start as root, and its own user cannot read | `chown titer:titer /etc/titer/redis.pw` |
 | `password_file ...: expected one line of 1-127 bytes, the password` | an empty file, a second line, or a longer password | the password alone on one line |
 | `redis URL: credentials are [USER]:PASSWORD@, or USER@ with ?password_file=PATH` | `USER@` without a password | `?password_file=PATH` after the key, or the password inline |
+| `port '(not shown)': expected 1-65535`, `redis URL: database '(not shown)' is not a number` or `unknown parameter '(not shown)'` in a message about a URL | the URL holds an `@` where no credentials end, so the text that is wrong may be part of a password: an `http://` URL of `events` (it takes no credentials), or a Redis password that holds a `/` (the path then seems to start inside it) | the URL without credentials for `http://`; for Redis a password without `/`, or `?password_file=PATH` |
 | `WRONGPASS` in the log after the password was changed in Redis | the file still holds the old password; the copies fetched last stay in use | the new password into the file, then `titerctl reload` |
 | `NOPERM` from Redis in titer's log | the Redis user lacks a command or the key pattern | `ACL SETUSER` as above (`~titer:*`, `&titer:reload`, `+get +smembers +subscribe`, `+select` for a DB other than 0) |
 | a change in Redis takes up to a minute | no PUBLISH, or `redis_channel off`, or the subscription was lost | `PUBLISH titer:reload now`; the log says "subscribed to titer:reload" when it is back |
@@ -362,9 +379,9 @@ Passwords never appear in titer's messages. In the access log a listed connectio
 ## Undo
 
 ```sh
-systemctl disable --now titer-fetch-lists.timer
-rm /etc/systemd/system/titer-fetch-lists.service /etc/systemd/system/titer-fetch-lists.timer
-rm /usr/local/sbin/titer-fetch-lists
+systemctl disable --now fetch-two-lists.timer
+rm /etc/systemd/system/fetch-two-lists.service /etc/systemd/system/fetch-two-lists.timer
+rm /usr/local/sbin/fetch-two-lists
 rm -r /var/lib/titer/lists
 ```
 

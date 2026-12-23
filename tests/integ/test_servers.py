@@ -17,6 +17,7 @@ proves: F-SRC-REDIS F-SRC-RIAK F-SRC-PUSH F-ACCOUNT-REDIS F-EVENTS
 """
 import atexit, collections, http.client, http.server, json, os, re, shutil, signal, socket, socketserver
 import subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+from ports import free_port                     # tests/integ/ports.py
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -67,14 +68,6 @@ def wait_for(cond, timeout, step=0.25):
             return True
         time.sleep(step)                    # the admin endpoint answers 429 to a faster poll
     return cond()
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
 
 
 def docker(*a, check=True, timeout=180):

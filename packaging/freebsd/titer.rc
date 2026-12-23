@@ -1,0 +1,280 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 Arthur Tumanyan
+# titer under rc(8) on FreeBSD (docs/INSTALL.md "FreeBSD"): sysrc titer_enable=YES, service titer start.
+# daemon(8), as root, starts titer-supervise as titer_user (-u; -f: the caller's standard descriptors are not kept,
+# so service titer start over ssh returns). titer-supervise --syslog sends titer's stdout and stderr and its own
+# messages to syslog (daemon.err, tag titer), one unconnected datagram each, and reads titer's output to its end before
+# it exits: daemon(8)'s own syslog(3) lost the last lines of a titer that ended at once; daemon(8)
+# still sends what titer-supervise writes to stderr before that. titer-supervise starts titer and starts it again 1 s after an end that was not asked for (a crash,
+# kill -9), as Restart=always and RestartSec=1s of the systemd unit; a clean exit (titerctl drain) and a start refused
+# by titer.conf are final. It also makes a binary upgrade: service titer upgrade (or titerctl upgrade) has titer hand
+# its listening sockets to titer-supervise, which starts the new /usr/local/sbin/titer as its own child; the old one
+# drains. service titer stop ends daemon(8), which passes SIGTERM to titer-supervise, which passes it to titer (and
+# to an old titer still draining) and ends after them.
+# The pid file is daemon(8)'s, written as root in /var/run (not in /var/run/titer, which titer_user owns): stop,
+# reload and upgrade trust no file titer_user may write. reload and upgrade signal the child of that daemon(8)
+# process that is titer-supervise (SIGHUP: titer.conf and the rules read again, refused ones leave the running set;
+# SIGUSR2: the upgrade), which passes the signal to the titer that serves. upgrade then waits up to 30 s for titer's
+# own pid_file to name another titer (only read, never signalled) and says whether the new one took over; the
+# package's post-install script runs it for each running titer at a pkg upgrade.
+# A listener on a port below 1024 (only root binds one on FreeBSD) with `user` in titer.conf(5): titer system
+# needs-root, run as titer_user (never as root a file titer_user may write), says so, and daemon(8) starts
+# titer-supervise as root with TITER_SERVICE_USER=titer_user: titer forks a helper of root's that binds those ports
+# alone, and is titer_user for good before it reads anything (titer(8), titer system needs-root); titer.conf's user
+# must be titer_user then. The supervisor is always found as the child of root's daemon(8) named by root's pid file,
+# whichever user it runs as, so a process of titer_user's cannot pass as it. A port below 1024 without user: the
+# start is refused with the reason.
+# titer_user=root has titer start as root, open its listeners (ports below 1024, keep_client_ip with IP_BINDANY) and
+# switch to the user of titer.conf(5), without the helper and without TITER_SERVICE_USER.
+# Instances: titer_profiles="a b" runs one titer for each /usr/local/etc/titer/NAME.conf.
+# firewall yes (titer.conf(5)): titer system apply, as root, loads the pf anchor titer (and, for keep_client_ip, rules
+# 50-59 of ipfw set 30) and sets the forwarding sysctls
+# before titer starts and at each reload; service titer stop takes them back (titer system undo --stop); a restart
+# keeps them in place between the stop and the start, and titer ending by itself (a crash, titer-supervise starting
+# it again) leaves them: the LAN's connections are refused, never forwarded past titer.
+
+# PROVIDE: titer
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=titer
+rcvar=titer_enable
+desc="hostname-aware TLS, QUIC and HTTP router"
+
+load_rc_config $name
+
+: ${titer_enable:=NO}
+: ${titer_config:=/usr/local/etc/titer/titer.conf}
+: ${titer_user:=titer}
+
+titer_bin=/usr/local/sbin/titer
+sup_bin=/usr/local/sbin/titer-supervise
+rundir=/var/run/titer
+pidfile=/var/run/titer.pid
+tag=titer
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+
+if [ -n "$2" ]; then
+	profile=$2
+	titer_config=/usr/local/etc/titer/${profile}.conf
+	pidfile=/var/run/titer-${profile}.pid
+	tag=titer-${profile}
+elif [ -n "${titer_profiles}" ]; then
+	for profile in ${titer_profiles}; do
+		/usr/local/etc/rc.d/titer "$1" ${profile}
+	done
+	exit 0
+fi
+
+# daemon(8) runs as root and starts titer-supervise as this user: rc.subr(8) would run daemon(8) itself as
+# ${name}_user, so the setting is moved out of its name
+titer_as=${titer_user}
+unset titer_user
+command_args="-f -S -l daemon -s err -T ${tag} -t ${tag}-daemon -u ${titer_as} -P ${pidfile} ${sup_bin} --syslog ${tag} -c ${titer_config}"
+
+start_precmd=titer_precmd
+stop_postcmd=titer_poststop
+extra_commands="reload configtest upgrade"
+reload_cmd=titer_reload
+upgrade_cmd=titer_upgrade
+configtest_cmd=titer_configtest
+status_cmd=titer_status
+
+titer_precmd()
+{
+	# /var/run is emptied at boot (cleanvar): the directory of the admin socket and the pid files, made again here
+	# with its owner and mode set (also on one that exists)
+	install -d -o ${titer_as} -g ${titer_as} -m 750 ${rundir} || return 1
+	titer_configtest log || return 1
+	titer_logged ${titer_bin} system apply -c ${titer_config} || return 1
+	titer_rootstart
+}
+
+# titer_runas SECONDS OUT CMD...: CMD as titer_user, never in root's session: titer system run-as (as root) starts it
+# in a session of its own without a controlling terminal (no TIOCSTI into root's terminal), with standard input
+# /dev/null, no descriptor of root's above 2, no tracing of it, the environment PATH alone (env -i: nothing of root's
+# environment) and every process it left ended after SECONDS. Its standard output goes to OUT (a file of root's, or
+# /dev/null), its standard error to a file of root's, shown afterwards in printable ASCII only; the user's shell
+# limits each file to 64 KiB (ulimit -f). titer_user=root, or a caller other than root (configtest by hand, which
+# could not switch users before either), runs CMD itself
+titer_runas()
+{
+	local t o e u rc
+	t=$1; o=$2; shift 2
+	if [ "${titer_as}" = root ] || [ "$(id -u)" != 0 ]; then
+		"$@" <"/dev/null" >"$o"
+		return
+	fi
+	u=$(id -u "${titer_as}") || return 1
+	e=$(mktemp -t titer-rc) || return 1
+	env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin ${titer_bin} system run-as -t "$t" "$u" -- \
+	    /bin/sh -c 'ulimit -f 128 && exec "$@"' sh "$@" <"/dev/null" >"$o" 2>"$e"; rc=$?
+	LC_ALL=C tr -cd '\11\12\40-\176' <"$e" >&2
+	rm -f "$e"
+	return $rc
+}
+
+# ports below 1024 in titer.conf (titer system needs-root, read as titer_user): titer-supervise starts as root with
+# TITER_SERVICE_USER, and titer switches to titer_user; exit 2 (such a port without user, or titer.conf refused) ends
+# the start with the reason; exit 1 (none): as titer_user, as before. Not for titer_user=root, set by hand.
+titer_rootstart()
+{
+	local rc
+	[ "${titer_as}" = root ] && return 0
+	titer_logged titer_runas 300 /dev/null ${titer_bin} system needs-root -c ${titer_config}; rc=$?
+	case $rc in
+	0)
+		export TITER_SERVICE_USER=${titer_as}
+		command_args=$(printf '%s\n' "${command_args}" | sed "s/ -u ${titer_as} / -u root /")
+		;;
+	1) ;;
+	*) return 1 ;;
+	esac
+}
+
+# CMD... run; what it writes to stderr is shown and also sent to syslog (tag ${tag}; daemon.err when it failed,
+# daemon.warning when it did not), as titer's own messages are once it runs: a start refused at boot, or an apply
+# that leaves a plan to accept, leaves the reason in /var/log/messages, not only on the console
+titer_logged()
+{
+	local e rc
+	e=$(mktemp -t titer-rc) || return 1
+	"$@" 2>"$e"; rc=$?
+	if [ -s "$e" ]; then
+		cat "$e" >&2
+		# not logger(1): its syslog(3) socket, closed at once, may lose the line as daemon(8)'s did
+		if [ $rc != 0 ]; then
+			${sup_bin} --syslog ${tag} --stdin err <"$e"
+		else
+			${sup_bin} --syslog ${tag} --stdin warning <"$e"
+		fi
+	fi
+	rm -f "$e"
+	return $rc
+}
+
+titer_poststop()
+{
+	# rc.subr runs a restart's stop with _rc_restart_done set: the rules stay for the start that follows
+	${_rc_restart_done:-false} || ${titer_bin} system undo --stop -c ${titer_config}
+}
+
+titer_configtest()
+{
+	# titer.conf read as the user that starts titer: never as root a file that user may write; at a start, reload
+	# and upgrade (log) a refusal also goes to syslog
+	if [ "$1" = log ]; then
+		titer_logged titer_runas 300 /dev/null ${titer_bin} -t -c ${titer_config}
+	else
+		titer_runas 300 /dev/null ${titer_bin} -t -c ${titer_config}
+	fi
+}
+
+# status: as root from daemon(8)'s pid file (root's, mode 600); for another user, who cannot read it, the daemon(8)
+# process of this service by its title (${tag}-daemon), owned by root: no other user can run one
+titer_status()
+{
+	local d
+	if [ "$(id -u)" = 0 ]; then
+		d=$(check_pidfile ${pidfile} ${procname})
+	else
+		d=$(pgrep -U 0 -f "^daemon: ${tag}-daemon\\[" | head -n 1)
+	fi
+	if [ -n "$d" ]; then
+		echo "${name} is running as pid ${d}."
+	else
+		echo "${name} is not running."
+		return 1
+	fi
+}
+
+# the titer-supervise of this service: the child of the daemon(8) named by the pid file (root's; rc.subr(8) checks
+# that it is daemon(8)) whose command is titer-supervise; nothing when it does not run
+titer_supervisor()
+{
+	local d
+	d=$(check_pidfile ${pidfile} ${procname})
+	case "$d" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	pgrep -P "$d" -x titer-supervise
+}
+
+titer_signal()
+{
+	local s
+	s=$(titer_supervisor)
+	case "$s" in
+	""|*[!0-9]*) echo "${name}: not running"; return 1 ;;
+	esac
+	kill -$1 "$s"
+}
+
+titer_reload()
+{
+	titer_configtest log || return 1
+	titer_logged ${titer_bin} system apply -c ${titer_config} || return 1
+	titer_signal HUP
+}
+
+# the pid that titer's own pid_file (titer.conf(5), an absolute path, in a directory of titer_user) names, read as
+# titer_user (titer_runas, into a file of root's) and within 5 s (a FIFO put there blocks nothing), digits only: only
+# compared here, to see a new titer take over, never signalled
+titer_served()
+{
+	local o p
+	o=$(mktemp -t titer-rc) || return 0
+	titer_runas 5 "$o" /bin/sh -c 'f=$(sed -n "s/^[[:space:]]*pid_file[[:space:]]\{1,\}\([^[:space:]#]\{1,\}\).*/\1/p" \
+	    "$0" | tail -n 1); [ -f "$f" ] && exec head -c 16 -- "$f"' ${titer_config} 2>/dev/null
+	p=$(head -c 16 "$o")
+	rm -f "$o"
+	case "$p" in
+	""|*[!0-9]*) ;;
+	*) echo "$p" ;;
+	esac
+}
+
+titer_upgrade()
+{
+	local before now end
+	# only for a titer of this service that runs: its supervisor is the child of the daemon(8) of root's pid file
+	# (titer_supervisor), never a process found by its name; nothing is checked or applied as root otherwise (a
+	# pkg upgrade runs this for every profile: one that is not running is left alone, exit 0)
+	if [ -z "$(titer_supervisor)" ]; then
+		[ -n "${TITER_PKG_UPGRADE:-}" ] && return 0
+		echo "${name}: not running"
+		return 1
+	fi
+	# the new binary checks titer.conf as the running one will read it, and the firewall of the new version is
+	# loaded first, as at a reload (the anchor replaced in one pf transaction)
+	titer_configtest log || return 1
+	titer_logged ${titer_bin} system apply -c ${titer_config} || return 1
+	before=$(titer_served)
+	titer_signal USR2 || return 1
+	if [ -z "$before" ]; then
+		echo "${name}: upgrade asked; titer.conf names no pid_file, so the hand-over is not followed here"
+		return 0
+	fi
+	# the new titer writes its pid into the pid file once it serves (30 s at most, by the clock)
+	end=$(($(date +%s) + 30))
+	while [ "$(date +%s)" -le "$end" ]; do
+		now=$(titer_served)
+		if [ -n "$now" ] && [ "$now" != "$before" ]; then
+			echo "${name}: the new titer (pid ${now}) serves"
+			return 0
+		fi
+		sleep 0.2
+	done
+	echo "${name}: the new titer did not take over within 30 s; titer (pid ${before}) goes on (its messages: syslog," \
+	    "tag ${tag})" >&2
+	return 1
+}
+
+# a user other than root cannot read root's pid file: rc.subr(8) does not look at it then (titer_status above)
+[ "$(id -u)" = 0 ] || [ "$1" != status ] || pidfile=
+
+run_rc_command "$1"
