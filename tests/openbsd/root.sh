@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
-# Root-only runtime check of titer on OpenBSD (docs/openbsd/STATUS.md "Verified as root"): pf divert-to for
+# Root-only runtime check of titer on OpenBSD (docs/TESTING.md "OpenBSD"): pf divert-to for
 # transparent and tproxy listeners (IPv4 and IPv6), keep_client_ip with SO_BINDANY and divert-reply, the
 # switch to an unprivileged user after privileged ports are bound, pledge and unveil after that switch, and a
 # dns listener on 0.0.0.0 and [::] that answers from the address each query came to.

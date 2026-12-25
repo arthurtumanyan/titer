@@ -1877,7 +1877,7 @@ such connections, so that a flowtable (flow offload) cannot keep switching them 
 SYSTEM CHANGES); while titer is down the redirected connections fail.
 .B titer \-t
 and the start refuse a transparent, tproxy or quic listener on a port of 1024 or above, naming the listener and a
-port below 1024 to use (the same on Linux, FreeBSD and OpenBSD; a warning in 1.0.0-63): the rules stay while titer is
+port below 1024 to use (the same on Linux, FreeBSD and OpenBSD): the rules stay while titer is
 down (a crash, a start that failed), and any local user could then bind such a port and receive the redirected
 connections. Proxy, socks and the other listeners, and every listener without
 .BR "firewall yes" ,

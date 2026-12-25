@@ -296,7 +296,7 @@ titer builds on OpenBSD from the source tree, with GNU make and the base compile
 ```sh
 pkg_add gmake
 gmake
-gmake test                 # the unit tests and the feature test (bash: pkg_add bash); docs/openbsd/STATUS.md
+gmake test                 # the unit tests and the feature test (bash: pkg_add bash)
 doas gmake install-openbsd
 ```
 
@@ -341,7 +341,7 @@ listen 127.0.0.1:299 transparent name=lan
 pass in on $lan inet proto tcp to port { 80 443 } divert-to 127.0.0.1 port 299
 ```
 
-The port is below 1024, so that no other local user can bind it and receive the diverted connections while titer is down; rc.d then starts titer as root by itself (with `user _titer` in titer.conf; `titer system needs-root` decides), titer opens its listeners and switches to `_titer`. A port of 1024 or above is named in a warning by `titer -t` under `firewall yes`, and refused from the next release.
+The port is below 1024, so that no other local user can bind it and receive the diverted connections while titer is down; rc.d then starts titer as root by itself (with `user _titer` in titer.conf; `titer system needs-root` decides), titer opens its listeners and switches to `_titer`. A port of 1024 or above is refused by `titer -t` and at the start under `firewall yes`.
 
 `pfctl -f /etc/pf.conf` loads it. With `firewall yes` (titer.conf(5)) the rule is not written by hand: `titer system apply`, as root, loads the rules of the configured listeners into the pf anchor `titer` (`divert-to` the listener's address, which must be an address of this machine, not any and not loopback), sets the forwarding sysctls and records both in /var/db/titer-system/changes.json; `titer system undo` takes them back. /etc/pf.conf needs the line `anchor "titer"` once (the apply refuses without it and names it); titer never edits pf.conf. Without `firewall` titer loads and removes nothing in pf itself. An IPv6 listener needs its own `divert-to ::1 port ...` rule (OpenBSD has no IPv4-mapped addresses). A `tproxy` listener is diverted the same way; its `keep_client_ip` (the server sees the client's address) needs titer to run as root (no `user`) and a `divert-reply` rule for the answers to that address (pf.conf(5)). The rule words `mark N` and `dev IFNAME` choose the routing table of the upstream connection (SO_RTABLE, rdomain(4)): `mark` names the table, `dev` takes the table of the interface's rdomain and the route of that table to the destination must leave through the interface; a rule with both is refused (titer.conf(5)).
 
@@ -381,7 +381,7 @@ The package does not remove such links.
 
 ## FreeBSD
 
-titer builds on FreeBSD 15 from the source tree, with GNU make and the base compiler (clang), and links only libc. Every feature is built on FreeBSD. The binary upgrade is made through titer-supervise (below), since titer in capability mode starts no program. The features `firewall` and `quic` are built with pf (below): with pf (below): a quic listener takes the UDP of `firewall_quic_ports` from the anchor's `rdr-to` and reads each flow's original destination from pf's state; on a port above 1023 its flows reply from sockets of their own, on a reserved port through the listener (tests/freebsd/test_quic_pf.sh checks both, in vnet jails).
+titer builds on FreeBSD 15 from the source tree, with GNU make and the base compiler (clang), and links only libc. Every feature is built on FreeBSD. The binary upgrade is made through titer-supervise (below), since titer in capability mode starts no program. The features `firewall` and `quic` are built with pf (below): a quic listener takes the UDP of `firewall_quic_ports` from the anchor's `rdr-to` and reads each flow's original destination from pf's state; on a port above 1023 its flows reply from sockets of their own, on a reserved port through the listener (tests/freebsd/test_quic_pf.sh checks both, in vnet jails).
 
 `seccomp yes` (the default) is capability mode (Capsicum) on FreeBSD: after the user switch titer enters it and reaches no path and no network address by itself. A helper process forked just before (`titer: sandbox helper` in ps, ended with titer) opens the files, connects the upstreams and resolves the names for it, within the paths of `landlock` (titer.conf(5)). A reload that names a file in a directory that was not in titer.conf at the start needs a restart, as under unveil(2) on OpenBSD. tests/freebsd/test_capsicum.sh checks it as root.
 

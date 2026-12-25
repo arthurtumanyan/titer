@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Arthur Tumanyan
  * landlock_merge: one rule per path, the access of its rules joined (unveil(2) keeps only the last call's
  * permissions for a path). Runs on every system; the unveil itself is checked on OpenBSD by
- * docs/openbsd/STATUS.md's smoke test (a reload reads titer.conf). */
+ * tests/openbsd/smoke.sh (a reload reads titer.conf). */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
-# Supervision of titer under rc.d(8) on OpenBSD (docs/INSTALL.md "OpenBSD", docs/openbsd/STATUS.md), as root:
+# Supervision of titer under rc.d(8) on OpenBSD (docs/INSTALL.md "OpenBSD"), as root:
 # the instance titer_svtest (packaging/openbsd/titer.rc linked as /etc/rc.d/titer_svtest) runs the tree's titer and a
 # titer-supervise built for it, with an HTTP proxy listener on 127.0.0.1:23128 and a local python3 http.server as the
 # upstream. Checked: kill -9 of titer is followed by a new titer within 3 s that serves again; rcctl reload reaches

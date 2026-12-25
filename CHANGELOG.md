@@ -6,35 +6,80 @@
 
 ## 1.1.0
 
-- titer builds and runs on OpenBSD with the system's own interfaces: kqueue for every thread's events, `SO_SPLICE` for the zero-copy relay, pf `divert-to` for transparent and tproxy listeners, `SO_BINDANY` for `keep_client_ip` (root only), `IP_RECVDSTADDR` for dns listeners, kqueue `EVFILT_VNODE` for the rule and list files, `SO_PEERCRED` (`struct sockpeercred`) for the control socket, sendsyslog for syslog and arc4random for random bytes; `seccomp` and `landlock` become pledge(2) and unveil(2). The features `upgrade`, `quic` and `firewall`, and the rule words `dev` and `mark`, stay Linux only. `gmake install-openbsd` installs an rc.d script, and packaging/openbsd has a port skeleton (docs/INSTALL.md "OpenBSD"). `keepalive` sets only `SO_KEEPALIVE` there (the times are the system's sysctl values); a reload cannot change listeners or raise the open-file limit (no binary upgrade; pledge(2) leaves out `proc`). What was run on OpenBSD 8.0 and what needs root is in docs/openbsd/STATUS.md (tests/openbsd/smoke.sh). On Linux nothing changes: the event code moved behind src/evq.c, with the same epoll and eventfd calls and messages.
-- Unreadable HTTP/1 request lines, TLS alerts or change-cipher-spec records before a ClientHello, and ambiguous authenticated QUIC Initials are refused before routing. Terminal controls in rule text are escaped by `titerctl rules show`. Redis passwords containing `@` are masked in diagnostics.
-- A start of the service under OpenRC or procd that fails after `titer system apply` takes the firewall, the policy rules and routes back again; before, the table inet titer stayed and sent the LAN's connections to no listener. OpenWrt's start waits for titer at most `start_wait` seconds of /etc/config/titer (default 30).
-- The removal of the rpm, apk and OpenWrt packages leaves the machine as before the installation, as the purge of the deb does: `/var/lib/titer`, `/var/log/titer` and the package's empty directories are removed. The OpenRC script checks titer.conf as the user of `TITER_USER`.
-- The key file of `client_address hash` must be a regular file of root or titer's user, not a link, readable by its owner only; a key file others can read stops the start (`chmod 600` before the upgrade).
-- The old process of a binary upgrade exits within `drain_timeout`, now 30 s by default (it was 0, a drain without end); the connections still open at the deadline are closed with the access-log result `drained`. `drain_timeout 0` keeps the old behaviour.
-- TCP keepalive: `keepalive IDLE INTERVAL COUNT|off` (default `60s 10s 3`) for the client sockets of every TCP listener and the upstream sockets, so a client that vanishes without a close ends after about 90 s with the access-log result `client-gone` or `upstream-gone`. A receiver that only stops reading (a paused video) is not cut: a gone peer is noticed from TCP_INFO by the relay.
-- A package upgrade restarts a running systemd unit whose unit files changed since its start instead of the binary upgrade, after the new binary has checked the configuration; it waits up to 20 s for the new process to take over and prints its messages when it refuses.
-- `firewall_forward deny` (build feature firewall) drops the forwarded TCP and UDP of `firewall_interfaces` that titer did not take (outside DNS, VPNs on UDP, other ports) with a reset or an ICMP error; `firewall_bypass` names the traffic that passes the router untouched. Its drops are counted and logged through NFLOG; the systemd units allow `AF_NETLINK` for it.
-- Forwarded connections that bypass titer are cut: the table `inet titer` has a chain `forward` that resets a connection to `firewall_ports` that was not redirected and leaves DNATed connections (port forwards, published container ports) alone; flow offload no longer keeps an earlier connection past titer. The systemd units take the firewall back through titer-system.service only on a stop, not on a restart or a crash.
-- The systemd units name Landlock's system calls one by one, so systemd before 254 (Debian 12, EL9) applies them as well; the Landlock warning names its cause (a system call filter, Landlock turned off, a kernel without it).
-- The password of a Redis URL can come from a file (`?password_file=/etc/titer/redis.pw`, mode 0600 or stricter, read at every reload); the host name of such a URL is not looked up through titer's own dns listener.
-- A denied or refused QUIC flow ends `hello_timeout` after the client's last datagram instead of `idle_timeout`.
-- The shipped service files raise the hard limit of open files to 1048576 (`LimitNOFILE=1024:1048576`, `TITER_NOFILE` in the OpenRC script).
-- The access log takes the request fields `method url status ctype peer code` and `access_log_format squid`; the default line is unchanged.
-- Named proxy permission groups: `proxy_role`, assigned in file, Redis or Riak sources of `proxy_user_features`.
-- The admin endpoint overwrites a request and an answer before it frees them.
-- Connection ids carry over a binary upgrade: the new process numbers its connections from 2^24 above the old one's last id, so that `titerctl conns`, `titerctl kill` and the access log's `conn` keep growing and the ids of the two processes stay apart while the old one drains; before, the new process counted again from 1.
-- `connect_mismatch` also holds where the destination is an address the client chose: a CONNECT to an address (HTTP proxy, SOCKS5, SOCKS 4), and every connection of a transparent, tproxy or quic listener. The name the client sent (TLS SNI, or the HTTP Host) is looked up with titer's resolver, and the connection counts as a mismatch when the destination is none of its addresses, or when the lookup fails or takes longer than `connect_timeout`. With 1.0.0 such a connection never counted as a mismatch, so an allow-list (`host allowed.example -> allow`, then `* -> deny`) let a client reach any server by asking for its address and naming an allowed host in the TLS hello. The lookup is made only when the matching reaches a rule with `connect_mismatch`; a rule set with `connect_mismatch yes -> deny` ahead of `* -> allow` now makes these lookups for transparent and address connections too, and names whose answers differ between resolvers (content delivery networks) can count as a mismatch there (titer.conf(5), handbook chapter 11).
-- The log names the sender of a SIGTERM or SIGINT with its process and user id (`SIGTERM from pid 1234 (uid 0): stopping`; `from the kernel` for a terminal's interrupt key).
-- A connection whose upstream socket(2) or pipe2(2) fails (descriptors run out) is written once a second at most per worker, the next line counting the failures in between; when the failures stop, the last count is written within two seconds (`socket failed N more times since the last line (Too many open files)`). With 1.0.0 every such connection wrote a line, at a rate the clients set.
-- docs/BENCHMARKS.md has measurements on two ARM boards over 1 GbE beside the loopback ones: connections per second, throughput, the CPU of the proxy while relaying and the memory per open connection of titer, nginx and sniproxy.
-- The packages are published in an apt repository, the Launchpad PPA `ppa:tumanyan/titer` (Ubuntu 24.04 and 26.04; amd64, arm64, armhf), and in a dnf repository, the Fedora COPR project `atumanyan/titer` (Fedora, EPEL 9 and 10; x86_64, aarch64), each with its debug packages; docs/INSTALL.md "From the PPA" and "From COPR". packaging/test-repos.sh installs from both as the document says, in clean containers.
-- A documentation example that needs `systemd-analyze` is skipped where the program is installed but cannot run, as in the package build roots of COPR and Launchpad (RPM release 1.0.0-3).
-- One approval of the environment `release` covers a whole release: the PPA and COPR uploads are steps of the job `release`.
-- The OpenWrt packages are published with each release as a signed package feed: the opkg index (`Packages`, `Packages.gz`, `Packages.sig`, signed with usign) and the apk index (`packages.adb`) beside the packages, with the public keys `titer-feed.pub` and `titer-feed.pem` (also in packaging/openwrt); docs/INSTALL.md "OpenWrt" has the commands. packaging/openwrt-feed.sh makes the feed, `make openwrt-test` installs titer from one.
-- `titer system apply` writes a forwarding sysctl as the number alone and reads the key back: on a kernel whose handler takes the number of `1\n` and leaves the newline (the IPv6 forwarding of Linux 6.12), 1.0.0 refused `forwarding yes` with `sysctl net.ipv6.conf.all.forwarding=1: No such file or directory`.
-- The OpenWrt init script makes the journal's directory /var/lib/titer before `titer system apply` and refuses a link there; with 1.0.0 the UCI redirect, a reload and a reinstallation failed with `/var/lib/titer: No such file or directory`.
-- docs/INSTALL.md has the section "Raspberry Pi and other ARM boards".
+This release adds FreeBSD and OpenBSD, closes several ways around the rules, and makes upgrades and dead connections end in bounded time. Some defaults changed: they are listed first, under "Before the upgrade".
+
+### Before the upgrade
+
+- **Firewall listeners need a port below 1024.** With `firewall yes`, a transparent, tproxy or quic listener on port 1024 or above is refused at the start. The shipped configurations use 299.
+- **Key file of `client_address hash`:** it must be a regular file of root or titer's user, readable by its owner only. `chmod 600` is run on it before the upgrade; a key file that others can read now stops the start.
+- **`drain_timeout` is 30 s by default** (it was 0, a drain without end). Connections still open at the deadline of a binary upgrade are closed and logged as `drained`. `drain_timeout 0` keeps the old behaviour.
+- **TCP keepalive is on by default** (`keepalive 60s 10s 3`). A client or server that vanishes ends its connection after about 90 s. `keepalive off` turns it off.
+- **`connect_mismatch` now also looks up names on transparent, tproxy, quic and address connections.** With `connect_mismatch yes -> deny` ahead of `* -> allow`, names of content delivery networks whose answers differ between resolvers can count as a mismatch. Such a rule set needs a check before the upgrade.
+- **QUIC clients that clear the fixed bit (RFC 9287) are refused.** Browsers fall back to TCP.
+- **Forwarded connections that bypass titer are cut** where titer manages the firewall. Port forwards and published container ports are left alone.
+- **The journal of system changes moved** to `/var/lib/titer-system`, a directory of root's alone.
+- **Package upgrades** restart a running systemd unit whose unit files changed, after the new binary has checked the configuration.
+- **Package removal** (rpm, apk, OpenWrt) now deletes `/var/lib/titer` and `/var/log/titer`. Logs that are still needed are copied first.
+
+### Security
+
+- `connect_mismatch` holds where the client chose the destination address: a CONNECT to an address (HTTP proxy, SOCKS5, SOCKS4) and every connection of a transparent, tproxy or quic listener. In 1.0.0 such a connection never counted as a mismatch, so a client could reach any server past an allow-list by naming an allowed host in the TLS hello.
+- A CONNECT or SOCKS5 request by name tries another address of that name only when the same rule decides it.
+- A ClientHello in a first TLS record whose version is not 3.x is refused. TLS alerts and change-cipher-spec records before a ClientHello are refused too.
+- QUIC Initials with the fixed bit 0 or a reserved bit set are refused. Initials of another connection, or of another QUIC version, are dropped.
+- HTTP/1 request lines with a tab or other whitespace as a separator, or a version other than HTTP/1.x, are refused.
+- Accounting rows are placed by a keyed hash, so that a client cannot choose names that slow every lookup.
+- Passwords are left out of errors about source URLs, also when they contain `@` or `/`. A Redis password can come from a file (`?password_file=`, mode 0600 or stricter).
+- `titerctl rules show` escapes terminal controls in rule text.
+- The admin endpoint overwrites requests and answers before it frees them.
+- Landlock rules also apply under systemd before 254 (Debian 12, EL 9).
+
+### FreeBSD
+
+- titer builds and runs on FreeBSD 15, with every feature: kqueue, pf for transparent, tproxy and quic listeners and for `firewall yes`, and capability mode (Capsicum) in place of seccomp and Landlock.
+- `gmake install-freebsd` installs titer with an rc.d script; docs/INSTALL.md "FreeBSD" has the steps.
+- `dev` and `mark` choose the routing table (FIB) of a connection. `keep_client_ip` needs titer to run as root.
+
+### OpenBSD
+
+- titer builds and runs on OpenBSD with the system's own interfaces: kqueue, `SO_SPLICE` for the zero-copy relay, pf `divert-to` for transparent, tproxy and quic listeners and for `firewall yes`, and pledge(2) and unveil(2) in place of seccomp and Landlock.
+- `gmake install-openbsd` installs titer with an rc.d script; docs/INSTALL.md "OpenBSD" has the steps.
+- quic listeners need the small root daemon titer-opener(8), which is installed and not enabled.
+- `dev` and `mark` choose the routing table of a connection. `keep_client_ip` needs titer to run as root.
+
+### New
+
+- `pages_host`, `auth_page` and `limit_page`: titer's own pages under a name of the administrator's choice, for a missing proxy login and for a client over its connection limit.
+- `udp_port PORT` in a rule with `proto udp` matches the original destination port of a datagram on a quic listener.
+- `keepalive IDLE INTERVAL COUNT|off`, with the access-log results `client-gone` and `upstream-gone`. A paused receiver is not cut.
+- `firewall_forward deny` drops the forwarded traffic that titer did not take, such as outside DNS and VPNs over UDP; `firewall_bypass` names the traffic that passes untouched.
+- `access_log_format squid`, and the request fields `method url status ctype peer code`. The default line is unchanged.
+- `proxy_role` names a group of proxy permissions, for file, Redis and Riak sources.
+- The list format `adblock` is now called `filter`; the old name still works.
+- `titer -V` names the commit and the package version of the build.
+- Connection ids keep growing over a binary upgrade.
+- The log names the process that sent a SIGTERM or SIGINT.
+
+### Fixed
+
+- An event sink that answers slowly or not at all no longer holds up a stop.
+- Riak: answers without a Content-Length are limited in size, a URL with extra path segments is refused, and an IPv6 address gets brackets in the Host header.
+- The OpenRC script counts only titer's own binary, run by root or titer's user, as a running titer.
+- A name lookup still under way no longer races with titer's exit.
+- A start under OpenRC or procd that fails after the firewall was set takes the firewall, policy rules and routes back.
+- A denied or refused QUIC flow ends `hello_timeout` after the client's last datagram, not `idle_timeout`.
+- Failed upstream sockets and pipes are logged once a second at most per worker, with a count.
+- `titer system apply` sets the forwarding sysctl on kernels that kept the trailing newline (IPv6 on Linux 6.12).
+- OpenWrt: the journal directory is made before `titer system apply`, and the start waits at most `start_wait` seconds (default 30).
+- The service files raise the hard limit of open files to 1048576.
+
+### Packages and documentation
+
+- Ubuntu 24.04 and 26.04: the PPA `ppa:tumanyan/titer` (amd64, arm64, armhf).
+- Fedora and EPEL 9 and 10: the COPR project `atumanyan/titer` (x86_64, aarch64).
+- OpenWrt: a signed package feed with each release.
+- FreeBSD and OpenBSD: source, with an install target for each.
+- docs/INSTALL.md has the section "Raspberry Pi and other ARM boards", and docs/BENCHMARKS.md has measurements on two ARM boards.
 
 ## 1.0.0
 

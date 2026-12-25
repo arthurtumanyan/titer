@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
-# Runtime check of titer on OpenBSD and FreeBSD as an unprivileged user (docs/TESTING.md "OpenBSD", "FreeBSD";
-# docs/openbsd/STATUS.md): HTTP proxy and SOCKS5 listeners on high ports, a local python3
+# Runtime check of titer on OpenBSD and FreeBSD as an unprivileged user (docs/TESTING.md "OpenBSD", "FreeBSD"):
+# HTTP proxy and SOCKS5 listeners on high ports, a local python3
 # http.server as the upstream, the relay (SO_SPLICE on OpenBSD), counters, the control socket, rule-file changes,
 # reloads and log rotation under pledge(2) and unveil(2), or capability mode (Capsicum) on FreeBSD.
 # Needs curl and python3 (pkg_add curl python3; pkg install curl python3); its files are in $HOME/smoke, removed and
