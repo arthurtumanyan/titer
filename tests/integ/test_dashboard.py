@@ -97,7 +97,7 @@ def make_ca(name, cn):
 make_ca("oca", "titer test origin CA")
 ossl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "origin.key",
      "-out", "origin.csr", "-subj", "/CN=origin.test")
-open(P("origin.ext"), "w").write("subjectAltName=DNS:origin.test\nbasicConstraints=CA:FALSE\n")
+open(P("origin.ext"), "w").write("subjectAltName=DNS:origin.test,DNS:www.youtube.com\nbasicConstraints=CA:FALSE\n")
 ossl("x509", "-req", "-sha256", "-in", "origin.csr", "-CA", "oca.pem", "-CAkey", "oca.key", "-CAcreateserial", "-days", "2",
      "-extfile", "origin.ext", "-out", "origin.crt")
 
@@ -129,7 +129,7 @@ RULES = ("host denied.test,denied2.test -> deny\n"
 open(P("rules.conf"), "w").write(RULES)
 open(P("titer.conf"), "w").write(
     f"listen 10.1.0.1:3910 proxy name=px\nproxy_users {P('proxy.users')}\nlisten 10.1.0.1:8080 reverse name=lb\n"
-    "listen 10.1.0.1:4433 quic name=q\nlisten 10.1.0.1:5353 dns name=dns\ndns_upstream 10.2.0.2:5399\n"
+    "listen 10.1.0.1:299 quic name=q\nlisten 10.1.0.1:5353 dns name=dns\ndns_upstream 10.2.0.2:5399\n"
     "listen 10.1.0.1:1080 socks name=sk\n"
     f"rules {P('rules.conf')}\ndefault allow\naccess_log {P('access.log')}\nworkers 2\n"
     f"admin 127.0.0.1:9681\nadmin_users {P('admin.users')}\naccount_max 1000\n"
@@ -335,7 +335,7 @@ for i, h in enumerate(sys.argv[1:]):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(('10.1.0.2', 41000 + i))
     s.settimeout(2)
-    s.sendto(bytes.fromhex(h), ('10.1.0.1', 4433))
+    s.sendto(bytes.fromhex(h), ('10.1.0.1', 299))
     try:
         s.recv(65536)
     except OSError:

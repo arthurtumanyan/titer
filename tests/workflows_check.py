@@ -15,7 +15,12 @@
 - a secret is read only by a job of the environment "release", and a workflow has at most one such job (one
   approval of the environment's reviewers covers a whole release);
 - every job with steps has a time limit, and runs on github.com only (a copy of the repository on another forge
-  that reads the same files does not run them).
+  that reads the same files does not run them); the one exception is a job for a self-hosted runner of another
+  forge (`github.server_url != 'https://github.com'`, as bsd.yml): its runs-on is the label of that runner (no
+  label of a runner github.com hosts, no expression), it has no container and no environment, and it never runs
+  on github.com; the runner's user runs its steps (host executor), so the token of the run stands in the env of
+  single steps only (not in the job's or the workflow's env, never in a script), and its last step runs always
+  (`if: always()`: the cleanup of what the job left on the runner's host).
 
 Each fault is printed as FILE: JOB: the rule; exit 1 with any fault, 2 without workflows or without PyYAML.
 usage: tests/workflows_check.py [TOP]
@@ -29,6 +34,7 @@ except ImportError:
     sys.exit(2)
 
 PINNED = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}")
+HOSTED = ("ubuntu-", "macos-", "windows-")      # the labels of the runners github.com hosts
 WRITABLE = {"contents", "id-token", "attestations"}
 
 
@@ -71,7 +77,25 @@ def check(path):
             continue
         if "timeout-minutes" not in job:
             fault(jid, "no timeout-minutes")
-        if "github.server_url == 'https://github.com'" not in str(job.get("if", "")):
+        cond = str(job.get("if", ""))
+        if "github.server_url != 'https://github.com'" in cond:
+            runs = job.get("runs-on")
+            if not isinstance(runs, str) or "${{" in runs or runs.startswith(HOSTED):
+                fault(jid, f"the runner {runs} of a job for another forge is not a self-hosted label")
+            if "container" in job or "environment" in job:
+                fault(jid, "a job for another forge has a container or an environment")
+            steps = job.get("steps") or []
+            if "github.token" in yaml.safe_dump({"env": doc.get("env"), "job": {k: v for k, v in job.items() if k != "steps"},
+                                                 "steps": [{k: v for k, v in st.items() if k != "env"} for st in steps]}):
+                fault(jid, "the token of a job for another forge stands outside the env of a step")
+            if runs.startswith("openbsd"):          # printf(1) is no builtin of OpenBSD's sh: its arguments show in ps
+                for i, st in enumerate(steps, 1):
+                    for var, val in (st.get("env") or {}).items():
+                        if "github.token" in str(val) and re.search(r"\bprintf\b[^|\n]*\$\{?" + re.escape(var) + r"\b", str(st.get("run", ""))):
+                            fault(jid, f"step {i}: the token of an OpenBSD job is an argument of printf, an external program there")
+            if not steps or "always()" not in str(steps[-1].get("if", "")):
+                fault(jid, "the last step of a job for another forge does not run always (no cleanup)")
+        elif "github.server_url == 'https://github.com'" not in cond:
             fault(jid, "no condition on github.server_url")
         for i, step in enumerate(job.get("steps") or [], 1):
             uses = step.get("uses")

@@ -10,7 +10,7 @@ titer knows the name a connection is for before it connects, so a rule can choos
 
 | Action | Effect | Needs |
 |---|---|---|
-| `mark N` | a firewall mark on the connection to the destination; an `ip rule fwmark` sends it through another routing table (FreeBSD: N is the routing table itself, a FIB below `net.fibs`, docs/INSTALL.md "FreeBSD"; OpenBSD: N is the routing table, SO_RTABLE, a table that exists) | `CAP_NET_ADMIN` (FreeBSD, OpenBSD: none) |
+| `mark N` | a firewall mark on the connection to the destination; an `ip rule fwmark` sends it through another routing table (FreeBSD: N is the routing table itself, a FIB below `net.fibs`, docs/INSTALL.md "FreeBSD"; OpenBSD: N is the routing table, SO_RTABLE, a table that exists) | `CAP_NET_ADMIN` (FreeBSD: none; OpenBSD: none in routing domain 0, a process outside it gets EPERM from SO_RTABLE for another table) |
 | `dev IFNAME` | the connection bound to an interface (a VPN, a second uplink); FreeBSD: the routing table (FIB) of the interface, OpenBSD: the routing table of the interface's rdomain, whose route to the destination must leave through it, docs/INSTALL.md "FreeBSD" and "OpenBSD" | a route over that interface, `CAP_NET_RAW` (FreeBSD, OpenBSD: none) |
 | `bind IP` | the connection made from this local address (an `ip rule from` routes it) | the address on this host |
 | `bind classifier` | the address a classifier service names for the host | `classifier` in titer.conf |
@@ -33,7 +33,7 @@ These apply in every listen mode, and a rule may combine them (`mark 0x2 ratelim
 
 The titer machine has its default route over uplink 1 (`eth1`, address 198.51.100.7) and a second uplink `wan2` (titer's address 100.64.0.2, the gateway 100.64.0.1). Uplink 2 gets a routing table of its own, and two rules send what is marked 0x2, and what comes from its address, through it; a default route over it with a high metric lets connections bound to `wan2` (`dev`) find a way out. As root:
 
-```sh lab router
+```sh lab router os=linux
 ip route add default via 100.64.0.1 dev wan2 table 2
 ip rule add fwmark 0x2 lookup 2
 ip rule add from 100.64.0.2 lookup 2
@@ -43,6 +43,31 @@ ip rule show | grep 'lookup 2'
 ```
 32764:	from 100.64.0.2 lookup 2
 32765:	from all fwmark 0x2 lookup 2
+```
+
+On OpenBSD a rule's `mark N` is the routing table N itself (SO_RTABLE) and `dev` the table of the interface's routing domain: uplink 2 goes into a routing domain of its own, 2 (`rdomain 2` in /etc/hostname.wan2 keeps it), with its default route there; no rule for the source address exists, and none is needed for `mark` and `dev`:
+
+```sh lab router os=openbsd
+ifconfig wan2 rdomain 2
+ifconfig wan2 inet 100.64.0.2/24 up
+route -T 2 -qn add default 100.64.0.1
+route -T 2 -n show -inet | awk '$1 == "default" { print $1, $2 }'
+```
+```
+default 100.64.0.1
+```
+
+On FreeBSD a mark is the routing table itself (a FIB below `net.fibs`, here 3: the tables 0 to 2): uplink 2's interface is given the table 2 before its address, which puts its connected route in that table, and a default route of the table leads over it; `dev wan2` takes the interface's table. The routing tables of FreeBSD have no counterpart of `ip rule from` (a firewall's `setfib` or `route-to` does it): `bind` sets the address a connection leaves from, and the way it takes follows the table of the rule:
+
+```sh lab router os=freebsd
+ifconfig wan2 inet 100.64.0.2/24 -alias
+ifconfig wan2 fib 2
+ifconfig wan2 inet 100.64.0.2/24
+setfib 2 route add default 100.64.0.1 > /dev/null
+setfib 2 netstat -rn -f inet | awk '$1 == "default" { print $1, $2, $4 }'
+```
+```
+default 100.64.0.1 wan2
 ```
 
 (`ip route` and `ip rule` do not survive a reboot: the distribution's network configuration keeps them, for example `post-up` lines in /etc/network/interfaces: `post-up ip rule add from 100.64.0.2 lookup 2` for ifupdown, run by tests/integ/test_units_systemd.py.)
@@ -128,7 +153,7 @@ systemctl daemon-reload
 
 titer.conf: an HTTP proxy for the LAN, a reverse listener for a web service on three servers, the classifier and the health checks; the rules choose the way out (the first rule keeps the proxy's clients away from the titer machine's own services, chapter 4):
 
-```sh lab router
+```sh lab router os=linux,freebsd
 cat > /etc/titer/titer.conf <<'EOF'
 listen 192.168.1.1:3910 proxy name=lan
 listen 192.168.1.1:8080 reverse name=web
@@ -160,6 +185,45 @@ host ifconfig.me         -> bind classifier
 EOF
 titer -t -c /etc/titer/titer.conf | grep valid
 systemctl restart titer
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 2 listener(s), 7 rule(s) from 1 file(s)
+```
+
+On OpenBSD the partner's address is the one of uplink 2 itself: `bind` takes only addresses of titer's own routing domain there (Checks), so the rule chooses the interface, and its routing domain gives the connection that address:
+
+```sh lab router os=openbsd
+cat > /etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+listen 192.168.1.1:8080 reverse name=web
+rules rules.conf
+classifier /run/titer-classifier/classifier.sock
+classifier_timeout 300ms
+classifier_ttl 5m
+# the upstreams of the rules: a TCP connection every second, down after 2 failures, up after 2 good checks
+health_check tcp
+health_interval 1s
+health_timeout 1s
+health_fall 2
+health_rise 2
+access_log /var/log/titer/access.log
+admin 127.0.0.1:9180
+admin_users none
+admin_socket /var/run/titer/titer.sock
+EOF
+cat > /etc/titer/rules.conf <<'EOF'
+dst 127.0.0.0/8,::1/128,169.254.0.0/16,fe80::/10 -> deny
+# the reverse listener: three web servers in turn, one of them switched off
+listener web             -> upstream 10.0.0.11:80,10.0.0.12:80,10.0.0.8:80 lb rr
+# the way out, by name
+host .netflix.com        -> mark 0x2 ratelimit 16MB per client
+host git.corp.example    -> dev wan2
+host api.partner.example -> dev wan2
+host ifconfig.me         -> bind classifier
+*                        -> allow
+EOF
+titer -t -c /etc/titer/titer.conf | grep valid
+rcctl restart titer
 ```
 ```
 titer: configuration /etc/titer/titer.conf is valid: 2 listener(s), 7 rule(s) from 1 file(s)
@@ -250,7 +314,7 @@ curl -s -x http://192.168.1.1:3910 https://ifconfig.me/ip
 
 A category of the script moved to it makes the next lookup take uplink 2, after `classifier_ttl` (here the cached answer is gone with a restart of titer, which leaves the classifier's socket in place):
 
-```sh lab router
+```sh lab router os=linux,openbsd
 sed -i 's/"partner": ("api.partner.example",)/"partner": ("api.partner.example", "ifconfig.me")/' /usr/local/sbin/titer-classifier
 systemctl restart titer-classifier
 for i in $(seq 50); do [ -S /run/titer-classifier/classifier.sock ] && break; sleep 0.1; done
@@ -261,11 +325,40 @@ ls /run/titer-classifier
 classifier.sock
 ```
 
-```sh lab client
+On FreeBSD, sed(1) takes the suffix of -i as a word of its own (empty here), and service(8) restarts titer:
+
+```sh lab router os=freebsd
+sed -i '' 's/"partner": ("api.partner.example",)/"partner": ("api.partner.example", "ifconfig.me")/' /usr/local/sbin/titer-classifier
+systemctl restart titer-classifier
+for i in $(seq 50); do [ -S /run/titer-classifier/classifier.sock ] && break; sleep 0.1; done
+service titer restart
+ls /run/titer-classifier
+```
+```
+classifier.sock
+```
+
+```sh lab client os=linux,freebsd
 curl -s -x http://192.168.1.1:3910 https://ifconfig.me/ip
 ```
 ```
 100.64.0.2
+```
+
+On OpenBSD the address the classifier now names, 100.64.0.2, lies in uplink 2's routing domain, and titer binds a source address only in its own: the connection fails, and titer's log says why (measured with titer 1.0.0 on OpenBSD 8.0; `bind` and `bind classifier` there take the addresses of titer's own routing domain only, so a second uplink in a routing domain of its own is chosen by `dev` or `mark`):
+
+```sh lab client os=openbsd
+curl -s -o /dev/null -w '%{http_connect}\n' -x http://192.168.1.1:3910 https://ifconfig.me/ip || true
+```
+```
+502
+```
+
+```sh lab router os=openbsd
+grep -o 'cannot bind the source address: .*' /var/log/daemon | tail -1
+```
+```
+cannot bind the source address: Can't assign requested address
 ```
 
 The reverse listener: the servers in turn, the one switched off left out once the checks found it down (each server answers with its address):

@@ -103,7 +103,7 @@ seen() { grep -c "^$1\$" $D/seen; }            # how many times the server logge
 J="env TITER_JOURNAL=$D/changes.json"
 conf() {
     cat > $D/titer.conf <<C
-listen 0.0.0.0:18080 transparent name=lan
+listen 0.0.0.0:299 transparent name=lan
 firewall yes
 firewall_interfaces $E0
 firewall_ports 80
@@ -120,9 +120,9 @@ C
 start() {
     rm -f $D/run/titer.pid
     jexec r $J $T -c $D/titer.conf 2>>$D/run/error.log &
-    within 50 eval '[ -s $D/run/titer.pid ] && jexec r sockstat -4l -p 18080 | grep -q 18080'
+    within 50 eval '[ -s $D/run/titer.pid ] && jexec r sockstat -4l -p 299 | grep -qE ":299( |\$)"'
 }
-stop() { kill $(cat $D/run/titer.pid) 2>/dev/null; within 50 eval '! jexec r sockstat -4l -p 18080 | grep -q 18080'; }
+stop() { kill $(cat $D/run/titer.pid) 2>/dev/null; within 50 eval '! jexec r sockstat -4l -p 299 | grep -qE ":299( |\$)"'; }
 
 printf 'anchor "titer"\npass all\n' > $D/pf.conf
 jexec r pfctl -q -f $D/pf.conf; jexec r pfctl -q -e 2>/dev/null

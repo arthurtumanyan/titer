@@ -33,8 +33,16 @@ titer \- hostname-aware traffic router and proxy
 .RB [ \-c
 .IR file ]
 .br
+.B titer system apply \-\-start
+.RB [ \-c
+.IR file ]
+.br
 .B titer system undo
 .RB [ \-\-stop ]
+.RB [ \-c
+.IR file ]
+.br
+.B titer system undo \-\-low\-port
 .RB [ \-c
 .IR file ]
 .br
@@ -322,7 +330,11 @@ and link-local addresses as fe80::/10. A transparent listener is reached by
 its own address, which delivers the connection unchanged (titer reads the original destination with getsockname);
 the state of a connection titer took names the anchor's rule, so the apply's end of refused states leaves it alone.
 The states are read with DIOCGETSTATES of /dev/pf; a floating state (OpenBSD's default) names no interface and is
-the LAN's when its source is in a network of
+the LAN's when the route to its source in the command's routing domain (RTM_GET of the routing socket) leaves by an
+interface of
+.BR firewall_interfaces ,
+a client behind another router of the LAN included, as on Linux; when there is no route, when its source is in a
+network of
 .BR firewall_interfaces .
 As root,
 .B titer system status
@@ -614,7 +626,34 @@ and
 .B titer \-t
 run as that user checks them. A change that fails takes back
 every runtime change of the configuration (the clients go directly, as with titer stopped) and exits 1, so the
-service does not start. A policy rule or route of another program in the way is refused, never taken over. Each
+service does not start. With
+.BR \-\-start ,
+the apply of a service's start (systemd's
+.BR ExecStartPre= ,
+OpenRC's
+.BR start_pre ,
+OpenWrt's
+.BR start_service ,
+the pre-start of FreeBSD's and OpenBSD's rc scripts), a configuration refused for a transparent, tproxy or quic
+listener on a port of 1024 or above under
+.B firewall yes
+(titer.conf(5)), or refused for any other reason, has the firewall an earlier release loaded for it taken back as
+well when that firewall sends connections to a port of 1024 or above (decided on what is loaded, as with
+.BR "undo \-\-low\-port" ),
+since it would go on sending the LAN's connections to a port any local user may bind while titer cannot start. Without
+.B \-\-start
+(a reload, an upgrade, root's own apply) a refused configuration leaves the loaded firewall to the titer that serves
+it; the reloads check the configuration
+.RB ( "titer \-t" )
+before the apply. The systemd units and FreeBSD's and OpenBSD's rc scripts run the start's apply before that check,
+OpenRC and OpenWrt take the changes back when the check fails. A configuration with another error, one that
+.B apply
+does not find, therefore has its firewall loaded and the start then fails at the check with the redirect in place:
+the LAN's connections to the redirected ports are refused, since the redirect leads to a titer that does not run, and
+never passed around titer (fail closed). The firewall stays
+until the next start's apply or
+.BR "titer system undo" .
+A policy rule or route of another program in the way is refused, never taken over. Each
 entry names its configuration: instances of titer@.service keep apart, and a change one configuration made is
 refused for another one.
 .TP
@@ -633,6 +672,43 @@ only the configuration's
 table and policy routing go; forwarding stays on, so that the clients keep their route while titer is stopped.
 An undo is idempotent: a change that is gone already counts as undone, a sysctl someone
 changed since is left as it is. A change that cannot be undone stays in the journal (exit 1).
+.IP
+With
+.B \-\-low\-port
+(the package scripts after an upgrade) every configuration whose runtime changes root's journal holds (instances,
+profiles, removed or renamed files too), or the one of
+.BR \-c ,
+has its runtime changes taken back when the firewall loaded for it sends connections to a port of 1024 or above
+(the targets of the table's redirect, tproxy and dnat rules, of the anchor's rdr-to and divert-to rules) that no
+running titer holds: a process of real user root or the service user
+.RB ( titer )
+whose executable, as the kernel records it, is this titer's binary and that holds a listening TCP or a bound UDP
+socket of each target (Linux: /proc/net, sock_diag and /proc/PID; FreeBSD: net.inet.tcp.pcblist, net.inet.udp.pcblist,
+kern.file and kern.proc.pathname; OpenBSD: KERN_FILE_BYPID, the table fstat(1) reads). A socket holds a target only of its protocol, family, address and port: one bound
+to the family's any address holds every address of it, an IPv6 one on the any address without IPV6_V6ONLY the IPv4
+targets too, and a target without an address of its own (nftables'
+.B "redirect to :N"
+and
+.BR "tproxy ... to :N" ,
+pf's
+.BR "rdr-to (IF)" ),
+which goes to the address of the interface a packet arrives on, is held by a socket on the any address alone; a
+titer on tcp only, on IPv4 only or on 127.0.0.1 leaves a udp, an IPv6 or a 127.0.0.2 target unheld, and its
+redirect is taken back, naming the target. On OpenBSD a divert-to target is held only by a socket bound to its exact
+address: no any-address socket and no IPv4 in an IPv6 socket count. Every socket of the port is read, however many a local user binds there. A binary a package upgrade replaced counts on Linux by its path
+.RI ( PATH " (deleted)" );
+FreeBSD keeps no path for it, so there such a titer counts only when its parents, in the jail of the command, are
+titer-supervise processes of root or the service user up to the rc script's daemon(8), whose pid is in a pid file of
+root's in /var/run; else its redirect is taken back and the reason printed. On OpenBSD a binary the upgrade replaced
+counts when its text vnode is unlinked on the file system of this titer's binary, the process is named titer and its
+parent is a titer-supervise of root or the service user (the rc script runs titer-supervise as the service user unless
+the start needs ports below 1024). OpenBSD's pf reaches with divert-to only a socket bound to the divert-to address, so
+there a holder counts only for the protocol, family and exact address of each divert-to target of that port in the
+anchor, and every target must be served: a titer on 127.0.0.1 or on any address does not keep a redirect to another address. Only the configuration that holds the
+loaded table or anchor is judged by its rules: the changes of another one (a forwarding sysctl alone) stay. Decided
+under the journal's lock on these root-owned facts alone, never on a configuration's text, a unit's name or a path a
+service user may choose. Exit 0 when one was taken back, 3 when none was, 1 on an error or when the state cannot be
+read.
 .TP
 .B titer system status
 The journal, one line per change with its configuration and whether it is of this boot

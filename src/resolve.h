@@ -49,8 +49,10 @@ typedef struct res_job {
 bool resolve_submit(res_job *j);
 /* The job's connection is gone: j is freed now, or when its lookup comes back. */
 void resolve_cancel(res_job *j);
-/* Before the workers are freed: no job is delivered after it returns (the threads are not
- * waited for; a lookup that still runs ends with the process). */
+/* Before the workers are freed: no job is delivered and no lookup starts after it returns. The
+ * idle threads are joined; a thread still in a lookup is not waited for and, when its lookup ends,
+ * waits for the process to end instead of exiting (nothing of it is still ending when the process
+ * exits). Called once, at the end. */
 void resolve_stop(void);
 
 /* Every finished job of a worker, oldest first (the caller owns them). */

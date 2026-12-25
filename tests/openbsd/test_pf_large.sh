@@ -49,7 +49,7 @@ python3 -c 'import sys
 with open(sys.argv[1], "w") as f:
     for i in range(1000000):
         f.write("n%d.example\n" % i)' $D/big.list
-printf 'listen %s:18097 transparent name=tp\nfirewall yes\nfirewall_interfaces %s\nfirewall_ports 80 443\nfirewall_forward deny\n' \
+printf 'listen %s:299 transparent name=tp\nfirewall yes\nfirewall_interfaces %s\nfirewall_ports 80 443\nfirewall_forward deny\n' \
     "$IP" "$IF" > $D/plain.conf
 { cat $D/plain.conf; echo "list ads $D/big.list format plain"; echo "rules $D/rules.conf"; } > $D/list.conf
 echo "list ads -> deny" > $D/rules.conf

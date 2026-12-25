@@ -134,6 +134,21 @@ if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
         titer_update "$u"
     done
 fi
+# a firewall of an earlier release that sends connections to a listener port of 1024 or above (a warning in
+# 1.0.0-63, refused since): titer system undo --low-port goes over every configuration root's journal records and,
+# under the journal's lock, takes back those whose loaded rules send to such a port that no running titer holds, since
+# any local user could bind it; decided on root-owned facts (the loaded rules, the kernel's sockets, the executables
+# of the processes that hold them), never on names or paths. Exit 0 taken back, 3 nothing to do. A running titer
+# keeps its firewall until its next start, whose apply takes it back
+titer_lowport() {
+    rc=0
+    /usr/sbin/titer system undo --low-port || rc=$?
+    [ "$rc" = 0 ] || [ "$rc" = 3 ] ||
+        echo "titer: titer system undo --low-port failed; titer system status lists the firewall loaded" >&2
+}
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    titer_lowport
+fi
 # the start of titer.service (dh_installsystemd --no-start: its snippet would start it unchecked), as that snippet
 # did: on installation and upgrade, through deb-systemd-invoke (a disabled unit is not started, nor checked); a running unit is
 # left to the upgrade above. A configuration the installed binary refuses (titer -t as the unit's user) leaves the

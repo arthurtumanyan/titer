@@ -5,6 +5,7 @@
  * (rtnetlink) and two sysctl keys of forwarding. The journal is checked on every read (root's, a regular file, not
  * writable by others, every entry of that vocabulary), so a journal someone else wrote makes no command run. */
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -62,15 +63,30 @@
 #include <netpfil/pf/pf_nl.h>
 #include <sys/endian.h>
 #include <sys/procctl.h>
+#include <sys/file.h>
+#include <sys/socketvar.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#include <netinet/in_pcb.h>
+#include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
+#include <netinet/tcp_var.h>
 #else
 #include <sys/ioctl.h>
 #include <endian.h>
+#include <stddef.h>
+#include <net/if_dl.h>
+#include <net/route.h>
 #endif
 #include <sys/sysctl.h>
+#endif
+#ifdef __OpenBSD__
+#include <netinet/tcp_fsm.h>
 #endif
 
 #include "titer.h"
 #include "config.h"
+#include "util.h"
 #include "feature.h"
 #include "json.h"
 #include "log.h"
@@ -1509,6 +1525,20 @@ static bool make_plan(const config *c, plan *p, char *err, size_t errlen)
     return true;
 }
 
+/* the first listener the firewall sends connections to on a port of 1024 or above, -1 when none: refused under
+ * firewall yes by sys_config_check */
+static int lowport_listener(const config *c)
+{
+    if (!c->firewall)
+        return -1;
+    for (uint32_t i = 0; i < c->n_listeners; i++) {
+        const listener_cfg *l = &c->listeners[i];
+        if ((l->mode == LM_TRANSPARENT || l->mode == LM_TPROXY || l->mode == LM_QUIC) && port_of(&l->addr) >= 1024)
+            return (int)i;
+    }
+    return -1;
+}
+
 bool sys_config_check(const config *c, const char *origin, char *err, size_t errlen)
 {
     if (!c->firewall)
@@ -1578,6 +1608,20 @@ bool sys_config_check(const config *c, const char *origin, char *err, size_t err
             if (pl[j] >= e->lo && pl[j] <= e->hi)
                 return fail(err, errlen, "%s: firewall_bypass %s/%u: the port is one of %s, which titer takes", origin,
                             u ? "udp" : "tcp", pl[j], u ? "firewall_quic_ports" : "firewall_ports");
+    }
+    /* the ports the rules send connections to (nftables redirect or TPROXY, pf rdr-to or divert-to) stay theirs while
+     * titer is down; one of 1024 or above may then be bound by any local user, who receives every redirected
+     * connection: refused, a warning in 1.0.0-63 */
+    int i = lowport_listener(c);
+    if (i >= 0) {
+        const listener_cfg *l = &c->listeners[i];
+        char a[64];
+        sockaddr_format(&l->addr, a, sizeof a);
+        return fail(err, errlen, "%s: listener %s (%s %s): the firewall sends connections to port %u, which any local "
+                    "user may bind while titer is not running and so receive them: a port below 1024 is needed (such as "
+                    "%s 299)", origin, l->name[0] ? l->name : a,
+                    l->mode == LM_QUIC ? "quic" : l->mode == LM_TPROXY ? "tproxy" : "transparent", a,
+                    port_of(&l->addr), l->mode == LM_QUIC ? "udp" : "tcp");
     }
     return true;
 }
@@ -1860,6 +1904,7 @@ static void pf_tag_if(sbuf *b, const config *c, const char *ifn)
     }
 }
 #define PF_NOT_SELF " ! tagged " PF_SELF_TAG
+#define PF_MARK_TAG_FMT "titer_mark_0x%x"         /* firewall_mark as the pf tag of the divert-to/rdr-to rules */
 
 #ifdef __OpenBSD__
 #define PF_RTABLE() getrtable()                 /* titer's rdomain: the one this command runs in (pf_here_ifs) */
@@ -2016,10 +2061,27 @@ static void pf_ruleset(const config *c, const plan *p, uid_t uid, sbuf *b)
             pf_on(b, c);
             sbuf_printf(b, " %s proto %s from any to ! <titer_local>", fam[f], u ? "udp" : "tcp");
             pf_taken(b, c, u);
+            /* the divert-to rules of a tproxy or quic listener carry firewall_mark as the pf tag titer_mark_0xMARK
+             * (Linux: meta mark), which tells them apart in pfctl -sr: the packets end at titer's socket and the later
+             * ones match their state, so no later rule sees it; a pass rule sets one tag, and these rules take only
+             * packets without the self tag. No rtable: divert-to delivers without one, and a table there would route
+             * the kernel's refusals while titer is not running away from the clients (measured, L-FW-09) */
+            if (u || l == p->l[P_TPROXY][f])
+                sbuf_printf(b, "%s tag " PF_MARK_TAG_FMT " scrub (max-mss %u) divert-to %s port %u\n", PF_NOT_SELF,
+                            (unsigned)c->fw_mark, PF_OURS_MSS, a, port_of(&l->addr));
+            else
             sbuf_printf(b, "%s scrub (max-mss %u) divert-to %s port %u\n", PF_NOT_SELF, PF_OURS_MSS, a,
                         port_of(&l->addr));
             continue;
             }
+            /* firewall_mark: the rdr-to rules of a tproxy or quic listener (the packets Linux marks) carry the pf tag
+             * titer_mark_0xMARK, by which they are told apart in pfctl -sr; transparent listeners carry none, as on
+             * Linux. No later rule sees the tag (rdr-to delivers the packets to titer's socket, the later ones match
+             * their state), and firewall_table is read and not used: a pf rtable here would make the syncache answer
+             * the client through that FIB (measured: the connection timed out) */
+            char tg[40] = "";
+            if (u || !p->l[P_NAT][f])
+                snprintf(tg, sizeof tg, " tag " PF_MARK_TAG_FMT, (unsigned)c->fw_mark);
             if (f == 1 && is_any(&l->addr)) {
                 /* IPv6 to a listener on any address: the address of the interface the packet arrives on, (IF) in
                  * pf, one rule per interface (the kernel drops a packet redirected to ::1 there) */
@@ -2029,7 +2091,7 @@ static void pf_ruleset(const config *c, const plan *p, uid_t uid, sbuf *b)
                     sbuf_printf(b, "pass in quick on %.*s %s proto %s from any to ! <titer_local>", nl, n, fam[f],
                                 u ? "udp" : "tcp");
                     pf_taken(b, c, u);
-                    sbuf_printf(b, "%s rdr-to (%.*s) port %u\n", PF_NOT_SELF, nl, n, port_of(&l->addr));
+                    sbuf_printf(b, "%s%s rdr-to (%.*s) port %u\n", PF_NOT_SELF, tg, nl, n, port_of(&l->addr));
                 }
                 continue;
             }
@@ -2043,7 +2105,7 @@ static void pf_ruleset(const config *c, const plan *p, uid_t uid, sbuf *b)
             pf_on(b, c);
             sbuf_printf(b, " %s proto %s from any to ! <titer_local>", fam[f], u ? "udp" : "tcp");
             pf_taken(b, c, u);
-            sbuf_printf(b, "%s rdr-to %s port %u\n", PF_NOT_SELF, a, port_of(&l->addr));
+            sbuf_printf(b, "%s%s rdr-to %s port %u\n", PF_NOT_SELF, tg, a, port_of(&l->addr));
         }
     /* keep_client_ip: titer's connections from a client's address (SO_BINDANY) get their replies through
      * divert-reply; titer runs as root then (uid: keep_client_ip is refused together with user) */
@@ -3367,6 +3429,77 @@ static bool pf_in_lan(const struct pf_addr *x, int af, const pf_if_addr *ifs, si
     return false;
 }
 
+#ifdef __OpenBSD__
+/* the interface the route of addr (family af) in this command's rdomain leaves by (RTM_GET of the routing socket, the
+ * name from its RTA_IFP), as the kernel would send a reply to that address; false when there is no route or no
+ * answer */
+/* a sockaddr's length in a routing message: rounded up to a long, as the kernel walks them (sockaddr_in6, 28 bytes,
+ * takes 32) */
+#define RT_SA_LEN(l) (((l) + sizeof(long) - 1) & ~(sizeof(long) - 1))
+static bool pf_route_ifname(const struct pf_addr *addr, int af, char ifn[IFNAMSIZ])
+{
+    int s = socket(AF_ROUTE, SOCK_RAW | SOCK_CLOEXEC, af);
+    if (s < 0)
+        return false;
+    struct { struct rt_msghdr h; char space[512]; } m;
+    memset(&m, 0, sizeof m);
+    m.h.rtm_version = RTM_VERSION;
+    m.h.rtm_type = RTM_GET;
+    m.h.rtm_hdrlen = sizeof m.h;
+    m.h.rtm_tableid = (u_short)getrtable();
+    m.h.rtm_addrs = RTA_DST | RTA_IFP;
+    m.h.rtm_pid = getpid();
+    m.h.rtm_seq = 1;
+    char *q = (char *)&m + sizeof m.h;
+    if (af == AF_INET) {
+        struct sockaddr_in sin = { .sin_len = sizeof sin, .sin_family = AF_INET, .sin_addr = addr->v4 };
+        memcpy(q, &sin, sizeof sin);
+        q += RT_SA_LEN(sizeof sin);
+    } else {
+        struct sockaddr_in6 sin6 = { .sin6_len = sizeof sin6, .sin6_family = AF_INET6, .sin6_addr = addr->v6 };
+        memcpy(q, &sin6, sizeof sin6);
+        q += RT_SA_LEN(sizeof sin6);
+    }
+    struct sockaddr_dl ifp = { .sdl_len = sizeof ifp, .sdl_family = AF_LINK };    /* RTA_IFP: asks for the name */
+    memcpy(q, &ifp, sizeof ifp);
+    q += RT_SA_LEN(sizeof ifp);
+    m.h.rtm_msglen = (u_short)(q - (char *)&m);
+    bool ok = false;
+    if (write(s, &m, m.h.rtm_msglen) == (ssize_t)m.h.rtm_msglen) {
+        struct pollfd pfd = { s, POLLIN, 0 };
+        for (int tries = 0; tries < 16 && !ok && poll(&pfd, 1, 1000) == 1; tries++) {
+            ssize_t n = read(s, &m, sizeof m);
+            if (n < (ssize_t)sizeof m.h || m.h.rtm_pid != getpid() || m.h.rtm_seq != 1 || m.h.rtm_type != RTM_GET)
+                continue;                       /* another process's message on the socket */
+            if (m.h.rtm_errno || !(m.h.rtm_addrs & RTA_IFP))
+                break;
+            const char *a = (const char *)&m + m.h.rtm_hdrlen, *end = (const char *)&m + n;
+            for (int bit = 0; bit < RTAX_MAX && a < end; bit++) {
+                if (!(m.h.rtm_addrs & (1 << bit)))
+                    continue;
+                const struct sockaddr *sa = (const struct sockaddr *)(const void *)a;
+                if (a + sizeof(struct sockaddr) > end || sa->sa_len > end - a)
+                    break;
+                if (bit == RTAX_IFP && sa->sa_family == AF_LINK) {
+                    const struct sockaddr_dl *dl = (const struct sockaddr_dl *)(const void *)sa;
+                    if (dl->sdl_nlen > 0 && dl->sdl_nlen < IFNAMSIZ && offsetof(struct sockaddr_dl, sdl_data) +
+                        (size_t)dl->sdl_nlen <= dl->sdl_len) {
+                        memcpy(ifn, dl->sdl_data, dl->sdl_nlen);
+                        ifn[dl->sdl_nlen] = 0;
+                        ok = true;
+                    }
+                    break;
+                }
+                a += sa->sa_len ? RT_SA_LEN(sa->sa_len) : sizeof(long);
+            }
+            break;
+        }
+    }
+    close(s);
+    return ok;
+}
+#endif
+
 static bool pf_state_refused(const config *c, const plan *p, const pf_st *st, const pf_if_addr *ifs, size_t nifs)
 {
     if (st->dir != PF_IN || (st->af != AF_INET && st->af != AF_INET6) || st->ours)
@@ -3382,9 +3515,12 @@ static bool pf_state_refused(const config *c, const plan *p, const pf_st *st, co
     const struct pf_addr *src = &st->addr[0][0], *dst = &st->addr[0][1];
 #ifdef __OpenBSD__
     /* a floating state (state-policy floating, OpenBSD's default) names no interface ("all"): it is the LAN's when
-     * its source is in a network of firewall_interfaces */
+     * the route to its source leaves by an interface of firewall_interfaces (a client behind another router of the
+     * LAN too), as on Linux; without a route, when its source is in a network of firewall_interfaces */
     if (!strcmp(ifn, "all")) {
-        if (!c->fw_any_iface && c->n_fw_ifaces && !pf_in_lan(src, st->af, ifs, nifs))
+        char rif[IFNAMSIZ];
+        if (!c->fw_any_iface && c->n_fw_ifaces &&
+            !(pf_route_ifname(src, st->af, rif) ? if_name_match(c, rif) : pf_in_lan(src, st->af, ifs, nifs)))
             return false;
     } else
 #endif
@@ -3632,6 +3768,785 @@ static ct_result pf_states_end(const config *c, const plan *p)
  * back, then each change is made; nothing half made on a failure. The exit status; the number of changes asked for
  * in made, the user titer runs as in user */
 /* lk: the journal's lock when the caller holds it, else -1 (taken and released here) */
+/* a redirect target of the loaded firewall, the same on every system: the family (AF_INET, AF_INET6), the protocol
+ * (IPPROTO_TCP, IPPROTO_UDP), the address and the port. any: no address of its own, the address of the interface the
+ * packet arrives on (nftables' "redirect to :N" and "tproxy ... to :N", pf's "rdr-to (IF)"), which only a socket bound
+ * to the family's any address takes on every interface. A titer's socket holds a target only when protocol, family,
+ * address and port match (a socket bound to any address covers its family's addresses; OpenBSD's divert-to reaches a
+ * socket of that address alone): a titer on tcp only, or on one address, leaves the rest bindable */
+typedef struct {
+    int      fam, proto;
+    uint8_t  addr[16];
+    unsigned port;
+    bool     any;
+} lp_target;
+
+/* the targets of 1024 or above the loaded firewall sends connections to: nftables' "redirect to :N", "tproxy ip[6] to
+ * [ADDR]:N" and "dnat ip[6] to ADDR:N", pf's "rdr-to ADDR|(IF) port N" and "divert-to ADDR port N", in a listing as
+ * the firewall prints it (nft list table inet titer; pfctl -a titer -sr, of one form on FreeBSD and OpenBSD). The
+ * protocol is read from the rule ("tcp dport", "udp dport", "l4proto tcp", pf's "proto tcp"), the family from the
+ * address, "ip to"/"ip6 to", "nfproto ipv4"/"ipv6" or pf's "inet"/"inet6"; a rule that names neither gives a target of
+ * each protocol or family, an address that does not parse counts as any: each such guess asks more of a holder, never
+ * less. Each target once; their number, cap + 1 when there are more than cap (then taken for one no titer holds) */
+#define LOWPORT_TARGETS_MAX 64
+static unsigned lp_add(lp_target *t, unsigned n, unsigned cap, const lp_target *x)
+{
+    for (unsigned m = 0; m < n && m < cap; m++)
+        if (t[m].proto == x->proto && t[m].fam == x->fam && t[m].any == x->any && t[m].port == x->port &&
+            !memcmp(t[m].addr, x->addr, sizeof x->addr))
+            return n;
+    if (n < cap)
+        t[n] = *x;
+    return n <= cap ? n + 1 : n;
+}
+
+static bool lp_has(const char *line, size_t len, const char *w)
+{
+    return memmem(line, len, w, strlen(w)) != NULL;
+}
+
+static unsigned listed_targets(const char *text, lp_target *t, unsigned cap)
+{
+    static const char *const kw[] = { "redirect to ", "tproxy ", "dnat ", "rdr-to ", "divert-to " };
+    unsigned n = 0;
+    for (const char *line = text; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        const char *stop = line + len;
+        for (size_t k = 0; k < sizeof kw / sizeof kw[0]; k++) {
+            const char *at = line;
+            while ((at = memmem(at, (size_t)(stop - at), kw[k], strlen(kw[k])))) {
+                const char *q = at + strlen(kw[k]), *num = NULL, *tok = q, *te = q;
+                at = q;
+                int fam = 0;
+                if (k >= 3) {                       /* pf: ADDR port N */
+                    te = memmem(q, (size_t)(stop - q), " port ", 6);
+                    num = te ? te + 6 : NULL;
+                } else {                            /* nftables: [ip[6] ]to [ADDR]:N, the port after the last colon */
+                    const char *to = q;
+                    if (k > 0) {
+                        to = memmem(q, (size_t)(stop - q), "to ", 3);
+                        if (to && to >= q + 4 && !memcmp(to - 4, "ip6 ", 4))
+                            fam = AF_INET6;
+                        else if (to && to >= q + 3 && !memcmp(to - 3, "ip ", 3))
+                            fam = AF_INET;
+                        to = to ? to + 3 : NULL;
+                    }
+                    if (to) {
+                        tok = to;
+                        for (te = tok; te < stop && *te != ' '; te++)
+                            ;
+                        for (const char *c = te; c > tok; c--)
+                            if (c[-1] == ':') {
+                                num = c;
+                                te = c - 1;         /* the address ends at the port's colon */
+                                break;
+                            }
+                    }
+                }
+                if (!num || *num < '0' || *num > '9')
+                    continue;
+                unsigned long v = strtoul(num, NULL, 10);
+                if (v < 1024 || v > 65535)
+                    continue;
+                lp_target x;
+                memset(&x, 0, sizeof x);
+                x.port = (unsigned)v;
+                x.any = true;
+                char as[INET6_ADDRSTRLEN + 2];
+                size_t al = (size_t)(te - tok);
+                if (te > tok && al < sizeof as) {
+                    memcpy(as, tok, al);
+                    as[al] = '\0';
+                    char *s = as;
+                    if (s[0] == '[' && al > 1 && s[al - 1] == ']') {
+                        s[al - 1] = '\0';
+                        s++;
+                    }
+                    if (inet_pton(AF_INET, s, x.addr) == 1) {
+                        x.any = false;
+                        fam = AF_INET;
+                    } else if (inet_pton(AF_INET6, s, x.addr) == 1) {
+                        x.any = false;
+                        fam = AF_INET6;
+                    } else {
+                        memset(x.addr, 0, sizeof x.addr);
+                    }
+                }
+                if (!fam) {
+                    bool f4 = lp_has(line, len, "nfproto ipv4") || lp_has(line, len, " inet "),
+                         f6 = lp_has(line, len, "nfproto ipv6") || lp_has(line, len, " inet6 ");
+                    fam = f4 && !f6 ? AF_INET : f6 && !f4 ? AF_INET6 : 0;
+                }
+                bool tcp = lp_has(line, len, "tcp dport") || lp_has(line, len, "proto tcp"),
+                     udp = lp_has(line, len, "udp dport") || lp_has(line, len, "proto udp");
+                for (int pi = 0; pi < 2; pi++) {
+                    if (tcp != udp && (pi == 0 ? !tcp : !udp))
+                        continue;
+                    x.proto = pi == 0 ? IPPROTO_TCP : IPPROTO_UDP;
+                    for (int fi = 0; fi < 2; fi++) {
+                        x.fam = fi == 0 ? AF_INET : AF_INET6;
+                        if (!fam || fam == x.fam)
+                            n = lp_add(t, n, cap, &x);
+                    }
+                }
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return n;
+}
+
+#ifndef __OpenBSD__                                 /* OpenBSD: divert-to takes the exact address alone */
+/* whether a socket of family sfam bound to saddr (v6only: an AF_INET6 socket that takes no IPv4) receives what is sent
+ * to the target t of the same protocol and port: the target's family and address, or the family's any address, or an
+ * IPv6 socket that takes IPv4 (any address, or t's mapped into ::ffff:0:0/96) for an IPv4 target. A target of no
+ * address of its own (any) is the any address's alone */
+static bool lp_covers(const lp_target *t, int sfam, const uint8_t *saddr, bool v6only)
+{
+    static const uint8_t zero[16], mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (sfam == t->fam) {
+        size_t l = sfam == AF_INET ? 4 : 16;
+        return !memcmp(saddr, zero, l) || (!t->any && !memcmp(saddr, t->addr, l));
+    }
+    if (sfam != AF_INET6 || t->fam != AF_INET || v6only)
+        return false;
+    return !memcmp(saddr, zero, 16) || (!t->any && !memcmp(saddr, mapped, 12) && !memcmp(saddr + 12, t->addr, 4));
+}
+#endif
+
+/* the target as text, for the messages */
+static const char *lp_text(const lp_target *t, char *b, size_t bl)
+{
+    char a[INET6_ADDRSTRLEN] = "the interface's address";
+    if (!t->any)
+        inet_ntop(t->fam, t->addr, a, sizeof a);
+    snprintf(b, bl, "%s %s %s port %u", t->proto == IPPROTO_UDP ? "udp" : "tcp", t->fam == AF_INET6 ? "IPv6" : "IPv4",
+             a, t->port);
+    return b;
+}
+
+/* the targets of 1024 or above the firewall loaded now sends connections to (none when nothing is loaded): their
+ * number (listed_targets), -1 when it cannot be told (why says so) */
+static int loaded_targets(lp_target *ports, unsigned cap, char *why, size_t whylen)
+{
+    static char out[1 << 20];
+    bool cut = false;
+#ifdef __linux__
+    static const char *const list[] = { "list", "table", "inet", "titer", NULL };
+    int r = run_x("nft", list, NULL, out, sizeof out, false, &cut);
+    if (r < 0) {
+        snprintf(why, whylen, "nft list table inet titer could not be run: %.300s", out[0] ? out : strerror(errno));
+        return -1;
+    }
+    if (r != 0)
+        return strstr(out, "No such file") || strstr(out, "does not exist") ? 0 :
+               (snprintf(why, whylen, "nft list table inet titer: %.300s", out), -1);
+    if (cut) {
+        snprintf(why, whylen, "the listing of table inet titer is longer than %zu bytes", sizeof out);
+        return -1;
+    }
+    return (int)listed_targets(out, ports, cap);
+#else
+    static const char *const sets[2][5] = { { "-a", PF_ANCHOR, "-sn", NULL }, { "-a", PF_ANCHOR, "-sr", NULL } };
+    static char all[2 << 20];
+    all[0] = '\0';
+    for (int i = 0; i < 2; i++) {
+#ifndef __FreeBSD__
+        if (i == 0)
+            continue;                               /* OpenBSD: divert-to rules alone, no translation section */
+#endif
+        int r = run_x("pfctl", sets[i], NULL, out, sizeof out, false, &cut);
+        if (r != 0 || cut) {
+            snprintf(why, whylen, "pfctl -a %s %s: %.300s", PF_ANCHOR, sets[i][2], cut ? "listing too long" : out);
+            return -1;
+        }
+        strncat(all, out, sizeof all - strlen(all) - 1);
+    }
+    return (int)listed_targets(all, ports, cap);
+#endif
+}
+
+/* a holder of a port counts only when its real user is root or the packages' service user (titer; _titer on OpenBSD):
+ * a titer any other local user runs on that port is not the service, and the redirect to it is what the refusal of
+ * such ports keeps from such users */
+static inline bool holder_user_ok(uid_t ruid)
+{
+    if (ruid == 0)
+        return true;
+#ifdef __OpenBSD__
+    const struct passwd *pw = getpwnam("_titer");
+#else
+    const struct passwd *pw = getpwnam("titer");
+#endif
+    return pw && pw->pw_uid != 0 && pw->pw_uid == ruid;
+}
+
+#ifdef __FreeBSD__
+static bool kproc(pid_t pid, struct kinfo_proc *kp)
+{
+    size_t l = sizeof *kp;
+    int m[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    return pid > 0 && sysctl(m, 4, kp, &l, NULL, 0) == 0 && l == sizeof *kp && kp->ki_structsize == (int)sizeof *kp;
+}
+
+/* whether pid is the daemon(8) of the rc script: its pid in a pid file of root's in /var/run (titer.pid, titer-NAME.pid
+ * of a profile: a regular file of root's with one link that only root may write, in a directory of root's), its real
+ * user root and its executable /usr/sbin/daemon */
+static bool rc_daemon(pid_t pid, const struct kinfo_proc *kp)
+{
+    struct stat st;
+    if (kp->ki_ruid != 0 || lstat("/var/run", &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022))
+        return false;
+    char exe[PATH_MAX];
+    size_t el = sizeof exe;
+    int pm[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, (int)pid };
+    if (sysctl(pm, 4, exe, &el, NULL, 0) != 0 || strcmp(exe, "/usr/sbin/daemon"))
+        return false;
+    DIR *d = opendir("/var/run");
+    if (!d)
+        return false;
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (strcmp(e->d_name, "titer.pid") && (strncmp(e->d_name, "titer-", 6) || n < 11 || strcmp(e->d_name + n - 4, ".pid")))
+            continue;
+        int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        char b[24];
+        ssize_t r = -1;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_nlink == 1 && !(st.st_mode & 022))
+            r = read(fd, b, sizeof b - 1);
+        close(fd);
+        if (r <= 0)
+            continue;
+        b[r] = '\0';
+        char *end;
+        long v = strtol(b, &end, 10);
+        found = end != b && (*end == '\n' || !*end) && v == (long)pid;
+    }
+    closedir(d);
+    return found;
+}
+
+/* a titer whose binary a package upgrade replaced (no path left in kern.proc.pathname) is the service's when its parents
+ * are titer-supervise processes of root or the service user up to the rc script's daemon(8) (rc_daemon), every one in
+ * the jail of this process (a jail's root is not the host's); the rc script starts nothing else there */
+static bool rc_service_child(pid_t ppid, int jid)
+{
+    struct kinfo_proc kp;
+    for (int depth = 0; depth < 4 && kproc(ppid, &kp) && kp.ki_jid == jid; depth++) {
+        if (!strcmp(kp.ki_comm, "titer-supervise") && holder_user_ok(kp.ki_ruid)) {
+            ppid = kp.ki_ppid;
+            continue;
+        }
+        return depth > 0 && rc_daemon(ppid, &kp);
+    }
+    return false;
+}
+#endif
+
+#ifdef __linux__
+/* whether the IPv6 socket of inode ino (protocol proto) takes no IPv4 (IPV6_V6ONLY), by sock_diag (INET_DIAG_SKV6ONLY,
+ * which the kernel gives for listening and unconnected sockets): 1 yes, 0 no; not told (no such lookup in this kernel,
+ * the socket gone) counts as yes, so that such a socket holds no IPv4 target */
+static int diag_v6only(int proto, unsigned long ino)
+{
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    if (fd < 0)
+        return 1;
+    struct { struct nlmsghdr h; struct inet_diag_req_v2 r; } m;
+    memset(&m, 0, sizeof m);
+    m.h.nlmsg_len = sizeof m;
+    m.h.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+    m.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    m.r.sdiag_family = AF_INET6;
+    m.r.sdiag_protocol = (uint8_t)proto;
+    m.r.idiag_states = proto == IPPROTO_TCP ? 1u << 10 : 1u << 7;      /* TCP_LISTEN; TCP_CLOSE, an unconnected UDP */
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    int r = 1;
+    bool done = sendto(fd, &m, sizeof m, 0, (struct sockaddr *)&sa, sizeof sa) != (ssize_t)sizeof m;
+    static char buf[32768];
+    while (!done) {
+        ssize_t k = recv(fd, buf, sizeof buf, 0);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            break;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, k); h = NLMSG_NEXT(h, k)) {
+            if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+                done = true;
+                break;
+            }
+            if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct inet_diag_msg)))
+                continue;
+            struct inet_diag_msg *d = NLMSG_DATA(h);
+            if (d->idiag_inode != ino)
+                continue;
+            int al = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof *d));
+            for (struct rtattr *a = (struct rtattr *)(d + 1); RTA_OK(a, al); a = RTA_NEXT(a, al))
+                if (a->rta_type == INET_DIAG_SKV6ONLY && RTA_PAYLOAD(a) >= 1)
+                    r = *(const uint8_t *)RTA_DATA(a) != 0;
+            done = true;
+            break;
+        }
+    }
+    close(fd);
+    return r;
+}
+
+/* an address of /proc/net/{tcp,udp}{,6}: the kernel prints each 32-bit word of it in hex in the machine's order */
+static bool proc_addr(const char *hex, uint8_t *out, size_t len)
+{
+    if (strlen(hex) != len * 2)
+        return false;
+    for (size_t w = 0; w < len / 4; w++) {
+        char p[9];
+        memcpy(p, hex + w * 8, 8);
+        p[8] = '\0';
+        char *e;
+        uint32_t v = (uint32_t)strtoul(p, &e, 16);
+        if (*e)
+            return false;
+        memcpy(out + w * 4, &v, 4);
+    }
+    return true;
+}
+#endif
+
+/* whether a live titer (a process running this titer's binary, by the kernel's record of its executable, a replaced
+ * binary's "(deleted)" path included) holds the target tg: a listening TCP or a bound UDP socket of its protocol and
+ * port whose family and address take what is sent to it (lp_covers): 1 yes, 0 no, -1 when it cannot be
+ * told (why). Root-owned facts only: the kernel's socket tables and every process's executable and descriptors, never
+ * a name or a path a service user may choose */
+static int titer_holds(const lp_target *tg, char *why, size_t whylen)
+{
+    unsigned port = tg->port;
+#ifdef __linux__
+    static const char *const tabs[] = { "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6" };
+    /* every socket of the target, however many: a local user's own sockets on it (SO_REUSEPORT, a UDP port bound
+     * with SO_REUSEADDR) must not make it a state that cannot be told, which keeps the redirect */
+    static struct { unsigned long ino; bool v6chk; } *inodes;
+    static size_t icap;
+    unsigned ni = 0;
+    for (size_t t = 0; t < sizeof tabs / sizeof tabs[0]; t++) {
+        bool tcp = t < 2, v6 = t % 2;
+        if ((tg->proto == IPPROTO_TCP) != tcp)
+            continue;                               /* another protocol's sockets hold nothing of the target */
+        FILE *f = fopen(tabs[t], "re");
+        if (!f) {
+            if (errno == ENOENT)
+                continue;                           /* no IPv6 in this kernel */
+            snprintf(why, whylen, "%s: %s", tabs[t], strerror(errno));
+            return -1;
+        }
+        char line[512];
+        if (!fgets(line, sizeof line, f)) {         /* the header */
+            fclose(f);
+            continue;
+        }
+        while (fgets(line, sizeof line, f)) {
+            unsigned lport, st;
+            unsigned long ino;
+            char la[40];
+            uint8_t a[16];
+            if (sscanf(line, " %*u: %32[0-9A-Fa-f]:%X %*[0-9A-Fa-f]:%*X %X %*s %*s %*s %*u %*u %lu", la, &lport, &st,
+                       &ino) != 4)
+                continue;
+            if (lport != port || (tcp ? st != 0x0A : st != 0x07) || !ino || !proc_addr(la, a, v6 ? 16 : 4))
+                continue;                           /* TCP: LISTEN; UDP: unconnected (bound) */
+            /* the family and address. Whether an IPv6 socket takes IPv4 is asked of sock_diag only
+             * for a socket found among a verified titer's descriptors: one dump per socket of the table would let a
+             * local user's many sockets on the port stall the cleanup */
+            if (!lp_covers(tg, v6 ? AF_INET6 : AF_INET, a, false))
+                continue;
+            if (ni == icap) {
+                void *g = icap < (1u << 24) ? realloc(inodes, (icap ? icap * 2 : 256) * sizeof *inodes) : NULL;
+                if (!g) {
+                    fclose(f);
+                    snprintf(why, whylen, "the sockets of port %u: out of memory", port);
+                    return -1;
+                }
+                inodes = g;
+                icap = icap ? icap * 2 : 256;
+            }
+            inodes[ni].ino = ino;
+            inodes[ni++].v6chk = v6 && tg->fam == AF_INET;
+        }
+        fclose(f);
+    }
+    if (!ni)
+        return 0;
+    char self[PATH_MAX];
+    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (sl <= 0) {
+        snprintf(why, whylen, "/proc/self/exe: %s", strerror(errno));
+        return -1;
+    }
+    self[sl] = '\0';
+    char *del = strstr(self, " (deleted)");
+    if (del && !del[10])
+        *del = '\0';
+    DIR *d = opendir("/proc");
+    if (!d) {
+        snprintf(why, whylen, "/proc: %s", strerror(errno));
+        return -1;
+    }
+    int held = 0;
+    struct dirent *e;
+    while (!held && (e = readdir(d))) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9' || strspn(e->d_name, "0123456789") != strlen(e->d_name))
+            continue;
+        char p[300], exe[PATH_MAX];
+        snprintf(p, sizeof p, "/proc/%s/exe", e->d_name);
+        ssize_t el = readlink(p, exe, sizeof exe - 1);
+        if (el <= 0)
+            continue;                               /* a kernel thread, or a process gone meanwhile */
+        exe[el] = '\0';
+        char *dd = strstr(exe, " (deleted)");
+        if (dd && !dd[10])
+            *dd = '\0';
+        if (strcmp(exe, self))
+            continue;
+        snprintf(p, sizeof p, "/proc/%s/status", e->d_name);
+        FILE *sf = fopen(p, "re");
+        long ruid = -1;
+        char sl2[256];
+        while (sf && fgets(sl2, sizeof sl2, sf))
+            if (sscanf(sl2, "Uid: %ld", &ruid) == 1)
+                break;
+        if (sf)
+            fclose(sf);
+        if (ruid < 0 || !holder_user_ok((uid_t)ruid))
+            continue;                               /* another user's titer, or gone meanwhile */
+        snprintf(p, sizeof p, "/proc/%s/fd", e->d_name);
+        DIR *fd = opendir(p);
+        if (!fd)
+            continue;
+        struct dirent *g;
+        while (!held && (g = readdir(fd))) {
+            char fp[600], target[64];
+            snprintf(fp, sizeof fp, "/proc/%s/fd/%s", e->d_name, g->d_name);
+            ssize_t tl = readlink(fp, target, sizeof target - 1);
+            if (tl <= 0)
+                continue;
+            target[tl] = '\0';
+            unsigned long ino;
+            if (sscanf(target, "socket:[%lu]", &ino) != 1)
+                continue;
+            for (unsigned k = 0; k < ni && !held; k++)
+                held = inodes[k].ino == ino && (!inodes[k].v6chk || !diag_v6only(tg->proto, ino));
+        }
+        closedir(fd);
+    }
+    closedir(d);
+    return held;
+#elif defined(__FreeBSD__)
+    /* the kernel's tables by sysctl(3), the form sockstat(1) reads: the listening TCP and bound UDP sockets of port
+     * (net.inet.tcp.pcblist, net.inet.udp.pcblist, both families), the descriptors that hold them (kern.file, by the
+     * socket's kernel address) and each holder's executable (kern.proc.pathname), a holder of root or the service user
+     * alone. A process whose binary was replaced or removed has no path there (a package upgrade renames the new file
+     * over the old one): such a titer counts when it runs under the rc script's supervisor (rc_service_child) */
+    static kvaddr_t *socks;                         /* however many, as on Linux */
+    static size_t scap;
+    unsigned ns = 0;
+    static const char *const tabs[] = { "net.inet.tcp.pcblist", "net.inet.udp.pcblist" };
+    for (size_t t = 0; t < sizeof tabs / sizeof tabs[0]; t++) {
+        bool tcp = t == 0;
+        if ((tg->proto == IPPROTO_TCP) != tcp)
+            continue;                               /* another protocol's sockets hold nothing of the target */
+        size_t len = 0;
+        char *buf = NULL;
+        for (int tries = 0; tries < 8; tries++) {     /* the table may grow between the two calls */
+            if (sysctlbyname(tabs[t], NULL, &len, NULL, 0) != 0)
+                break;
+            len += len / 4 + 4096;
+            free(buf);
+            buf = malloc(len);
+            if (!buf || sysctlbyname(tabs[t], buf, &len, NULL, 0) == 0 || errno != ENOMEM)
+                break;
+        }
+        if (!buf || len < sizeof(struct xinpgen)) {
+            snprintf(why, whylen, "sysctl %s: %s", tabs[t], buf ? "short answer" : strerror(errno));
+            free(buf);
+            return -1;
+        }
+        const struct xinpgen *g = (const void *)buf;
+        size_t want = tcp ? sizeof(struct xtcpcb) : sizeof(struct xinpcb);
+        if (g->xig_len != sizeof *g) {
+            snprintf(why, whylen, "sysctl %s: a table of another kernel's form", tabs[t]);
+            free(buf);
+            return -1;
+        }
+        for (size_t off = g->xig_len; off + sizeof(struct xinpgen) <= len;) {
+            ksize_t el;
+            memcpy(&el, buf + off, sizeof el);
+            if (el == sizeof(struct xinpgen))
+                break;                                  /* the closing generation record */
+            if (el != want || off + el > len) {
+                snprintf(why, whylen, "sysctl %s: a table of another kernel's form", tabs[t]);
+                free(buf);
+                return -1;
+            }
+            const struct xinpcb *ip;
+            bool take;
+            if (tcp) {
+                const struct xtcpcb *x = (const void *)(buf + off);
+                ip = &x->xt_inp;
+                take = x->t_state == TCPS_LISTEN;
+            } else {
+                ip = (const void *)(buf + off);
+                take = ip->inp_fport == 0;              /* unconnected (bound) */
+            }
+            off += el;
+            if (!take || ntohs(ip->inp_lport) != port || !ip->xi_socket.xso_so)
+                continue;
+            /* the family and address: an IPv6 socket takes IPv4 when bound without IPV6_V6ONLY to
+             * the any address (the kernel adds INP_IPV4 to its inp_vflag then) or to a mapped address */
+            if (ip->inp_vflag & INP_IPV6) {
+                if (!lp_covers(tg, AF_INET6, (const uint8_t *)&ip->in6p_laddr, !(ip->inp_vflag & INP_IPV4) &&
+                               !IN6_IS_ADDR_V4MAPPED(&ip->in6p_laddr)))
+                    continue;
+            } else if (!(ip->inp_vflag & INP_IPV4) || !lp_covers(tg, AF_INET, (const uint8_t *)&ip->inp_laddr, true)) {
+                continue;
+            }
+            if (ns == scap) {
+                kvaddr_t *ng = scap < (1u << 24) ? realloc(socks, (scap ? scap * 2 : 256) * sizeof *ng) : NULL;
+                if (!ng) {
+                    snprintf(why, whylen, "the sockets of port %u: out of memory", port);
+                    free(buf);
+                    return -1;
+                }
+                socks = ng;
+                scap = scap ? scap * 2 : 256;
+            }
+            socks[ns++] = ip->xi_socket.xso_so;
+        }
+        free(buf);
+    }
+    if (!ns)
+        return 0;
+    char self[PATH_MAX];
+    size_t sl = sizeof self;
+    int me[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+    if (sysctl(me, 4, self, &sl, NULL, 0) != 0 || sl < 2) {
+        snprintf(why, whylen, "kern.proc.pathname of this process: %s", strerror(errno));
+        return -1;
+    }
+    size_t len = 0;
+    struct xfile *xf = NULL;
+    for (int tries = 0; tries < 8; tries++) {
+        if (sysctlbyname("kern.file", NULL, &len, NULL, 0) != 0)
+            break;
+        len += len / 4 + 4096;
+        free(xf);
+        xf = malloc(len);
+        if (!xf || sysctlbyname("kern.file", xf, &len, NULL, 0) == 0 || errno != ENOMEM)
+            break;
+    }
+    if (!xf || (len && xf[0].xf_size != sizeof *xf)) {
+        snprintf(why, whylen, "sysctl kern.file: %s", xf ? "a table of another kernel's form" : strerror(errno));
+        free(xf);
+        return -1;
+    }
+    struct kinfo_proc mine_kp;
+    if (!kproc(getpid(), &mine_kp)) {
+        free(xf);
+        snprintf(why, whylen, "kern.proc.pid of this process: %s", strerror(errno));
+        return -1;
+    }
+    int me_jid = mine_kp.ki_jid;
+    int held = 0;
+    pid_t seen = -1;
+    for (size_t i = 0; i < len / sizeof *xf && !held; i++) {
+        if (xf[i].xf_type != DTYPE_SOCKET || xf[i].xf_pid == seen)
+            continue;
+        bool mine = false;
+        for (unsigned k = 0; k < ns && !mine; k++)
+            mine = xf[i].xf_data == socks[k];
+        if (!mine)
+            continue;
+        seen = xf[i].xf_pid;
+        struct kinfo_proc kp;
+        if (!kproc(xf[i].xf_pid, &kp) || !holder_user_ok(kp.ki_ruid) || kp.ki_jid != me_jid)
+            continue;               /* gone meanwhile, another user's, or of another jail */
+        char exe[PATH_MAX];
+        size_t el = sizeof exe;
+        int pm[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, (int)xf[i].xf_pid };
+        if (sysctl(pm, 4, exe, &el, NULL, 0) == 0 && el >= 2) {
+            exe[sizeof exe - 1] = '\0';
+            held = !strcmp(exe, self);
+            continue;
+        }
+        if (strcmp(kp.ki_comm, "titer"))
+            continue;
+        held = rc_service_child(kp.ki_ppid, me_jid);
+        if (!held)
+            fprintf(stderr, "titer system: pid %d holds port %u with a replaced binary and is not a child of the "
+                    "service's titer-supervise: not taken for a running titer\n", (int)xf[i].xf_pid, port);
+    }
+    free(xf);
+    return held;
+#elif defined(__OpenBSD__)
+    /* OpenBSD has no name for a process's executable: the kernel's file table (KERN_FILE_BYPID of every process, as
+     * fstat(1) reads it) gives each socket's local port and state and each process's text vnode (KERN_FILE_TEXT:
+     * device, inode, links). A holder is titer when its text vnode is this binary's, or, for the binary a package
+     * upgrade replaced (its inode unlinked: no links left, on this binary's file system), when it is named titer and
+     * its parent is titer-supervise (the rc script's daemon, which starts TITER_BIN alone). Every holder, and that
+     * parent, of real user root or the service user only: another user's process holds nothing. A copy
+     * of titer elsewhere, or a replaced binary run without the supervisor, holds nothing. pf's divert-to reaches a
+     * socket bound to its address alone, never one of another address or of any address (no IPv4 in an IPv6 socket on
+     * OpenBSD either): the socket's protocol, family and address are the target's exactly; a target of no address of
+     * its own (an address that did not parse) is held by no socket */
+    if (tg->any)
+        return 0;
+    int fm[6] = { CTL_KERN, KERN_FILE, KERN_FILE_BYPID, -1, (int)sizeof(struct kinfo_file), 0 };
+    struct kinfo_file *kf = NULL;
+    size_t fl = 0;
+    for (int tries = 0;; tries++) {
+        fm[5] = 0;
+        if (sysctl(fm, 6, NULL, &fl, NULL, 0) != 0) {
+            snprintf(why, whylen, "sysctl kern.file: %s", strerror(errno));
+            return -1;
+        }
+        fl += fl / 4 + 64 * sizeof *kf;             /* room for the descriptors opened meanwhile */
+        struct kinfo_file *nk = realloc(kf, fl);
+        if (!nk) {
+            free(kf);
+            snprintf(why, whylen, "the kernel's file table: out of memory (%zu bytes)", fl);
+            return -1;
+        }
+        kf = nk;
+        fm[5] = (int)(fl / sizeof *kf);
+        if (sysctl(fm, 6, kf, &fl, NULL, 0) == 0)
+            break;
+        if (errno != ENOMEM || tries == 3) {
+            free(kf);
+            snprintf(why, whylen, "sysctl kern.file: %s", strerror(errno));
+            return -1;
+        }
+    }
+    size_t nk = fl / sizeof *kf;
+    uint64_t my_ino = 0;
+    uint32_t my_dev = 0;
+    bool mine = false;
+    pid_t me = getpid();
+    for (size_t i = 0; i < nk && !mine; i++)
+        if ((pid_t)kf[i].p_pid == me && kf[i].fd_fd == KERN_FILE_TEXT) {
+            mine = true;
+            my_ino = kf[i].va_fileid;
+            my_dev = kf[i].va_fsid;
+        }
+    if (!mine) {
+        free(kf);
+        snprintf(why, whylen, "the kernel's file table names no text vnode of this titer");
+        return -1;
+    }
+    int held = 0;
+    for (size_t i = 0; i < nk && !held; i++) {
+        const struct kinfo_file *s = &kf[i];
+        if (s->f_type != DTYPE_SOCKET || (s->so_family != AF_INET && s->so_family != AF_INET6) ||
+            ntohs((uint16_t)s->inp_lport) != port)
+            continue;
+        bool listening = s->so_type == SOCK_STREAM && s->so_protocol == IPPROTO_TCP && s->t_state == TCPS_LISTEN;
+        bool bound = s->so_type == SOCK_DGRAM && s->so_protocol == IPPROTO_UDP && s->inp_fport == 0;
+        if (!listening && !bound)
+            continue;                               /* TCP: LISTEN; UDP: unconnected (bound) */
+        if ((int)s->so_family != tg->fam || (int)s->so_protocol != tg->proto ||
+            memcmp(tg->addr, s->inp_laddru, tg->fam == AF_INET ? 4 : 16))
+            continue;                               /* another address (any address included), family or protocol */
+        const struct kinfo_file *t = NULL;
+        for (size_t k = 0; k < nk && !t; k++)
+            if (kf[k].p_pid == s->p_pid && kf[k].fd_fd == KERN_FILE_TEXT)
+                t = &kf[k];
+        if (!t)
+            continue;
+        struct kinfo_proc kp;
+        size_t kl = sizeof kp;
+        int km[6] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)s->p_pid, (int)sizeof kp, 1 };
+        if (sysctl(km, 6, &kp, &kl, NULL, 0) != 0 || kl != sizeof kp || !holder_user_ok(kp.p_ruid))
+            continue;                               /* gone meanwhile, or another user's */
+        if (t->va_fileid == my_ino && t->va_fsid == my_dev) {
+            held = 1;
+            continue;
+        }
+        if (t->va_nlink != 0 || t->va_fsid != my_dev || strcmp(kp.p_comm, "titer"))
+            continue;
+        struct kinfo_proc pp;
+        size_t pl = sizeof pp;
+        int pm[6] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)kp.p_ppid, (int)sizeof pp, 1 };
+        bool ok = kp.p_ppid > 1 && sysctl(pm, 6, &pp, &pl, NULL, 0) == 0 && pl == sizeof pp &&
+               holder_user_ok(pp.p_ruid) && !strcmp(pp.p_comm, "titer-supervise");
+        held = ok;
+        if (!ok)
+            fprintf(stderr, "titer system: pid %d holds port %u with a replaced binary and is not a child of the "
+                    "service's titer-supervise: not taken for a running titer\n", (int)s->p_pid, port);
+    }
+    free(kf);
+    return held;
+#else
+    (void)port;
+    snprintf(why, whylen, "whether a running titer holds a port is not read on this system: the next start of the "
+             "service takes the firewall back");
+    return -1;
+#endif
+}
+
+/* under the journal's lock (held by the caller): titer's runtime changes of the configuration real are taken back when
+ * the firewall loaded now sends connections to a port of 1024 or above: decided on what is loaded, not on a
+ * configuration that may not parse or have no accepted copy. With live (titer system undo --low-port,
+ * where a titer may run) only when one such port is held by no live titer: a running titer serves it;
+ * the start's apply needs no such look, nothing of the configuration runs then. 1 taken back, 0 nothing of real
+ * loaded, no such port or every one served, -1 an error or a state that cannot be told (why) */
+static int lowport_takeback(const char *real, bool live, char *why, size_t whylen)
+{
+    static journal j;
+    if (!load(&j, true, why, whylen))
+        return -1;
+    /* the loaded firewall (table inet titer, the pf anchor) belongs to one configuration (make() refuses a second):
+     * only the configuration whose runtime changes hold it is judged by its rules, so that the changes of another
+     * one (a forwarding sysctl alone) are never taken back for a firewall that is not its own */
+    bool any = false;
+    for (unsigned i = 0; i < j.n && !any; i++)
+#ifdef __linux__
+        any = titer_runtime(&j.c[i], real) && j.c[i].kind == K_NFT;
+#else
+        any = titer_runtime(&j.c[i], real) && j.c[i].kind == K_PF;
+#endif
+    if (!any)
+        return 0;
+    static lp_target tg[LOWPORT_TARGETS_MAX];
+    int n = loaded_targets(tg, LOWPORT_TARGETS_MAX, why, whylen);
+    if (n <= 0)
+        return n;
+    char what[120] = "";
+    if (live) {
+        bool unserved = n > LOWPORT_TARGETS_MAX;    /* more targets than are looked at: one is taken for unserved */
+        for (int k = 0; k < n && !unserved; k++) {
+            int h = titer_holds(&tg[k], why, whylen);
+            if (h < 0)
+                return -1;
+            if ((unserved = !h))
+                snprintf(what, sizeof what, " (%s)", lp_text(&tg[k], (char[96]){ 0 }, 96));
+        }
+        if (!unserved)
+            return 0;
+    }
+    if (!undo_where(&j, titer_runtime, real, true, why, whylen))
+        return -1;
+    fprintf(stderr, "titer system: the firewall of %s sent connections to a port of 1024 or above%s%s: taken back\n", real,
+            live ? " that no running titer holds" : "", what);
+    return 1;
+}
+
+/* titer system apply --start: the apply of a service's start (ExecStartPre=, OpenRC start_pre, the rc scripts' pre-start),
+ * when no titer of the configuration runs; only such an apply takes back the firewall of a configuration refused for
+ * a listener port of 1024 or above. A reload, an upgrade or root's own apply leaves a loaded firewall to the titer
+ * that serves it */
+static bool apply_start;
+
 static int apply_text(const char *text, const char *real, unsigned *made, char *user, size_t usercap, int lk)
 {
     bool held = lk >= 0;
@@ -3641,6 +4556,19 @@ static int apply_text(const char *text, const char *real, unsigned *made, char *
     char err[1536];
     if (!load_config(text, real, &c, &p, &uid, err, sizeof err)) {
         fprintf(stderr, "titer system apply: %s\n", err);
+        if (apply_start) {
+            /* at a start: a firewall an earlier apply loaded for this configuration that sends the LAN's connections to
+             * a port of 1024 or above (a release that only warned) would stay while titer cannot start, for any local
+             * user to take: decided on what is loaded, never on the refused text, and taken back; the clients go
+             * directly as with titer stopped. A reload keeps it for the titer that serves it
+             * */
+            char e2[512];
+            int l2 = held ? lk : lock_journal(e2, sizeof e2);
+            if (l2 < 0 || lowport_takeback(real, false, e2, sizeof e2) < 0)
+                fprintf(stderr, "titer system apply: the firewall of an earlier apply: %s\n", e2);
+            if (l2 >= 0 && !held)
+                close(l2);
+        }
         return 1;
     }
     snprintf(user, usercap, "%s", c.user[0] ? c.user : "titer");
@@ -3721,10 +4649,11 @@ static int apply_text(const char *text, const char *real, unsigned *made, char *
     return ok ? 0 : 1;
 }
 
-static int cmd_apply(const char *conf)
+static int cmd_apply(const char *conf, bool start)
 {
     if (!need_root("apply"))
         return 1;
+    apply_start = start;
     char err[1536];
     char real[CFG_PATH_MAX], untrusted[768];
     bool trusted;
@@ -3794,6 +4723,67 @@ static int cmd_undo(bool stop, const char *conf)
         return 1;
     }
     return 0;
+}
+
+/* titer system undo --low-port: the package scripts' cleanup after an upgrade. Every configuration root's journal holds
+ * titer's runtime changes of (instances and profiles, removed, renamed and unusual paths too), or the one of -c, has
+ * those changes taken back when the firewall loaded for it sends connections to a port of 1024 or above that no live
+ * titer holds. Decided under the journal's lock on root-owned facts: the loaded
+ * rules, the kernel's sockets and the executables of the processes that hold them, never a name, a unit or a path a
+ * service user may choose. Exit 0 when one was taken back, 3 when none was, 1 on an error or a state that cannot be
+ * told */
+static int cmd_undo_lowport(const char *conf)
+{
+    if (!need_root("undo"))
+        return 1;
+    char err[1536], rp[PATH_MAX];
+    static char paths[SYS_MAX_CHANGES][CFG_PATH_MAX];
+    int lk = lock_journal(err, sizeof err);
+    if (lk < 0) {
+        fprintf(stderr, "titer system undo: %s\n", err);
+        return 1;
+    }
+    unsigned n = 0;
+    if (conf) {
+        /* a removed configuration: as the journal names it */
+        const char *q = realpath(conf, rp) ? rp : conf;
+        if (strlen(q) >= sizeof paths[0]) {
+            fprintf(stderr, "titer system undo: %s: longer than %zu bytes, as no configuration of the journal\n", conf,
+                    sizeof paths[0] - 1);
+            close(lk);
+            return 1;
+        }
+        memcpy(paths[0], q, strlen(q) + 1);
+        n = 1;
+    } else {
+        static journal j;
+        if (!load(&j, true, err, sizeof err)) {
+            fprintf(stderr, "titer system undo: %s\n", err);
+            close(lk);
+            return 1;
+        }
+        for (unsigned i = 0; i < j.n; i++) {
+            if (j.c[i].owner != O_TITER || !j.c[i].boot[0])
+                continue;
+            bool seen = false;
+            for (unsigned m = 0; m < n && !seen; m++)
+                seen = !strcmp(paths[m], j.c[i].src);
+            if (!seen && n < SYS_MAX_CHANGES)
+                snprintf(paths[n++], sizeof paths[0], "%s", j.c[i].src);
+        }
+    }
+    int r = 3;
+    for (unsigned m = 0; m < n; m++) {
+        int t = lowport_takeback(paths[m], true, err, sizeof err);
+        if (t < 0) {
+            fprintf(stderr, "titer system undo: %s: %s (kept in %s)\n", paths[m], err, journal_path());
+            r = 1;
+        } else if (t > 0 && r == 3) {
+            r = 0;
+        }
+    }
+    close(lk);
+    return r;
 }
 
 static int cmd_status(bool json)
@@ -3883,7 +4873,9 @@ static int cmd_status(bool json)
 static void sys_usage(FILE *f)
 {
     fprintf(f, "usage: titer system show|apply [-c CONFIG]\n"
+               "       titer system apply --start [-c CONFIG]\n"
                "       titer system undo [--stop] [-c CONFIG]\n"
+               "       titer system undo --low-port [-c CONFIG]\n"
                "       titer system status [--json]\n"
                "journal: %s\n", journal_path());
 }
@@ -3901,24 +4893,37 @@ int sys_main(int argc, char **argv)
     }
     static const struct option longopts[] = {
         { "config", required_argument, NULL, 'c' }, { "stop", no_argument, NULL, 'r' },
+        { "start", no_argument, NULL, 's' }, { "low-port", no_argument, NULL, 'l' },
         { "json", no_argument, NULL, 'j' }, { "help", no_argument, NULL, 'h' }, { NULL, 0, NULL, 0 } };
     const char *conf = DEFAULT_CONFIG;
     bool conf_given = false;
-    bool stop = false, json = false;
+    bool stop = false, json = false, start = false, lowport = false;
     int o;
     optind = 2;
     while ((o = getopt_long(argc, argv, "+c:h", longopts, NULL)) != -1) {
         switch (o) {
         case 'c': conf = optarg; conf_given = true; break;
         case 'r': stop = true; break;
+        case 's': start = true; break;
+        case 'l': lowport = true; break;
         case 'j': json = true; break;
         case 'h': sys_usage(stdout); return 0;
         default: sys_usage(stderr); return 2;
         }
     }
     int rest = argc - optind;
+    if (start && strcmp(cmd, "apply")) {
+        fprintf(stderr, "titer system: --start belongs to titer system apply\n");
+        return 2;
+    }
+    if (lowport && strcmp(cmd, "undo")) {
+        fprintf(stderr, "titer system: --low-port belongs to titer system undo\n");
+        return 2;
+    }
+    if (lowport && !rest)
+        return cmd_undo_lowport(conf_given ? conf : NULL);
     if (!strcmp(cmd, "show") && !rest) return cmd_show(conf);
-    if (!strcmp(cmd, "apply") && !rest) return cmd_apply(conf);
+    if (!strcmp(cmd, "apply") && !rest) return cmd_apply(conf, start);
     if (!strcmp(cmd, "undo") && !rest) return cmd_undo(stop, conf_given ? conf : NULL);
     if (!strcmp(cmd, "status") && !rest) return cmd_status(json);
     sys_usage(stderr);

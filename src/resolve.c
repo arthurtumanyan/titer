@@ -16,6 +16,7 @@ static res_job *g_head, *g_tail;
 static unsigned g_n, g_threads;
 static bool g_stop;
 static pthread_t g_th[RES_THREADS];
+static bool g_busy[RES_THREADS];                /* in a lookup (under g_mu) */
 
 static void run(res_job *j)
 {
@@ -57,35 +58,43 @@ static void run(res_job *j)
 
 static void *resolver(void *arg)
 {
-    (void)arg;
+    unsigned me = (unsigned)(uintptr_t)arg;
     thread_signals();
     for (;;) {
         pthread_mutex_lock(&g_mu);
         while (!g_head && !g_stop)
             pthread_cond_wait(&g_cond, &g_mu);
-        res_job *j = g_head;
-        if (j) {
-            j->queued = false;
-            g_head = j->next;
-            if (!g_head)
-                g_tail = NULL;
-            g_n--;
+        if (g_stop) {
+            pthread_mutex_unlock(&g_mu);
+            return NULL;                        /* stopping: no new lookup; resolve_stop joins this thread */
         }
+        res_job *j = g_head;
+        j->queued = false;
+        g_head = j->next;
+        if (!g_head)
+            g_tail = NULL;
+        g_n--;
+        g_busy[me] = true;
         pthread_mutex_unlock(&g_mu);
-        if (!j)
-            return NULL;                        /* stopping, and nothing is left */
         run(j);
         /* delivered only while titer is not stopping: resolve_stop sets g_stop under g_mu, so
-         * after it returns no thread touches a worker's queue (a job finished later is dropped) */
+         * after it returns no thread touches a worker's queue */
         pthread_mutex_lock(&g_mu);
-        if (!g_stop) {
-            res_done_q *q = j->done;
-            pthread_mutex_lock(&q->mu);
-            j->next = q->head;                  /* the worker takes them all and reverses the list */
-            q->head = j;
-            pthread_mutex_unlock(&q->mu);
-            evq_wake(q->wake);
+        g_busy[me] = false;
+        if (g_stop) {
+            /* a lookup that ended after resolve_stop: the thread waits here for the process to end and does not
+             * exit. A thread that exits while the process exits races with it (its resolver state, freed by the
+             * C library at the thread's very end, would be neither freed nor reachable when the exit's checks
+             * run), and j, which nobody else frees now, stays referenced. */
+            for (;;)
+                pthread_cond_wait(&g_cond, &g_mu);
         }
+        res_done_q *q = j->done;
+        pthread_mutex_lock(&q->mu);
+        j->next = q->head;                      /* the worker takes them all and reverses the list */
+        q->head = j;
+        pthread_mutex_unlock(&q->mu);
+        evq_wake(q->wake);
         pthread_mutex_unlock(&g_mu);
     }
 }
@@ -94,8 +103,9 @@ bool resolve_submit(res_job *j)
 {
     pthread_mutex_lock(&g_mu);
     if (!g_threads && !g_stop)
-        for (; g_threads < RES_THREADS && pthread_create(&g_th[g_threads], NULL, resolver, NULL) == 0; g_threads++)
-            pthread_detach(g_th[g_threads]);    /* never joined: a lookup may hang for long */
+        for (; g_threads < RES_THREADS &&
+               pthread_create(&g_th[g_threads], NULL, resolver, (void *)(uintptr_t)g_threads) == 0; g_threads++)
+            ;
     bool ok = g_threads && !g_stop && g_n < RES_QUEUE;
     if (ok) {
         j->next = NULL;
@@ -151,8 +161,19 @@ res_job *resolve_take(res_done_q *q)
 
 void resolve_stop(void)
 {
+    bool join[RES_THREADS];
     pthread_mutex_lock(&g_mu);
-    g_stop = true;                              /* from now on nothing is delivered */
+    g_stop = true;                              /* from now on nothing is delivered and no lookup starts */
     pthread_cond_broadcast(&g_cond);
+    unsigned n = g_threads;
+    for (unsigned i = 0; i < n; i++)
+        join[i] = !g_busy[i];                   /* exact: after g_stop no thread starts a lookup */
     pthread_mutex_unlock(&g_mu);
+    /* the idle threads end at once and are waited for, so that none is still ending when the process does; one in a
+     * lookup (getaddrinfo cannot be cancelled, and may take minutes) is not waited for: it stays until the end */
+    for (unsigned i = 0; i < n; i++)
+        if (join[i])
+            pthread_join(g_th[i], NULL);
+        else
+            pthread_detach(g_th[i]);
 }

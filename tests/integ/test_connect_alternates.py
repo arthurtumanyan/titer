@@ -4,30 +4,36 @@
 """A name's other addresses after a CONNECT (proxy and socks listeners) whose tunnel's first bytes decide: the
 tunnel goes only to addresses that the rules decide the same way with those bytes, and it is decided with the
 address the connection made for the CONNECT reached. IPv4 on loopback only, in a network and mount namespace of
-its own (an /etc/hosts of the test's): evil.test and ok.test have 127.0.0.2 first, where nothing listens, then
-127.0.0.3 (the address the rules deny) and 127.0.0.4.
+its own (an /etc/hosts of the test's; on FreeBSD, as root, the router's vnet jail of tests/integ/netlab.py, whose
+loopback has 127.0.0.2 to 127.0.0.255, and the host's /etc/hosts replaced for the run): evil.test and ok.test have
+127.0.0.2 first, where nothing listens, then 127.0.0.3 (the address the rules deny) and 127.0.0.4.
 
 usage: tests/integ/test_connect_alternates.py [path/to/titer]     (exit 77 = skipped)
 proves: F-RULE-DST
 """
-import os, socket, struct, subprocess, sys, tempfile, threading, time
+import os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TITER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "titer"))
-if os.environ.get("TITER_ALT_NS") != "1":
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import netlab  # noqa: E402
+
+if not netlab.LINUX:
+    netlab.reexec_in_namespace()                # the BSD lab's router, where this test goes on (as root)
+elif os.environ.get("TITER_ALT_NS") != "1":
     NS = ["unshare", "--user", "--map-root-user", "--net", "--mount", "--propagation", "private"]
-    if subprocess.run(NS + ["true"], stderr=subprocess.DEVNULL).returncode != 0:
+    if shutil.which("unshare") is None or subprocess.run(NS + ["true"], stderr=subprocess.DEVNULL).returncode != 0:
         print("SKIP: no user, network and mount namespaces (unshare)")
         sys.exit(77)
     sys.exit(subprocess.run(NS + [sys.executable, "-I", os.path.abspath(__file__), TITER],
                             env=dict(os.environ, TITER_ALT_NS="1")).returncode)
 
-subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+netlab.lo_up()
 work = tempfile.mkdtemp(prefix="titer-alt-")
 hosts = os.path.join(work, "hosts")
 open(hosts, "w").write("127.0.0.1 localhost\n127.0.0.2 evil.test\n127.0.0.3 evil.test\n"
                        "127.0.0.2 ok.test\n127.0.0.4 ok.test\n")
-subprocess.run(["mount", "--bind", hosts, "/etc/hosts"], check=True)
+netlab.etc_file(hosts, "/etc/hosts")
 passed = failed = 0
 
 

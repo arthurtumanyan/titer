@@ -10,9 +10,9 @@ SHELL := $(or $(wildcard /bin/bash),$(wildcard /usr/local/bin/bash),/bin/sh)
 # written
 UNAME_S ?= $(shell uname -s)
 BSD_OS   := $(filter OpenBSD FreeBSD,$(UNAME_S))
-# the scripts of the tests run "make" for this Makefile, which is GNU make's; FreeBSD's make(1) is BSD make and
-# GNU make is gmake: a directory with make as a link to gmake goes first in PATH of every recipe
-ifeq ($(shell uname -s),FreeBSD)
+# the scripts of the tests run "make" for this Makefile, which is GNU make's; the make(1) of FreeBSD and OpenBSD is
+# BSD make and GNU make is gmake: a directory with make as a link to gmake goes first in PATH of every recipe
+ifneq ($(filter OpenBSD FreeBSD,$(shell uname -s)),)
 GNU_MAKE_BIN := $(shell command -v gmake 2> /dev/null)
 ifneq ($(GNU_MAKE_BIN),)
 GNU_MAKE_DIR := $(CURDIR)/build/gnu-make
@@ -410,40 +410,46 @@ cross-glibc:
 	  echo "cross $$t: built, titer -V and -t ran, $$(grep -c 'checks passed' $$d/test.log) unit tests passed"; \
 	  done="$$done $$t"; done; test -n "$$done" || { echo "cross: no cross compiler installed"; exit 77; }
 
-# integration tests in unprivileged network namespaces (exit 77 = skipped: tools missing)
+# integration tests in unprivileged network namespaces (exit 77 = skipped: tools missing). Where a test has no form on the
+# system (the firewall tests outside Linux: they exit 77 with a SKIP line) the run goes on there (SKIP77, empty on Linux, where
+# a test that exits 77 is a failure)
+SKIP77 = $(if $(filter Linux,$(UNAME_S)),,|| [ $$? = 77 ])
 integ: titer
-	python3 tests/integ/test_transparent.py ./titer
-	python3 tests/integ/test_routing.py ./titer
-	python3 tests/integ/test_fw_bypass.py ./titer
-	python3 tests/integ/test_fw_forward.py ./titer
-	python3 tests/integ/test_fw_strict.py ./titer
-	python3 tests/integ/test_balance.py ./titer
-	python3 tests/integ/test_reload.py ./titer
-	python3 tests/integ/test_conf_reload.py ./titer
-	python3 tests/integ/test_sources.py ./titer
-	python3 tests/integ/test_admin.py ./titer
-	python3 tests/integ/test_proxy.py ./titer
-	python3 tests/integ/test_socks.py ./titer
-	python3 tests/integ/test_keepalive.py ./titer
-	python3 tests/integ/test_keepalive_window.py ./titer
-	python3 tests/integ/test_cmismatch.py ./titer
+	python3 tests/integ/test_transparent.py ./titer $(SKIP77)
+	python3 tests/integ/test_routing.py ./titer $(SKIP77)
+	python3 tests/integ/test_fw_bypass.py ./titer $(SKIP77)
+	python3 tests/integ/test_fw_failclosed.py ./titer $(SKIP77)
+	python3 tests/integ/test_fw_forward.py ./titer $(SKIP77)
+	python3 tests/integ/test_fw_strict.py ./titer $(SKIP77)
+	python3 tests/integ/test_balance.py ./titer $(SKIP77)
+	python3 tests/integ/test_reload.py ./titer $(SKIP77)
+	python3 tests/integ/test_conf_reload.py ./titer $(SKIP77)
+	python3 tests/integ/test_sources.py ./titer $(SKIP77)
+	python3 tests/integ/test_admin.py ./titer $(SKIP77)
+	python3 tests/integ/test_proxy.py ./titer $(SKIP77)
+	python3 tests/integ/test_socks.py ./titer $(SKIP77)
+	python3 tests/integ/test_keepalive.py ./titer $(SKIP77)
+	python3 tests/integ/test_keepalive_window.py ./titer $(SKIP77)
+	python3 tests/integ/test_splice_order.py ./titer $(SKIP77)
+	python3 tests/integ/test_cmismatch.py ./titer $(SKIP77)
 	python3 tests/integ/test_connect_alternates.py ./titer || [ $$? = 77 ]
-	python3 tests/integ/test_answers.py ./titer
-	python3 tests/integ/test_ownsockets.py ./titer
-	python3 tests/integ/test_sni.py ./titer
-	python3 tests/integ/test_tlsfacts.py ./titer
-	python3 tests/integ/test_resources.py ./titer
+	python3 tests/integ/test_answers.py ./titer $(SKIP77)
+	python3 tests/integ/test_ownsockets.py ./titer $(SKIP77)
+	python3 tests/integ/test_sni.py ./titer $(SKIP77)
+	python3 tests/integ/test_tlsfacts.py ./titer $(SKIP77)
+	python3 tests/integ/test_resources.py ./titer $(SKIP77)
 	python3 tests/integ/test_dns.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_pwfile_resolve.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_quic.py ./titer || [ $$? = 77 ]
-	python3 tests/integ/test_logging.py ./titer
-	python3 tests/integ/test_headers.py ./titer
-	python3 tests/integ/test_hardening.py ./titer
-	python3 tests/integ/test_handbook.py ./titer
+	python3 tests/integ/test_logging.py ./titer $(SKIP77)
+	python3 tests/integ/test_events_format.py ./titer $(SKIP77)
+	python3 tests/integ/test_headers.py ./titer $(SKIP77)
+	python3 tests/integ/test_hardening.py ./titer $(SKIP77)
+	python3 tests/integ/test_handbook.py ./titer $(SKIP77)
 	$(MAKE) --no-print-directory integ-faults
 	@$(MIN)
-	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer
-	python3 tests/integ/test_upgrade_supervised.py ./titer
+	python3 tests/integ/test_upgrade.py --without-upgrade build/min/titer ./titer $(SKIP77)
+	python3 tests/integ/test_upgrade_supervised.py ./titer $(SKIP77)
 	python3 tests/integ/test_systemd.py ./titer || [ $$? = 77 ]
 
 # quick integration run, after the unit, CLI and documentation tests (judges mutants of src/proxy.c)
@@ -451,6 +457,7 @@ integ-quick: check
 	python3 tests/integ/test_transparent.py --quick ./titer
 	python3 tests/integ/test_routing.py ./titer
 	python3 tests/integ/test_fw_bypass.py ./titer
+	python3 tests/integ/test_fw_failclosed.py ./titer
 	python3 tests/integ/test_fw_forward.py ./titer
 	python3 tests/integ/test_fw_strict.py ./titer
 	python3 tests/integ/test_balance.py ./titer
@@ -462,6 +469,7 @@ integ-quick: check
 	python3 tests/integ/test_socks.py ./titer
 	python3 tests/integ/test_keepalive.py ./titer
 	python3 tests/integ/test_keepalive_window.py ./titer
+	python3 tests/integ/test_splice_order.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_connect_alternates.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_answers.py ./titer
@@ -472,6 +480,7 @@ integ-quick: check
 	python3 tests/integ/test_dns.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_quic.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_logging.py ./titer
+	python3 tests/integ/test_events_format.py ./titer
 	python3 tests/integ/test_headers.py ./titer
 	python3 tests/integ/test_hardening.py ./titer
 	@$(MIN)
@@ -624,6 +633,7 @@ integ-proxy: check
 	python3 tests/integ/test_socks.py ./titer
 	python3 tests/integ/test_keepalive.py ./titer
 	python3 tests/integ/test_keepalive_window.py ./titer
+	python3 tests/integ/test_splice_order.py ./titer
 	python3 tests/integ/test_cmismatch.py ./titer
 	python3 tests/integ/test_connect_alternates.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_answers.py ./titer
@@ -936,8 +946,8 @@ DIST_SKIP  := -e '^debian/titer/' -e '^debian/titer-doc/' -e '^debian/titer-moni
 # With SOURCE_DATE_EPOCH in the environment (the time of the released commit) the tarball does not depend on the
 # checkout it is made from: every member has that time, owner and group 0 and the modes 644 or 755, the members are
 # in the order of their names, and the gzip header holds neither a name nor a time.
-# GNU tar's options (--transform, --mtime, --owner, --mode): tar on Linux, gtar (the package gtar) on FreeBSD
-DIST_TAR   := $(if $(filter FreeBSD,$(shell uname -s)),gtar,tar)
+# GNU tar's options (--transform, --mtime, --owner, --mode): tar on Linux, gtar (the package gtar) on FreeBSD and OpenBSD
+DIST_TAR   := $(if $(filter FreeBSD OpenBSD,$(shell uname -s)),gtar,tar)
 DIST_FIXED = $(if $(SOURCE_DATE_EPOCH),--mtime=@$(SOURCE_DATE_EPOCH) --owner=0 --group=0 --numeric-owner --mode=u+rw$(comma)go+r-w)
 dist:
 	mkdir -p build
@@ -1007,6 +1017,15 @@ docker-test:
 UNITRESTART_DIR ?= build/containers/debian-13
 test-unit-restart:
 	packaging/test-unit-restart.sh $(UNITRESTART_DIR)
+
+# the low-port cleanup of the package scripts through a real upgrade (packaging/test-lowport-upgrade.sh; the debs of
+# Debian 13 or the rpms of Fedora of this tree in LOWPORT_DIR, those of a tree before the refusal (commit fe051884) in
+# LOWPORT_OLD_DIR, each built by packaging/container-build.sh; LOWPORT_MUTANT=1: the package of this tree without the
+# cleanup call, whose checks fail)
+LOWPORT_DIR ?= build/containers/debian-13
+LOWPORT_OLD_DIR ?= build/containers-old/debian-13
+test-lowport-upgrade:
+	packaging/test-lowport-upgrade.sh $(LOWPORT_DIR) $(LOWPORT_OLD_DIR)
 
 clean:
 	rm -rf build titer titer-supervise titer-opener

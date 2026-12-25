@@ -85,6 +85,7 @@ static void openbsd(void)
     CHECK(has(t, "block return out quick on { em1 } inet proto tcp from ! <titer_local> port { 80, 443 } to any "
                  "! tagged titer_self"));
     CHECK(!strstr(t, "rdr-to") && !strstr(t, "divert-reply") && !strstr(t, "inet6"));
+    CHECK(!strstr(t, "titer_mark_"));                /* a transparent listener's packets carry no mark (as on Linux) */
     /* the tags come before the first rule that diverts or refuses: pf evaluates in order */
     CHECK(strstr(t, "match in ") && strstr(t, "pass in quick") && strstr(t, "match in ") < strstr(t, "pass in quick"));
     int n;
@@ -99,11 +100,24 @@ static void openbsd(void)
     if (!t)
         return;
     CHECK(has(t, "pass in quick on { em1 } inet6 proto tcp from any to ! <titer_local> port { 80 } "
-                 "! tagged titer_self scrub (max-mss 65535) divert-to fd00::1 port 18080"));
+                 "! tagged titer_self tag titer_mark_0x7469 scrub (max-mss 65535) divert-to fd00::1 port 18080"));
+    CHECK(has(t, "pass in quick on { em1 } inet proto tcp from any to ! <titer_local> port { 80 } "
+                 "! tagged titer_self tag titer_mark_0x7469 scrub (max-mss 65535) divert-to 10.0.0.1 port 18080"));
+    CHECK(!strstr(t, " rtable "));                   /* divert-to delivers without a routing table (L-FW-09) */
     CHECK(has(t, "pass out quick inet proto tcp from ! <titer_local> to any user 0 ! tagged titer_self divert-reply"));
     CHECK(has(t, "pass out quick inet6 proto tcp from ! <titer_local> to any user 0 ! tagged titer_self "
                  "divert-reply"));
     CHECK(all_untagged_only(t, &n) && n == 6);
+    /* firewall_mark as the pf tag of the packets a tproxy or quic listener takes (Linux: meta mark) */
+    t = rules(true, "listen 10.0.0.1:18080 tproxy\nlisten 10.0.0.1:18443 quic\nfirewall yes\nfirewall_interfaces em1\n"
+                    "firewall_ports 80\nfirewall_quic_ports 443\nfirewall_mark 0x7\nfirewall_table 107\n", 0);
+    CHECK(t != NULL);
+    if (t) {
+        CHECK(has(t, "pass in quick on { em1 } inet proto tcp from any to ! <titer_local> port { 80 } "
+                     "! tagged titer_self tag titer_mark_0x7 scrub (max-mss 65535) divert-to 10.0.0.1 port 18080"));
+        CHECK(strstr(t, "proto udp") && strstr(t, "tag titer_mark_0x7 scrub (max-mss 65535) divert-to 10.0.0.1 port 18443"));
+        CHECK(!strstr(t, "titer_mark_0x7469") && !strstr(t, " rtable ") && !strstr(t, "107"));
+    }
     /* without keep_client_ip no divert-reply */
     t = rules(true, "listen 10.0.0.1:18080 tproxy\nfirewall yes\nfirewall_interfaces em1\nfirewall_ports 80\n", 0);
     CHECK(t && !strstr(t, "divert-reply"));
@@ -155,21 +169,43 @@ static void freebsd(void)
     CHECK(t && !strstr(t, "divert-reply"));               /* FreeBSD: IP_BINDANY, no divert-reply */
 }
 
+/* the anchor name is PF_ANCHOR: titer, or titer-test in a build with PF_ANCHOR_TEST */
 /* the call of the anchor in pfctl -s rules made one line (pf_ready and the firewall record decide by it) */
+/* firewall_mark on FreeBSD: the rdr-to rules of tproxy and quic listeners carry the pf tag titer_mark_0xMARK, by which
+ * they are told apart in pfctl -sr; transparent listeners carry none (freebsd above) */
+static void freebsd_mark(void)
+{
+    const char *t = rules(false, "listen 10.0.0.1:18080 tproxy\nlisten 10.0.0.1:18443 quic\n" BASE, 1000);
+    CHECK(t != NULL);
+    if (!t)
+        return;
+    CHECK(has(t, "pass in quick on { em1 } inet proto tcp from any to ! <titer_local> port { 80, 443 } "
+                 "! tagged titer_self tag titer_mark_0x7469 rdr-to 10.0.0.1 port 18080"));
+    CHECK(strstr(t, "inet proto udp from any to ! <titer_local>") != NULL);
+    const char *u = strstr(t, "inet proto udp from any to ! <titer_local>");
+    CHECK(u && strstr(u, "tag titer_mark_0x7469 rdr-to 10.0.0.1 port 18443") != NULL &&
+          strstr(u, "tag titer_mark_0x7469 rdr-to 10.0.0.1 port 18443") < strchr(u, '\n'));
+    t = rules(false, "listen 10.0.0.1:18080 tproxy\nfirewall_mark 7\n" BASE, 1000);
+    CHECK(t && strstr(t, "! tagged titer_self tag titer_mark_0x7 rdr-to 10.0.0.1 port 18080\n") && !strstr(t, "0x7469"));
+    t = rules(false, "listen 10.0.0.1:18080 tproxy\nfirewall_mark 0xffffffff\n" BASE, 1000);
+    CHECK(t && strstr(t, " tag titer_mark_0xffffffff rdr-to 10.0.0.1 port 18080\n"));
+}
+
 static void anchor_call(void)
 {
-    CHECK(pf_calls_anchor("block drop all pass out all anchor \"titer\" all pass in all"));
-    CHECK(pf_calls_anchor("anchor \"titer\""));
+    CHECK(pf_calls_anchor("block drop all pass out all anchor \"" PF_ANCHOR "\" all pass in all"));
+    CHECK(pf_calls_anchor("anchor \"" PF_ANCHOR "\""));
     CHECK(!pf_calls_anchor("block drop all pass out all"));
-    CHECK(!pf_calls_anchor("anchor \"titeropener\" all"));       /* another anchor */
-    CHECK(!pf_calls_anchor("anchor \"titer/sub\" all"));
-    CHECK(!pf_calls_anchor("# anchor \"titer\"x"));
+    CHECK(!pf_calls_anchor("anchor \"" PF_ANCHOR "opener\" all"));       /* another anchor */
+    CHECK(!pf_calls_anchor("anchor \"" PF_ANCHOR "/sub\" all"));
+    CHECK(!pf_calls_anchor("# anchor \"" PF_ANCHOR "\"x"));
 }
 
 int main(void)
 {
     openbsd();
     freebsd();
+    freebsd_mark();
     anchor_call();
     sbuf_free(&out);
     return T_DONE();

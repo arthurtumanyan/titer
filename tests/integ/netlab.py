@@ -19,7 +19,9 @@ OpenBSD (as root): router, client and server are three unused routing domains (r
 interfaces, which cannot be renamed: IF maps c0, c1, s0 and s1 to them. The calling process re-executes itself in
 the router's domain; commands run in the others with `route -T N exec`. At the end the processes of the three
 domains are ended (pkill -T), the interfaces destroyed; the empty routing tables stay until the next boot.
-Kernel forwarding is a setting of the whole host there: the lab leaves it as it is.
+Kernel forwarding and the limit of ICMP errors a second are settings of the whole host there: the lab turns forwarding
+on (IPv4 and IPv6) and raises the limit, and puts the values back at its end (a lab that was killed: at the next lab's
+start).
 
 The BSDs have no mount view of one process: etc_file() replaces the host's own /etc/hosts, /etc/resolv.conf or
 /etc/nsswitch.conf for the test (so the host resolves names as the test says meanwhile); the test's own file becomes a
@@ -168,7 +170,8 @@ def reexec_in_namespace(more_ids=False, bridges=None, devlog=False):
     process as another user (TITER_MORE_IDS=1 tells it that it can). bridges: {name: (host, port)}, TCP
     services of the host the test reaches inside through Bridge(name, port) (a unix socket each, served
     by this outer process while the test runs). devlog (FreeBSD): /dev/log leads to the socket path DEVLOG names in
-    the test's environment until the lab ends (devfs's link, which a jail may not change: made out here)."""
+    the test's environment until the lab ends (devfs's link, which a jail may not change: made out here); devlog
+    (OpenBSD): syslogd stopped until the lab ends, /dev/klog free for the test (_syslogd_pause)."""
     if os.environ.get(INNER):
         return
     if not LINUX:
@@ -267,6 +270,10 @@ def _freebsd_build(undo):
         sh(*C, "route", "-q", "add", "-inet6", "default", f"{net6}:1")
     sh("jexec", j, "sysctl", "-q", "net.inet.ip.forwarding=1", "net.inet6.ip6.forwarding=1")
     sh("kldload", "-n", "pf", check=False)
+    # pflog0 of the router (bsd_router_pf): the module is the host's, the interface the vnet's own
+    if sh("kldstat", "-q", "-m", "pflog", check=False).returncode:
+        if sh("kldload", "pflog", check=False).returncode == 0:
+            undo.insert(0, lambda: sh("kldunload", "pflog", check=False))
     # ipfw beside pf, accepting by default (keep_client_ip: titer's rules take the servers' answers to the client's
     # address to titer, `titer system show`); loaded before the lab's jails and taken out after, when the lab loaded it
     if sh("kldstat", "-q", "-m", "ipfw", check=False).returncode:
@@ -329,15 +336,24 @@ def _openbsd_build(undo):
     R, C, S = _openbsd_free_domains(3)
     made = []
 
+    def states_end():                             # pf's states of the three domains: they outlive the interfaces
+        for t in (C, S, R):
+            for net in ("0.0.0.0/0", "::/0"):
+                sh("pfctl", "-q", "-V", str(t), "-k", net, check=False)
+
     def gone():
         for t in (C, S, R):
             sh("pkill", "-KILL", "-T", str(t), check=False)
         time.sleep(0.2)
-        for i in made:
+        states_end()
+        # the lab's own, and what its test made in the router's unit range (pair R*10+4 to R*10+9: the second link of
+        # the routing lab, the handbook's wan2), also when the test was killed before its own cleanup
+        for i in made + [f"pair{R * 10 + k}" for k in range(4, 10)]:
             sh("ifconfig", i, "destroy", check=False)
         for t in (C, S, R):
             sh("ifconfig", f"lo{t}", "destroy", check=False)
     undo.append(gone)
+    states_end()                                  # left by a lab that was killed
     ifs = {}
     unit = R * 10
     for (child, here, there, net4, net6, extra), dom in zip(LINKS, (C, S)):
@@ -370,13 +386,17 @@ def _openbsd_build(undo):
 
 
 ETC_SWAPPED = ("/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf")
-# OpenBSD: pf is one ruleset for the host and every routing domain. A test's rules go into the anchor titer-test,
-# which the main ruleset references only while a lab needs it: /etc/pf.conf with that one line added and without its
-# "load anchor" lines (the rules of other anchors are not loaded again; the file is not changed; pf keeps its
-# states). Undone by loading the main ruleset of /etc/pf.conf, again without its "load anchor" lines (PF_MARK.conf),
-# and flushing titer-test: by the lab's end, by the next lab's start, or by a timer after PF_ROLLBACK_S should the
-# lab be killed (PF_MARK names its pid).
-PF_MARK, PF_ANCHOR, PF_ROLLBACK_S = "/var/run/titer-netlab.pf", "titer-test", 1800
+# OpenBSD: pf is one ruleset for the host and every routing domain. A test's rules go into the anchor titer-test-lab,
+# which the main ruleset references only while a lab needs it, followed by the anchors a test build of titer loads
+# (make PF_ANCHOR_TEST=titer-test: titer system apply's titer-test, titer-opener's titer-test-opener; empty unless a
+# test applies): /etc/pf.conf with those lines added and without its "load anchor" lines (the rules of other anchors
+# are not loaded again; the file is not changed; pf keeps its states). Undone by loading the main ruleset of
+# /etc/pf.conf, again without its "load anchor" lines (PF_MARK.conf), and flushing the three anchors: by the lab's
+# end, by the next lab's start, or by a timer after PF_ROLLBACK_S should the lab be killed (PF_MARK names its pid).
+# The anchor titer of a router in service is never named.
+PF_MARK, PF_ANCHOR, PF_ROLLBACK_S = "/var/run/titer-netlab.pf", "titer-test-lab", 1800
+PF_TITER_ANCHORS = ("titer-test", "titer-test-opener")
+PF_FLUSH = "; ".join(f"pfctl -q -a {a} -F rules; pfctl -q -a {a} -F Tables" for a in (PF_ANCHOR,) + PF_TITER_ANCHORS)
 
 
 def _pf_restore():
@@ -387,25 +407,25 @@ def _pf_restore():
     except (OSError, ValueError):
         pass
     sh("pfctl", "-q", "-f", PF_MARK + ".conf")
-    sh("pfctl", "-q", "-a", PF_ANCHOR, "-F", "rules", check=False)
+    sh("sh", "-c", PF_FLUSH, check=False)
     for f in (PF_MARK, PF_MARK + ".rules", PF_MARK + ".conf"):
         if os.path.exists(f):
             os.unlink(f)
 
 
 def pf_anchor(rules):
-    """OpenBSD: add rules (pf.conf(5) text, every rule quick) to the anchor titer-test, the main ruleset made to
+    """OpenBSD: add rules (pf.conf(5) text, every rule quick) to the anchor titer-test-lab, the main ruleset made to
     reference it at its end (its rules are quick: the main ruleset has no quick rule; see above)."""
     if not os.path.exists(PF_MARK):
         conf = "".join(l for l in open("/etc/pf.conf").read().splitlines(True) if l.split()[:1] != ["load"])
         with open(PF_MARK + ".conf", "w") as f:
             f.write(conf)
         timer = subprocess.Popen(["sh", "-c", f"sleep {PF_ROLLBACK_S}; pfctl -q -f {PF_MARK}.conf; "
-                                  f"pfctl -q -a {PF_ANCHOR} -F rules; rm -f {PF_MARK} {PF_MARK}.rules {PF_MARK}.conf"],
+                                  f"{PF_FLUSH}; rm -f {PF_MARK} {PF_MARK}.rules {PF_MARK}.conf"],
                                  start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         open(PF_MARK, "w").write(str(timer.pid))
-        sh("pfctl", "-q", "-f", "-", input=conf + f'\nanchor "{PF_ANCHOR}"\n')
+        sh("pfctl", "-q", "-f", "-", input=conf + "\n" + "".join(f'anchor "{a}"\n' for a in (PF_ANCHOR,) + PF_TITER_ANCHORS))
     with open(PF_MARK + ".rules", "a") as f:     # the rules of this lab so far, its outer and inner process
         f.write(rules)
     sh("pfctl", "-q", "-a", PF_ANCHOR, "-f", PF_MARK + ".rules")
@@ -428,6 +448,9 @@ def _etc_restore():
 def _etc_save():
     _etc_restore()                                # a copy left by a run that was killed goes back first
     _pf_restore()
+    _sysctl_restore()
+    _syslogd_restore()
+    _users_restore()
     for f in ETC_SWAPPED:
         if os.path.exists(f):
             shutil.copy2(f, f + ".titer-netlab")
@@ -482,6 +505,28 @@ def _devlog(env, undo):
     undo.append(lambda: (sh("ln", "-sfh", was, "/dev/log", check=False), shutil.rmtree(d, ignore_errors=True)))
 
 
+SYSLOGD_MARK = "/var/run/titer-netlab.syslogd"
+
+
+def _syslogd_restore():
+    """OpenBSD: syslogd started again after a lab that stopped it (SYSLOGD_MARK), also after one that was killed"""
+    if OPENBSD and os.path.exists(SYSLOGD_MARK):
+        sh("rcctl", "start", "syslogd", check=False)
+        os.unlink(SYSLOGD_MARK)
+
+
+def _syslogd_pause(undo):
+    """OpenBSD: titer logs by sendsyslog(2), which the kernel hands to the socket the syslog daemon gave it through
+    /dev/klog (LIOCSFD); /dev/klog has one reader. syslogd(8) is stopped for the lab, so that the test can take its
+    place there (and see the datagrams titer sends as they are), and started again at the lab's end, or at the next
+    lab's start after a lab that was killed. Meanwhile the host's own messages are not logged."""
+    if sh("rcctl", "check", "syslogd", check=False).returncode:
+        return
+    open(SYSLOGD_MARK, "w").close()
+    sh("rcctl", "stop", "syslogd")
+    undo.append(_syslogd_restore)
+
+
 def _bsd_reexec(bridges, devlog=False):
     """FreeBSD and OpenBSD: build the lab as root, re-run the test in the router, take the lab down after."""
     if os.geteuid() != 0:
@@ -513,14 +558,19 @@ def _bsd_reexec(bridges, devlog=False):
         if OPENBSD:
             _resolvd_pause(undo)
         _etc_save()
+        if OPENBSD:
+            _sysctl_lab(undo)
         if devlog and FREEBSD:
             _devlog(env, undo)
+        if devlog and OPENBSD:
+            _syslogd_pause(undo)
         lab, pre = (_freebsd_build if FREEBSD else _openbsd_build)(undo)
         env[LABENV] = json.dumps(lab)
         keep = ()
         if FREEBSD:
             mine, theirs = socket.socketpair()
-            threading.Thread(target=_host_serve, args=(mine,), daemon=True).start()
+            threading.Thread(target=_host_serve, args=(mine, lab["router"]), daemon=True).start()
+            undo.append(_userjail_down)
             env[HOSTQ], keep = str(theirs.fileno()), (theirs.fileno(),)
         rc = subprocess.run(pre + [sys.executable, "-I"] + sys.argv, env=env, cwd=os.getcwd(), pass_fds=keep).returncode
     finally:
@@ -534,17 +584,67 @@ PROCSTAT_FLAGS = ("-e", "-f", "-l", "-r", "-s", "-t")
 
 def _host_cmd_ok(cmd):
     """the commands the outer process runs for the test in the jail (host_cmd): procstat FLAG PID of PROCSTAT_FLAGS,
-    and limits -P PID -S|-H -n N"""
+    limits -P PID -S|-H -n N, and userjail up DIR | down (user_jail())"""
     num = (lambda x: isinstance(x, str) and x.isdigit() and int(x) > 0)
     if not isinstance(cmd, list) or not all(isinstance(x, str) for x in cmd):
         return False
     if len(cmd) == 3 and cmd[0] == "procstat" and cmd[1] in PROCSTAT_FLAGS and num(cmd[2]):
         return True
+    if cmd == ["userjail", "down"]:
+        return True
+    if len(cmd) == 3 and cmd[:2] == ["userjail", "up"]:
+        return cmd[2].startswith("/tmp/") and ".." not in cmd[2].split("/") and os.path.isdir(cmd[2])
     return len(cmd) == 6 and cmd[:2] == ["limits", "-P"] and num(cmd[2]) and cmd[3] in ("-S", "-H") and \
         cmd[4] == "-n" and num(cmd[5])
 
 
-def _host_serve(sock):
+_UJ = {"name": None, "root": None, "mounts": []}
+
+
+def _userjail_down():
+    """FreeBSD, the outer process: the jail of user_jail() removed, its mounts taken down (the last made first), its
+    directory removed. Also at the lab's end, however the test ends."""
+    if _UJ["name"]:
+        sh("jail", "-r", _UJ["name"], check=False)
+    for m in reversed(_UJ["mounts"]):
+        sh("umount", "-f", m, check=False)
+    if _UJ["root"] and _UJ["root"] not in sh("mount", "-p", check=False).stdout:     # nothing of the host under it
+        for d, _, _ in os.walk(_UJ["root"], topdown=False):                        # directories only, as made
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+    _UJ.update(name=None, root=None, mounts=[])
+
+
+def _userjail_up(router, etc):
+    """FreeBSD, the outer process: a jail, a child of the router's that shares its network stack, whose root has the
+    host's programs and libraries (nullfs, read only), /tmp (read and write), a devfs of the jail's rule set, and in
+    the place of /etc the directory etc (made by user_jail). Returns its name inside the router's jail ("etc")."""
+    _userjail_down()
+    root = _UJ["root"] = tempfile.mkdtemp(prefix="titer-jail-", dir="/var/tmp")
+    os.chmod(root, 0o755)                                # the users of the jail walk through its root
+    shared = [("/bin", "ro"), ("/sbin", "ro"), ("/lib", "ro"), ("/libexec", "ro"), ("/usr", "ro")] + \
+        [("/usr/local", "ro")] * os.path.ismount("/usr/local") + [("/var/run", "ro"), ("/tmp", "rw")]
+    for src, mode in shared:
+        dst = root + src
+        os.makedirs(dst, exist_ok=True)
+        sh("mount", "-t", "nullfs", "-o", mode, src, dst)
+        _UJ["mounts"].append(dst)
+    for src, dst, mode in ((etc, root + "/etc", "ro"),):
+        os.makedirs(dst, exist_ok=True)
+        sh("mount", "-t", "nullfs", "-o", mode, src, dst)
+        _UJ["mounts"].append(dst)
+    os.makedirs(root + "/dev", exist_ok=True)
+    sh("mount", "-t", "devfs", "devfs", root + "/dev")
+    _UJ["mounts"].append(root + "/dev")
+    sh("devfs", "-m", root + "/dev", "rule", "-s", "4", "applyset")
+    _UJ["name"] = f"{router}.etc"
+    sh("jail", "-c", f"name={_UJ['name']}", "persist", f"path={root}", "host.hostname=etc", "ip4=inherit", "ip6=inherit")
+    return "etc"
+
+
+def _host_serve(sock, router=None):
     """FreeBSD, the outer process on the host: the commands of _host_cmd_ok for the test in the router's jail
     (host_cmd), one request per line, a JSON list; the answer a JSON line [exit status, output, errors]"""
     f = sock.makefile("rw")
@@ -553,6 +653,16 @@ def _host_serve(sock):
             cmd = json.loads(line)
         except ValueError:
             cmd = None
+        if _host_cmd_ok(cmd) and cmd[0] == "userjail":
+            try:
+                out = _userjail_up(router, cmd[2]) if cmd[1] == "up" else _userjail_down() or ""
+                r = subprocess.CompletedProcess(cmd, 0, out, "")
+            except Exception as e:                       # noqa: BLE001
+                _userjail_down()
+                r = subprocess.CompletedProcess(cmd, 1, "", str(e))
+            f.write(json.dumps([r.returncode, r.stdout, r.stderr]) + "\n")
+            f.flush()
+            continue
         r = subprocess.run(cmd, capture_output=True, text=True) if _host_cmd_ok(cmd) else None
         f.write(json.dumps([r.returncode, r.stdout, r.stderr] if r else [2, "", "refused"]) + "\n")
         f.flush()
@@ -582,9 +692,82 @@ def host_cmd(*cmd, check=True):
     return subprocess.CompletedProcess(cmd, rc, out, err)
 
 
+def user_jail(users, groups, work):
+    """FreeBSD: the users and groups of a test that the host does not have, in a jail of their own so that the host's
+    own files stay as they are. users: [(name, uid, gid)], groups: [(name, gid, [members])]; work: a directory of the
+    test's under /tmp. The jail (a child of the router's: its network stack is the router's) sees the host's system, /tmp
+    and /dev, and a copy of /etc whose passwd, master.passwd, pwd.db, spwd.db and group are these. Returns the argv
+    prefix that runs a command in it (jexec); the jail is removed by the lab's end, or by user_jail_end()."""
+    etc = os.path.join(work, "etc-jail")
+    os.makedirs(etc, exist_ok=True)
+    for n in os.listdir("/etc"):                         # what a program reads from it, nothing that is root's alone
+        src = os.path.join("/etc", n)
+        if n in ("passwd", "master.passwd", "pwd.db", "spwd.db", "group") or n.endswith(".bak"):
+            continue
+        try:
+            if os.path.isdir(src) and not os.path.islink(src):
+                if n == "ssl":
+                    shutil.copytree(src, os.path.join(etc, n), symlinks=True, dirs_exist_ok=True)
+            elif os.lstat(src).st_mode & 0o004:
+                shutil.copy2(src, os.path.join(etc, n), follow_symlinks=False)
+        except OSError:
+            pass
+    master = "root:*:0:0::0:0:root:/root:/bin/sh\n" + "".join(
+        f"{n}:*:{u}:{g}::0:0:{n}:/:/usr/sbin/nologin\n" for n, u, g in users)
+    with open(os.path.join(etc, "master.passwd"), "w") as f:
+        f.write(master)
+    with open(os.path.join(etc, "group"), "w") as f:
+        f.write("wheel:*:0:\n" + "".join(f"{n}:*:{g}:{','.join(m)}\n" for n, g, m in groups))
+    sh("pwd_mkdb", "-d", etc, "-p", os.path.join(etc, "master.passwd"))
+    for n in ("passwd", "master.passwd", "pwd.db", "spwd.db", "group"):
+        os.chmod(os.path.join(etc, n), 0o600 if n in ("master.passwd", "spwd.db") else 0o644)
+    return ["jexec", host_cmd("userjail", "up", etc).stdout.strip()]
+
+
+def user_jail_end():
+    """FreeBSD: the jail of user_jail() removed and its mounts taken down"""
+    host_cmd("userjail", "down", check=False)
+
+
 def procstat(flag, pid, check=False):
     """procstat FLAG PID through host_cmd (FreeBSD)"""
     return host_cmd("procstat", flag, pid, check=check)
+
+
+SYSCTL_MARK = "/var/run/titer-netlab.sysctl"
+# what the lab needs of the host's kernel (OpenBSD); what is set otherwise is put back at the lab's end
+SYSCTL_LAB = {"net.inet.ip.forwarding": 1, "net.inet6.ip6.forwarding": 1,
+              "net.inet.icmp.errppslimit": 1000000, "net.inet6.icmp6.errppslimit": 1000}      # the IPv6 limit refuses 10000
+
+
+def _sysctl_restore():
+    """OpenBSD: the host's settings as they were before a lab changed them (SYSCTL_MARK holds them)"""
+    if not OPENBSD or not os.path.exists(SYSCTL_MARK):
+        return
+    for line in open(SYSCTL_MARK).read().split():
+        key, _, val = line.partition("=")
+        if key in SYSCTL_LAB and val.isdigit():
+            sh("sysctl", "-q", line, check=False)
+    os.unlink(SYSCTL_MARK)
+
+
+def _sysctl_lab(undo):
+    """OpenBSD: the lab's router has addresses on its links to the client and to the server and takes a client's packet
+    for the address of the other link, and the packets between the two domains: the kernel does that (the strong host
+    model) only with net.inet.ip.forwarding and net.inet6.ip6.forwarding, which a host that does not route has at 0.
+    The kernel also answers at most 100 packets a second with an ICMP error (net.inet.icmp.errppslimit, and the IPv6
+    one) for the whole host: a test that sends hundreds of datagrams to a closed port would wait for the answers that
+    the limit dropped, which is the host's own behaviour and no lab's. Both are changed for the lab only: restored at
+    its end, and by _etc_save (the next lab's start) after a lab that was killed"""
+    old = {k: int(sh("sysctl", "-n", k).stdout.strip()) for k in SYSCTL_LAB}
+    change = {k: v for k, v in SYSCTL_LAB.items() if (old[k] < v if "pps" in k else old[k] != v)}
+    if not change:
+        return
+    with open(SYSCTL_MARK, "w") as f:
+        f.write("".join("%s=%d\n" % (k, old[k]) for k in change))
+    for kv in change.items():
+        sh("sysctl", "-q", "%s=%d" % kv)
+    undo.append(_sysctl_restore)
 
 
 def _resolvd_pause(undo):
@@ -827,17 +1010,18 @@ class Lab:
         self.client = self.server = None
 
 
-def divert_listeners(conf):
+def divert_listeners(conf, quic=False):
     """A titer.conf for the lab's redirect (redirect()): OpenBSD's divert-to delivers a connection only to a socket
     bound to the address the rule names (pf answers a reset otherwise; titer.conf(5), titer -t warns), so a transparent
     or tproxy listener on any address is bound to the router's address of its family on the client side (10.1.0.1,
-    fd01::1, the redirect's target; "*:PORT" to 10.1.0.1); elsewhere (nftables, pf rdr-to) the text is returned unchanged."""
+    fd01::1, the redirect's target; "*:PORT" to 10.1.0.1), and with quic a quic listener likewise (the divert-to of
+    `titer system apply`); elsewhere (nftables, pf rdr-to) the text is returned unchanged."""
     if not OPENBSD:
         return conf
     out = []
     for line in conf.splitlines(True):
         w = line.split()
-        if len(w) >= 3 and w[0] == "listen" and w[2] in ("transparent", "tproxy"):
+        if len(w) >= 3 and w[0] == "listen" and w[2] in ("transparent", "tproxy") + (("quic",) if quic else ()):
             line = line.replace("listen 0.0.0.0:", "listen 10.1.0.1:", 1).replace("listen [::]:", "listen [fd01::1]:", 1)
             line = line.replace("listen *:", "listen 10.1.0.1:", 1)     # "*:PORT": the IPv4 side, the lab's redirect
         out.append(line)
@@ -878,6 +1062,12 @@ def addr_add(ns, ifname, cidr):
     r = run("ifconfig", IF[ifname], fam, cidr, "alias", check=False)
     if r.returncode:                  # a second address of a network the interface has: a host mask on the BSDs
         r = run("ifconfig", IF[ifname], fam, cidr.split("/")[0] + ("/128" if ":" in cidr else "/32"), "alias")
+    if ":" in cidr:                   # no `nodad`: the address is tentative (not bindable) until the duplicate address
+        host, deadline = cidr.split("/")[0], time.monotonic() + 5       # detection ends, about a second
+        while time.monotonic() < deadline and any(
+                l.split()[:2] == ["inet6", host] and "tentative" in l.split()
+                for l in run("ifconfig", IF[ifname], "inet6", check=False).stdout.splitlines()):
+            time.sleep(0.1)
     return r
 
 
@@ -888,7 +1078,7 @@ def redirect(ifname, dst, port, to, to_port, to6=None, proto="tcp"):
     """In the router: TCP arriving on the lab interface ifname for dst:port goes to the transparent listener
     to:to_port. dst None: any destination, IPv4 to `to` and IPv6 to `to6` (when given); port: one or a list.
     Linux: an nftables redirect; FreeBSD: pf rdr of the router's own vnet (titer reads the original destination
-    from pf's state); OpenBSD: pf divert-to in the anchor titer-test. proto "udp" (a quic listener): FreeBSD's pf rdr
+    from pf's state); OpenBSD: pf divert-to in the anchor titer-test-lab. proto "udp" (a quic listener): FreeBSD's pf rdr
     and OpenBSD's divert-to as `titer system apply` loads them (Linux takes QUIC by TPROXY, handbook chapter 7); on
     OpenBSD the listener is bound to `to` (divert-to reaches only a socket bound to the address its rule names)."""
     if proto != "tcp" and LINUX:
@@ -914,24 +1104,195 @@ def redirect(ifname, dst, port, to, to_port, to6=None, proto="tcp"):
                              f"port {to_port}\n" for fam, d, t in rules))
 
 
+def reassemble(ifname):
+    """FreeBSD: the router's pf puts the fragments of a datagram that arrives on the lab interface ifname together before
+    its rules look at them (a fragment past the first has no port, so redirect()'s rdr rules would not match it, and a
+    datagram above the link's MTU never reached the listener); to be called before redirect(). Elsewhere nothing."""
+    if FREEBSD:
+        _ROUTER_PF.append(f"scrub in on {ifname} all fragment reassemble\n")
+
+
 def redirect_clear():
     """The router's redirects of redirect() taken away again (FreeBSD: pf of the router's vnet passes all; OpenBSD:
-    the anchor titer-test emptied); Linux: the tables redirect() made deleted."""
+    the divert-to rules of the anchor titer-test-lab left out of it); Linux: the tables redirect() made deleted."""
     if LINUX:
         for name in _ROUTER_PF:
             sh("nft", "delete", "table", "inet", name, check=False)
     elif FREEBSD:
         sh("pfctl", "-q", "-f", "-", input="pass all\n", check=False)
         sh("pfctl", "-q", "-F", "states", check=False)
-    else:
+    else:                           # the divert-to rules of redirect(); the lab's own (the silent addresses, dropped ports) stay
+        if os.path.exists(PF_MARK + ".rules"):
+            rules = open(PF_MARK + ".rules").read().splitlines(True)
+            with open(PF_MARK + ".rules", "w") as f:
+                f.write("".join(l for l in rules if " divert-to " not in l))
         pf_anchor("")
     _ROUTER_PF.clear()
+
+
+def bpf_ip_watch(ifname, protos, seen):
+    """OpenBSD: a thread that reads the IPv4 packets of the IP protocols protos arriving on the interface ifname
+    through bpf(4) and calls seen(proto, source, destination, payload bytes) for each. The kernel there takes ESP
+    (net.inet.esp.enable) and IP in IP (net.inet.ipip.allow 0: dropped by policy) itself and hands no raw socket a
+    copy: a lab host sees those as they arrive on its link."""
+    import struct
+
+    def run():
+        fd = os.open("/dev/bpf", os.O_RDONLY)
+        blen = struct.unpack("I", fcntl.ioctl(fd, 0x40044266, b"\0" * 4))[0]          # BIOCGBLEN
+        fcntl.ioctl(fd, 0x8020426c, struct.pack("16s16x", ifname.encode()))          # BIOCSETIF
+        fcntl.ioctl(fd, 0x80044270, struct.pack("I", 1))                             # BIOCIMMEDIATE
+        while True:
+            buf, i = os.read(fd, blen), 0
+            while i + 18 <= len(buf):                 # struct bpf_hdr: caplen at 8, hdrlen at 16
+                caplen, hdrlen = struct.unpack_from("I", buf, i + 8)[0], struct.unpack_from("H", buf, i + 16)[0]
+                pk = buf[i + hdrlen:i + hdrlen + caplen]
+                i += (hdrlen + caplen + 3) & ~3       # BPF_WORDALIGN: 4 bytes
+                if len(pk) > 34 and pk[12:14] == b"\x08\x00" and pk[23] in protos:
+                    ip = pk[14:]
+                    seen(ip[9], socket.inet_ntoa(ip[12:16]), socket.inet_ntoa(ip[16:20]), ip[(ip[0] & 15) * 4:])
+    threading.Thread(target=run, daemon=True).start()
+
+
+def server_aliases(net4="10.22.0", net6="fd22:"):
+    """OpenBSD: foreign addresses for the lab's servers, for a flow whose replies titer-opener(8) sends (opener()), which
+    binds no address of the machine in any routing domain: the router routes net4.0/24 and net6:/64 to the server
+    (10.2.0.2, fd02::2), and pf rdr-to in the server's routing domain maps them onto the server's network with the same
+    host part (net4.2 to 10.2.0.2, net6:2 to fd02::2), its answers back from them (the state). The server sees and
+    answers what it does when asked for its own address. The routes go with the lab's interfaces, the rules with the
+    anchor titer-test-lab. Returns the addresses of 10.2.0.2 and fd02::2 (net4.2, net6:2)."""
+    r = str(router_rdomain())
+    sh("route", "-T", r, "-qn", "add", "-net", f"{net4}.0/24", "10.2.0.2")
+    sh("route", "-T", r, "-qn", "add", "-inet6", f"{net6}:/64", "fd02::2")
+    pf_anchor(f"pass in quick on {IF['s1']} inet to {net4}.0/24 rdr-to 10.2.0.0/24 bitmask\n"
+              f"pass in quick on {IF['s1']} inet6 to {net6}:/64 rdr-to fd02::/64 bitmask\n")
+    return f"{net4}.2", f"{net6}:2"
+
+
+def router_rdomain():
+    """OpenBSD: the routing domain of the lab's router (the test's own)"""
+    return int(_BSD["router"])
+
+
+def titer_anchor(titer):
+    """the pf anchor titer system apply of this build loads (titer -V: "pf anchor: NAME (a test build ...)"), titer
+    when the line is missing (a build for service)"""
+    m = re.search(r"^pf anchor: (\S+)", subprocess.run([titer, "-V"], capture_output=True, text=True).stdout, re.M)
+    return m.group(1) if m else "titer"
+
+
+def openbsd_test_build(titer):
+    """OpenBSD: a test that runs titer system apply in the lab needs a test build whose anchor the lab's main ruleset
+    calls (PF_TITER_ANCHORS: make PF_ANCHOR_TEST=titer-test): a build of the anchor titer would replace the firewall
+    of a router in service. Exit 77 with the reason otherwise; the anchor's name returned."""
+    a = titer_anchor(titer)
+    if OPENBSD and a not in PF_TITER_ANCHORS:
+        print(f"SKIP: {titer} loads the pf anchor {a}: the lab runs titer system apply only with a test build "
+              f"(gmake PF_ANCHOR_TEST={PF_TITER_ANCHORS[0]})")
+        sys.exit(77)
+    return a
+
+
+def bsd_router_pf(lab, extra="", pflog=False):
+    """FreeBSD, in the router: pf of the router's vnet with a main ruleset of its own, the router's firewall that tracks
+    connections (state of every flow it passes): the rules of extra (translation rules first), the call of titer's
+    anchor, `pass all`; pf enabled. pflog: pflog0 made (pf logs the drops of the anchor's `block ... log` rules to it,
+    titer reads them through bpf: firewall_forward deny). The lab's interfaces get checksum offload off: epair(4)
+    delivers a segment with its checksum not computed, which pf's check before a reset (block return) fails, so no
+    reset would be sent (as a network card, which delivers them computed, does not).
+    OpenBSD: the host's own main ruleset is the router's firewall (one pf for every routing domain; its `pass` keeps a
+    state of every flow), made to call the anchors of a test build (pf_anchor: titer-test after the lab's own); pflog0
+    made when the host has none (destroyed at the lab's end); extra is not taken there."""
+    if OPENBSD:
+        if extra:
+            raise RuntimeError("netlab.bsd_router_pf: extra rules are FreeBSD's")
+        pf_anchor("")
+        if pflog and sh("ifconfig", "pflog0", check=False).returncode:
+            sh("ifconfig", "pflog0", "create")
+            atexit.register(lambda: sh("ifconfig", "pflog0", "destroy", check=False))
+        return
+    sh("kldload", "-n", "pf", check=False)
+    sh("pfctl", "-q", "-f", "-", input=extra + 'anchor "titer"\npass all\n')
+    sh("pfctl", "-q", "-e", check=False)
+    if pflog and sh("ifconfig", "pflog0", check=False).returncode:
+        sh("ifconfig", "pflog0", "create")
+    for ns, ifs in ((None, ("c0", "s0")), (lab.client, ("c1",)), (lab.server, ("s1",))):
+        for i in ifs:
+            (ns.run if ns else sh)("ifconfig", i, "-txcsum", "-rxcsum", "-txcsum6", "-rxcsum6")
+
+
+def _pf_end(x):
+    """(address, port or None) of one side of a state line of pfctl -ss: a.b.c.d[:port], x::y[port], x::y"""
+    if "[" in x:
+        a, _, p = x.partition("[")
+        return a, int(p.rstrip("]"))
+    if x.count(":") == 1:
+        a, _, p = x.partition(":")
+        return a, int(p)
+    return x, None
+
+
+def pf_states():
+    """the states of pf in this vnet (pfctl -ss -vv): dicts with id (id/creatorid, as pfctl -k id takes it), proto,
+    src, sport, dst, dport, dir ("in": a line written `DST <- SRC`, the state of a packet that came in on origif;
+    "out": `SRC -> DST`), origif, and tr, the address a redirect (rdr-to) sends the connection to (pf writes it first and
+    the address the client asked for, dst, in parentheses: `TARGET (DST) <- SRC`). OpenBSD: one pf for every routing
+    domain, each state printed with the domain of its addresses: those of the router's domain only."""
+    out, cur, got = sh("pfctl", "-ss", "-vv").stdout, None, []
+    for line in out.splitlines():
+        if OPENBSD:                               # the routing domain of an address, "(201) 10.1.0.2:80"
+            dom = re.search(r" \((\d+)\) ", line)
+            if line[:1] != " ":
+                line = re.sub(r"(?<= )\(\d+\) ", "", line)
+                if not dom or int(dom.group(1)) != int(_BSD["router"]):
+                    cur = None                    # another domain's (the host's, the client's, the server's)
+                    continue
+        m = re.match(r"^(\S+) (\S+) (\S+)(?: \((\S+)\))? (<-|->) (\S+)(?: \((\S+)\))?\s+\S+$", line)
+        if m:
+            _, proto, left, tl, arrow, right, tr = m.groups()
+            (dst, sport_dst), (src, sport_src) = (_pf_end(left), _pf_end(right)) if arrow == "<-" else \
+                (_pf_end(right), _pf_end(left))
+            if tl and arrow == "<-":
+                (dst, sport_dst), tl = _pf_end(tl), left
+            cur = {"proto": proto, "src": src, "sport": sport_src, "dst": dst, "dport": sport_dst,
+                   "dir": "in" if arrow == "<-" else "out", "tr": tl or tr, "line": line}
+            got.append(cur)
+        elif cur and (i := re.match(r"\s+id: ([0-9a-f]+) creatorid: ([0-9a-f]+)", line)):
+            cur["id"] = "%s/%s" % (i.group(1), i.group(2))
+        elif cur and (i := re.match(r"\s+origif: (\S+)", line)):
+            cur["origif"] = i.group(1)
+    return got
 
 
 def bsd_ns(name, net4):
     """FreeBSD: one more child jail of the router's, NAME, joined to it by an epair: the router's end h0-like NAME0
     with NET4.1/24, the jail's NAME1 with NET4.2/24 and its default route through the router; a BsdNs of it. Taken
-    down at the exit: its connections dropped, the epair destroyed from the router, the jail removed."""
+    down at the exit: its connections dropped, the epair destroyed from the router, the jail removed. OpenBSD: a routing
+    domain of its own (the next unused one), joined to the router's by a pair(4) with the same addresses; the processes
+    of the domain are ended and the interfaces destroyed at the exit."""
+    if OPENBSD:
+        dom, = _openbsd_free_domains(1)
+        unit = int(_BSD["router"]) * 10 + 4        # pair numbers of this lab: links +0 to +3, here +4 and +5, the second link +8
+        a, b = f"pair{unit}", f"pair{unit + 1}"
+        for i, d in ((a, _BSD["router"]), (b, dom)):
+            sh("ifconfig", i, "create")
+            sh("ifconfig", i, "rdomain", str(d))
+        sh("ifconfig", a, "patch", b)
+        sh("ifconfig", f"lo{dom}", "inet", "127.0.0.1/8", "up")
+        sh("ifconfig", a, "inet", f"{net4}.1/24", "up")
+        sh("ifconfig", b, "inet", f"{net4}.2/24", "up")
+        sh("route", "-T", str(dom), "-qn", "add", "default", f"{net4}.1")
+
+        def odown():
+            sh("pkill", "-KILL", "-T", str(dom), check=False)
+            time.sleep(0.2)
+            for i in (a, b):
+                sh("ifconfig", i, "destroy", check=False)
+            sh("ifconfig", f"lo{dom}", "destroy", check=False)
+        import atexit
+        atexit.register(odown)
+        _BSD[name] = dom
+        return BsdNs(name)
     sh("jail", "-c", f"name={name}", "persist", "vnet", "path=/", f"host.hostname={name}")
     a = sh("ifconfig", "epair", "create").stdout.strip()
     sh("ifconfig", a, "name", f"{name}0")
@@ -958,7 +1319,7 @@ _DROPPED = {}
 
 def drop_port(ns, ports):
     """Drop every TCP segment from and to the port (or ports) in ns, as a pulled cable (the kernel of ns no longer
-    answers). Linux: an nftables table of ns; FreeBSD: pf of ns's own vnet; OpenBSD: the anchor titer-test (pf_anchor)
+    answers). Linux: an nftables table of ns; FreeBSD: pf of ns's own vnet; OpenBSD: the anchor titer-test-lab (pf_anchor)
     on ns's interface. Calls add to the ports dropped before."""
     ports = [ports] if isinstance(ports, int) else list(ports)
     if LINUX:
@@ -1040,7 +1401,7 @@ def many_connections(lab):
     """The lab made ready for tens of thousands of short TCP connections in a minute, the side that closes first
     keeping each port in TIME_WAIT: on Linux the namespaces' ports 10000-65000 and tcp_tw_reuse; on FreeBSD the same
     ports and an MSL of 1 s in the router's and the client's vnet (their own values: the host's stay); on OpenBSD,
-    where both are the host's own, the lab's traffic is passed without state in the anchor titer-test, so that it
+    where both are the host's own, the lab's traffic is passed without state in the anchor titer-test-lab, so that it
     does not fill the host's state table (100000 by default; a full one drops a connection's packets, and its
     connect(2) fails with EACCES)."""
     if LINUX:
@@ -1206,6 +1567,44 @@ def cpu_seconds(pid):
     for part in t.split(":"):
         secs = secs * 60 + float(part)
     return secs + (int(days) * 86400 if days else 0)
+
+
+def opener(lab, titer, work, ports, user=None):
+    """OpenBSD: titer-opener(8) started in the router's routing domain for a test build of titer (titer_anchor): the
+    root daemon that makes the reply sockets of the flows pf diverts to a quic listener, bound to their original
+    destination (SO_BINDANY), for the UDP ports of the list ports. Built in work with the test build's directory and
+    anchor (make PF_ANCHOR_TEST: /var/run/ANCHOR-opener, the anchor ANCHOR-opener, which the lab's main ruleset calls);
+    it serves root and user (_titer, else nobody: a titer as root is served either way). It binds no address of this
+    machine, in any routing domain: a lab flow it relays is one sent to a foreign address the client routes through
+    the router. Stopped with the lab; its directory removed at the exit. None elsewhere."""
+    if not OPENBSD:
+        return None
+    anchor = titer_anchor(titer)
+    if anchor not in PF_TITER_ANCHORS:
+        raise RuntimeError(f"netlab.opener: {titer} is no test build (anchor {anchor})")
+    op = os.path.join(work, "titer-opener")
+    if not os.path.exists(op):
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src")
+        cc = shutil.which("cc") or shutil.which("clang")
+        subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Werror", "-DOPENER_RECORDS_ONLY",
+                        f'-DOPENER_DIR="/var/run/{anchor}-opener"', f'-DOPENER_ANCHOR="{anchor}-opener"', "-o", op,
+                        os.path.join(src, "opener", "titer-opener.c"), os.path.join(src, "opener.c")], check=True)
+    if user is None:
+        import pwd
+        try:
+            user = pwd.getpwnam("_titer").pw_name
+        except KeyError:
+            user = "nobody"
+    d = f"/var/run/{anchor}-opener"
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    p = lab.start(None, op, "-u", user, "-p", ",".join(map(str, ports)), stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL)
+    end = time.monotonic() + 5
+    while not os.path.exists(d + "/sock") and p.poll() is None and time.monotonic() < end:
+        time.sleep(0.05)
+    if not os.path.exists(d + "/sock"):
+        raise RuntimeError(f"netlab.opener: titer-opener did not start (exit {p.poll()})")
+    return p
 
 
 def supervisor(titer, work):
@@ -1453,3 +1852,75 @@ def require_inotify(parallel):
         sys.exit(f"fs.inotify.max_user_instances is {limit}, {used} in use by this user: {parallel} parallel "
                  f"runs need about {need} more; raise it (sysctl -w fs.inotify.max_user_instances="
                  f"{max(512, used + need)}; persistent: a line in /etc/sysctl.d/)")
+
+
+# ---- OpenBSD: stand-in users on the host ---------------------------------------------------------------------------
+# OpenBSD has no jails and no user namespaces: a test that runs a process as another user (test_hardening.py) gets
+# users of the host's own for its run, made by useradd(8) and groupadd(8) and removed at its end. USERS_MARK names what
+# was made, so that the next lab (_etc_save) takes it away again after a run that was killed.
+USERS_MARK = "/var/run/titer-netlab.users"
+
+
+def _users_restore():
+    """OpenBSD: the users and groups of standin_users removed, also after a run that was killed (USERS_MARK)"""
+    if not OPENBSD or not os.path.exists(USERS_MARK):
+        return
+    with open(USERS_MARK) as f:
+        rows = [l.split(None, 1) for l in f.read().splitlines()]
+    for kind, cmd in (("user", "userdel"), ("group", "groupdel")):
+        for r in rows:
+            if len(r) == 2 and r[0] == kind:
+                sh(cmd, r[1], check=False)
+    os.unlink(USERS_MARK)
+
+
+def standin_ids(count, first=21000):
+    """OpenBSD: the first id from first up for which count ids in a row are free as user ids and as group ids"""
+    import grp
+    import pwd
+    used = {u.pw_uid for u in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()}
+    base = first
+    while any(base + i in used for i in range(count)):
+        base += count
+    return base
+
+
+def standin_users(users, groups):
+    """OpenBSD: users [(name, uid, gid)] and groups [(name, gid, [member names])] made on the host for the run of the
+    test, removed at its exit (also after SIGTERM or SIGHUP) and, after a run that was killed, by the next lab. None of
+    the names or ids may exist already: the run ends with exit status 77 and the reason otherwise (the host's own users
+    are never changed)."""
+    import grp
+    import pwd
+    _users_restore()                               # what an earlier run that was killed left
+    for name, uid, gid in users:
+        taken = [f"user {name}" if name in {u.pw_name for u in pwd.getpwall()} else "",
+                 f"uid {uid}" if uid in {u.pw_uid for u in pwd.getpwall()} else ""]
+        if any(taken):
+            print("SKIP: the stand-in users of this test need a free user name and id: " + ", ".join(t for t in taken if t) +
+                  " exists on this host")
+            sys.exit(77)
+    for name, gid, _ in groups:
+        taken = [f"group {name}" if name in {g.gr_name for g in grp.getgrall()} else "",
+                 f"gid {gid}" if gid in {g.gr_gid for g in grp.getgrall()} else ""]
+        if any(taken):
+            print("SKIP: the stand-in users of this test need a free group name and id: " + ", ".join(t for t in taken if t) +
+                  " exists on this host")
+            sys.exit(77)
+    with open(USERS_MARK, "w") as f:
+        f.write("".join(f"user {n}\n" for n, _, _ in users) + "".join(f"group {n}\n" for n, _, _ in groups))
+    atexit.register(_users_restore)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) == signal.SIG_DFL:
+            signal.signal(sig, lambda s, _f: sys.exit(128 + s))
+    try:
+        for name, gid, _ in groups:
+            sh("groupadd", "-g", str(gid), name)
+        for name, uid, gid in users:
+            primary = next(n for n, g, _ in groups if g == gid)
+            more = [n for n, _, members in groups if name in members]
+            sh("useradd", "-u", str(uid), "-g", primary, *(["-G", ",".join(more)] if more else []), "-d", "/var/empty",
+               "-s", "/sbin/nologin", name)
+    except BaseException:
+        _users_restore()
+        raise

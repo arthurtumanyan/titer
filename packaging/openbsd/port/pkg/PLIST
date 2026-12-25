@@ -8,32 +8,53 @@
 @comment forwarding sysctls (titer(8), SYSTEM CHANGES), run before the binary is deleted; %D and the path apart, so
 @comment that make update-plist does not take the command for the binary's entry
 @unexec-delete cd %D && sbin/titer system undo || true
+libexec/titer/
+@bin libexec/titer/titer-opener
 @man man/man5/titer.conf.5
 @man man/man8/titer-opener.8
 @man man/man8/titer.8
 @man man/man8/titerctl.8
 @bin sbin/titer
 @bin sbin/titer-supervise
-libexec/titer/
-@bin libexec/titer/titer-opener
 sbin/titerctl
+@comment ${SYSCONFDIR}/titer is _titer's: neither it nor titer.conf and rules.conf are @sample entries. pkg_add copies
+@comment a @sample file through a symbolic link at its path and sets its owner and mode through it, so a link _titer puts
+@comment at such a name while pkg_add runs would have root make a file of _titer's elsewhere; and a @sample of the directory
+@comment of owner _titer handed a /etc/titer that root made before the install to _titer, after which titer reads
+@comment no file root wrote in it. The removal takes each of them that is its sample
+@comment unchanged (as pkg_delete does with a @sample file), through descriptors (/etc/titer opened with
+@comment O_DIRECTORY|O_NOFOLLOW, the file with O_NOFOLLOW|O_NONBLOCK and taken only when a regular file of the sample's
+@comment size, so that a FIFO there does not block, unlink relative to the directory held by fchdir): as root only in a
+@comment ${SYSCONFDIR}/titer that is root's own (not writable by group and others), as _titer (a child that has dropped
+@comment root's ids) in one of _titer's, nothing in any other; before the samples' entries
+@unexec-delete /usr/bin/perl -e 'use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW O_NONBLOCK); use POSIX (); my $s = "%D/share/examples/titer"; sub drop { $) = "$_[1] $_[1]"; POSIX::setgid($_[1]) or return 0; POSIX::setuid($_[0]) or return 0; return 0 if POSIX::setuid(0) || $> == 0 || $< == 0; return $< == $_[0] && $> == $_[0] && $( == $_[1] } sub conf { for my $n ("titer.conf", "rules.conf") { sysopen(my $f, $n, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or next; -f $f or next; sysopen(my $i, "$s/$n", O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or next; -f $i or next; my $z = (stat $f)[7]; next unless $z == (stat $i)[7]; my ($x, $y) = ("", ""); read($f, $x, $z + 1); read($i, $y, $z + 1); unlink $n if $x eq $y } } sysopen(my $e, "/etc/titer", O_RDONLY|O_DIRECTORY|O_NOFOLLOW) or exit 0; my @p = stat $e; exit 0 if $p[2] & 022; chdir $e or exit 0; my $tu = (getpwnam "_titer")[2]; my $tg = (getgrnam "_titer")[2]; if ($p[4] == 0) { conf() } elsif (defined $tu && defined $tg && $p[4] == $tu) { my $pid = fork; defined $pid or exit 0; if (!$pid) { drop($tu, $tg) or exit 1; conf(); exit 0 } waitpid $pid, 0 }' || true
+@unexec-delete rmdir ${SYSCONFDIR}/titer 2> /dev/null || true
 share/examples/titer/
 share/examples/titer/newsyslog.conf
 share/examples/titer/rules.conf
-@owner _titer
-@group _titer
-@sample ${SYSCONFDIR}/titer/
-@mode 640
-@sample ${SYSCONFDIR}/titer/rules.conf
-@mode
-@owner
-@group
 share/examples/titer/titer.conf
-@mode 640
-@owner _titer
-@group _titer
-@sample ${SYSCONFDIR}/titer/titer.conf
+@comment the @extra lines make and change nothing: pkg_delete names a changed titer.conf or rules.conf as left;
+@comment ${SYSCONFDIR}/titer itself is removed once empty (above), as pkg_delete removed the former @sample directory
+@extra ${SYSCONFDIR}/titer/titer.conf
+@extra ${SYSCONFDIR}/titer/rules.conf
+@comment ${SYSCONFDIR}/titer is made here where absent (mkdir, opened again with O_DIRECTORY|O_NOFOLLOW and, when made
+@comment now, given to _titer:_titer 0755 by fchown and fchmod through the handle); titer.conf and rules.conf are copied
+@comment from their samples where absent (an existing file is kept, as @sample keeps it), each made relative to the
+@comment directory held by fchdir with O_CREAT|O_EXCL|O_NOFOLLOW: in a /etc/titer of _titer's (not writable by
+@comment group and others) by a child that has dropped root's ids for _titer's, from the samples opened as root before; in
+@comment one that is root's own (made by root before the install) by root, _titer:_titer 0640 by fchown and fchmod on the
+@comment new file, the directory staying root's, with a message that says so; any other
+@comment directory gets nothing and the command fails with its owner and mode (pkg_add names the failed command and
+@comment goes on)
+@exec /usr/bin/perl -e 'use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_DIRECTORY O_NOFOLLOW); use POSIX (); my $tu = (getpwnam "_titer")[2]; my $tg = (getgrnam "_titer")[2]; defined $tu && defined $tg or exit 0; my $E = "/etc/titer"; my $s = "%D/share/examples/titer"; sub drop { $) = "$_[1] $_[1]"; POSIX::setgid($_[1]) or return 0; POSIX::setuid($_[0]) or return 0; return 0 if POSIX::setuid(0) || $> == 0 || $< == 0; return $< == $_[0] && $> == $_[0] && $( == $_[1] } my $mk = mkdir $E, 0755; my $e; if (!sysopen($e, $E, O_RDONLY|O_DIRECTORY|O_NOFOLLOW)) { print STDERR "titer: $E is not a directory (a link or another file): titer.conf and rules.conf were not copied from their samples\n"; exit 1 } my @p = stat $e; my $new = $mk && $p[4] == 0 && $p[3] == 2; if ($new) { chown $tu, $tg, $e; chmod 0755, $e } my @i; for my $n ("titer.conf", "rules.conf") { my $h; push @i, (sysopen($h, "$s/$n", O_RDONLY|O_NOFOLLOW) && -f $h) ? [$n, $h] : () } chdir $e or exit 1; if ($new || ($p[4] == $tu && !($p[2] & 022))) { my $pid = fork; defined $pid or exit 1; if (!$pid) { drop($tu, $tg) or exit 1; umask 027; for my $x (@i) { my ($n, $h) = @$x; sysopen(my $f, $n, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0640) or next; chmod 0640, $f; local $/; my $c = <$h>; print $f $c; close $f or exit 1 } exit 0 } waitpid $pid, 0; if ($?) { print STDERR "titer: titer.conf and rules.conf were not copied from their samples as _titer\n"; exit 1 } } elsif ($p[4] == 0 && !($p[2] & 022)) { for my $x (@i) { my ($n, $h) = @$x; sysopen(my $f, $n, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0600) or next; chown $tu, $tg, $f; chmod 0640, $f; local $/; my $c = <$h>; print $f $c; close $f } print STDERR "titer: $E is root\x27s, not _titer\x27s as the package makes it: titer.conf and rules.conf were copied by root; the directory is _titer\x27s once given to it (chown _titer:_titer $E; chmod 755 $E)\n"; } else { my $o = getpwuid $p[4]; printf STDERR "titer: $E is neither _titer\x27s nor root\x27s own directory (owner %s, mode %04o): titer.conf and rules.conf were not copied from their samples\n", defined $o ? $o : $p[4], $p[2] & 07777; exit 1 }'
 @comment an update (pkg_add -u) hands each titer that runs under an rc.d script of titer over to the new binary
 @comment (/etc/rc.d/titer upgrade: titerctl upgrade through titer-supervise, no connection dropped); last in the
 @comment list, so that every file of the new version is in place first
 @exec-update for s in /etc/rc.d/titer /etc/rc.d/titer_*; do [ -f "$s" ] || continue; [ "$s" = /etc/rc.d/titer ] || { [ -L "$s" ] && [ "$s" -ef /etc/rc.d/titer ]; } || continue; TITER_PKG_UPGRADE=1 /bin/ksh "$s" upgrade || echo "titer: ${s##*/} keeps the binary before this update; rcctl restart ${s##*/} starts the new one" >&2; done; true
+@comment a firewall of an earlier release that diverts to a listener port of 1024 or above (a warning in 1.0.0-63,
+@comment refused since): after the hand-over above, titer system undo --low-port goes over every configuration of
+@comment root's journal and, under the journal's lock, takes back those whose loaded rules divert to such a port that
+@comment no running titer holds (the kernel's file table: this binary, or the replaced one under titer-supervise);
+@comment exit 0 taken back, 3 nothing to do. A running titer keeps its firewall until its next start
+@exec-update %D/sbin/titer system undo --low-port; r=$?; [ $r = 0 ] || [ $r = 3 ] || echo "titer: titer system undo --low-port failed; titer system status lists the firewall loaded" >&2; true
+@extra ${SYSCONFDIR}/titer/

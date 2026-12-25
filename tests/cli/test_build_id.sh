@@ -44,8 +44,9 @@ for pv in "1.0.0-r3|3|1.0.0-3, commit c1" "1.0.0-55|55|1.0.0-55, commit c1" "1.0
           "1.0.0_57|57|1.0.0-57, commit c1" "1.0.0_|0|1.0.0_, commit c1" \
           "2.0.0-5|0|2.0.0-5, commit c1" "1.0.0-55.1|0|1.0.0-55.1, commit c1" \
           "1.0.0p12345|0|1.0.0p12345, commit c1" "1.0.0-0|0|1.0.0-0, commit c1" "1.0.0p|0|1.0.0p, commit c1"; do
-    v=${pv%%|*}
-    check "revision of $v" "$(id "$top" build/test-buildid TITER_BUILD_COMMIT=c1 TITER_BUILD_PACKAGE="$v")" "c1|$v|${pv#*|}"
+    # the bar quoted: an unquoted | in a ${...} pattern is an alternation in OpenBSD's ksh
+    v=${pv%%"|"*}
+    check "revision of $v" "$(id "$top" build/test-buildid TITER_BUILD_COMMIT=c1 TITER_BUILD_PACKAGE="$v")" "c1|$v|${pv#*"|"}"
 done
 rm -rf "$top/build/test-buildid"
 echo "tests/cli/test_build_id.sh: $pass/$((pass + fail)) checks passed"

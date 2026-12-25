@@ -131,6 +131,21 @@ static void cidrs(void)
     cidr_t c;
     uint8_t a4[4], a6[16];
     CHECK(parse_cidr("10.0.0.0/8", &c) && c.family == AF_INET && c.prefix == 8);
+    /* a dotted part with a leading zero is refused on every system (OpenBSD's inet_pton took 010 as decimal 10,
+     * other programs read it as octal 8) */
+    CHECK(!parse_cidr("010.0.0.0/8", &c));
+    CHECK(!parse_cidr("10.0.0.01", &c));
+    CHECK(parse_cidr("10.0.0.0/8", &c) && parse_cidr("0.0.0.0/0", &c) && parse_cidr("100.64.0.0/10", &c));
+    {
+        struct sockaddr_storage ss;
+        socklen_t sl;
+        CHECK(!parse_ip("010.0.0.1", &ss, &sl));
+        CHECK(!parse_ip("1.2.3.04", &ss, &sl));
+        CHECK(!parse_ip("::ffff:010.0.0.1", &ss, &sl));
+        CHECK(parse_ip("10.0.0.1", &ss, &sl) && ss.ss_family == AF_INET);
+        CHECK(parse_ip("::ffff:10.0.0.1", &ss, &sl) && ss.ss_family == AF_INET6);
+        CHECK(ip_pton(AF_INET6, "fe80::10", a6) == 1 && ip_pton(AF_INET, "0.0.0.0", a6) == 1);
+    }
     CHECK(!parse_cidr("10.1.0.0/8", &c));                 /* host bits set */
     CHECK(parse_cidr("10.1.2.3", &c) && c.prefix == 32);
     CHECK(parse_cidr("0.0.0.0/0", &c) && c.prefix == 0);

@@ -21,13 +21,14 @@ The redirect is network address translation (`redirect`): the server sees the ro
 - Linux with nftables (`nft`; every current distribution); the titer machine is the clients' router (their default gateway) for the router part.
 - titer with its service (chapter 2), built with the feature firewall (`titer -V`; every package and the default build have it). Transparent listeners need no capability beyond the unit's; the firewall is loaded by `titer system apply`, which the packaged unit runs as root before titer starts (`ExecStartPre=+`).
 - The router's NAT towards the internet as before (unchanged).
-- On OpenBSD the redirect is a pf `divert-to` rule. With `firewall yes`, `titer system apply` loads it into the pf anchor `titer` (pf.conf calls the anchor with the one line `anchor "titer"`; titer never edits pf.conf); the listener is then on an address of this machine, one of the LAN's (divert-to reaches the socket bound to the address the rule names: a listener on any address or on a loopback address is refused). Without `firewall` the rule is written by hand: docs/INSTALL.md, section "OpenBSD", has the listener and the pf.conf line. The rest of this chapter is about Linux.
+- On OpenBSD the redirect is a pf `divert-to` rule. With `firewall yes`, `titer system apply` loads it into the pf anchor `titer` (pf.conf calls the anchor with the one line `anchor "titer"`; titer never edits pf.conf); the listener is then on an address of this machine, one of the LAN's (divert-to reaches the socket bound to the address the rule names: a listener on any address or on a loopback address is refused). Without `firewall` the rule is written by hand: docs/INSTALL.md, section "OpenBSD", has the listener and the pf.conf line.
+- On FreeBSD the redirect is a pf `rdr-to` rule. With `firewall yes`, `titer system apply` loads it into the pf anchor `titer` (pf.conf calls the anchor with the one line `anchor "titer"`; titer never edits pf.conf); a listener on any address takes the connections that arrive on `firewall_interfaces`, and a listener on a loopback address is refused. Without `firewall` the rule is written by hand: docs/INSTALL.md, section "FreeBSD". The rest of this chapter is about Linux; the blocks marked for OpenBSD and FreeBSD show their forms.
 
 ## Files
 
 titer.conf: a listener for the LAN's redirected connections and one for the machine's own programs, each with a name the rules and the access log use. As root on the router:
 
-```sh lab router
+```sh lab router os=linux
 mkdir -p /etc/titer /var/log/titer
 cat > /etc/titer/rules.conf <<'EOF'
 # The first matching rule decides. Test a rule with:  titer -c /etc/titer/titer.conf --match "host NAME"
@@ -62,6 +63,72 @@ titerctl changes | grep table
 ```
 titer: configuration /etc/titer/titer.conf is valid: 4 listener(s), 3 rule(s) from 1 file(s)
    1. nftables table inet titer (titer /etc/titer/titer.conf, this boot)
+```
+
+On OpenBSD the same proxy for the LAN: pf's divert-to reaches only a socket bound to the address its rule names, so the listener is on the LAN's address, and a transparent listener on a loopback address with `firewall yes` is refused (pf redirects what arrives on an interface, not what this machine sends: the machine's own connections are not taken); rcctl(8) starts the service:
+
+```sh lab router os=openbsd
+mkdir -p /etc/titer /var/log/titer
+cat > /etc/titer/rules.conf <<'EOF'
+host .tiktok.com,.tiktokcdn.com    -> deny
+*                                  -> allow
+EOF
+cat > /etc/titer/titer.conf <<'EOF'
+# transparent proxy for the LAN behind em1 (pf divert-to)
+listen 192.168.1.1:299 transparent name=lan
+firewall yes
+firewall_interfaces em1
+forwarding yes
+rules rules.conf
+default allow
+hello_timeout 5s
+idle_timeout 5m
+max_connections_per_client 512
+admin_socket /var/run/titer/titer.sock
+admin 127.0.0.1:9180
+admin_users none
+access_log /var/log/titer/access.log
+EOF
+titer -t -c /etc/titer/titer.conf | grep valid
+rcctl restart titer
+titerctl changes | grep -o 'pf anchor titer: loaded'
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 2 rule(s) from 1 file(s)
+pf anchor titer: loaded
+```
+
+On FreeBSD the same proxy for the LAN with pf: `firewall yes` loads `rdr-to` rules into the anchor `titer` (pf.conf calls it with `anchor "titer"`), a listener on any address takes the connections of `firewall_interfaces`, and a transparent listener on a loopback address with `firewall yes` is refused (pf redirects what arrives on an interface, not what this machine sends: the machine's own connections are not taken); service(8) starts the service, and the package's configuration is in /usr/local/etc/titer:
+
+```sh lab router os=freebsd
+mkdir -p /usr/local/etc/titer /var/log/titer
+cat > /usr/local/etc/titer/rules.conf <<'EOF'
+host .tiktok.com,.tiktokcdn.com    -> deny
+*                                  -> allow
+EOF
+cat > /usr/local/etc/titer/titer.conf <<'EOF'
+# transparent proxy for the LAN behind em1 (pf rdr-to)
+listen 0.0.0.0:299 transparent name=lan
+firewall yes
+firewall_interfaces em1
+forwarding yes
+rules rules.conf
+default allow
+hello_timeout 5s
+idle_timeout 5m
+max_connections_per_client 512
+admin_socket /var/run/titer/titer.sock
+admin 127.0.0.1:9180
+admin_users none
+access_log /var/log/titer/access.log
+EOF
+titer -t -c /usr/local/etc/titer/titer.conf | grep valid
+service titer restart
+titerctl changes | grep -o 'pf anchor titer: loaded'
+```
+```
+titer: configuration /usr/local/etc/titer/titer.conf is valid: 1 listener(s), 2 rule(s) from 1 file(s)
+pf anchor titer: loaded
 ```
 
 `firewall yes` has the service load the redirects into the nftables table `inet titer` before titer starts and remove them when the service stops (`systemctl stop`, `disable --now`, the removal of the package), so that traffic goes directly again while the service is stopped. A restart keeps them (`systemctl restart`, a crash that systemd answers with a new start, the binary handover of a package upgrade): no connection passes outside titer in the gap, and the LAN's web connections fail until titer is back. The table also has a chain `forward` for the connections that bypass titer: a forwarded TCP connection of `firewall_interfaces` to `firewall_ports` that was not redirected gets a reset, client and server alike, at its next packet (UDP to `firewall_quic_ports` an ICMP port unreachable, with chapter 7's quic listener). Such a connection was opened while the table was missing; nat sees only a connection's first packet, so connection tracking would forward it past titer for its whole life. A redirected connection is delivered to titer and never forwarded, so nothing titer handles is touched, nor the router's own traffic, other ports or other interfaces. The listeners on the LAN's addresses take the connections that arrive on `firewall_interfaces` (nat `prerouting`), those on a loopback address this machine's own programs' (nat `output`), except the connections of the user titer runs as: titer's own connections to the servers must not come back to it. A router that only serves its LAN leaves the loopback listeners out; a desktop that only filters itself has only those and needs no `firewall_interfaces` and no forwarding. Each change is recorded in the journal /var/lib/titer-system/changes.json with what was there before (`titerctl changes`; forwarding is listed as `sysctl net.ipv4.ip_forward 0 -> 1` when titer turned it on, and not at all when it was on already, as on this router); `titerctl undo` and the removal of the package take everything back (chapter 15). titer writes into no other table: a firewall of the machine's own (firewalld, a script) stays as it is. Root loads it only from a titer.conf of root's in a directory of root's, both not writable by others, below directories that are all root's and not writable by others (/ and /etc for /etc/titer): a titer.conf that titer's user owns and that says `firewall yes` stops the start. Root follows no link on the way to titer.conf in a directory others may write, opens nothing but a regular file, and in a directory it may not trust reads only a file of that directory's owner with one name.
@@ -174,7 +241,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://www.example.com/
 
 As an ordinary user of the titer machine itself: HTTPS passes, the refused site and plain HTTP (rule 2 of the local listener) do not:
 
-```sh lab local
+```sh lab local os=linux
 curl -sS -o /dev/null -w '%{http_code}\n' https://www.example.com/
 curl -s -o /dev/null -w '%{http_code}\n' https://www.tiktok.com/ || true
 curl -s -o /dev/null -w '%{http_code}\n' http://www.example.com/
@@ -185,9 +252,20 @@ curl -s -o /dev/null -w '%{http_code}\n' http://www.example.com/
 403
 ```
 
+On OpenBSD and FreeBSD this machine's own connections have no transparent form: pf's divert-to and rdr-to take what arrives on an interface, and titer refuses a loopback listener with `firewall yes` (`titer -t`):
+
+```sh lab router os=openbsd,freebsd
+printf 'listen 127.0.0.1:298 transparent name=local\nfirewall yes\nrules rules.conf\n' > /etc/titer/local.conf
+titer -t -c /etc/titer/local.conf 2>&1 | sed 's|^titer: .*local.conf: ||'
+rm /etc/titer/local.conf
+```
+```
+firewall: the transparent listener local is on a loopback address, for this machine's own connections: pf redirects what arrives on an interface, not what this machine sends (a listener on a LAN address or on any takes the LAN's)
+```
+
 On the router, the lines of each listener (the client's connections on `lan`, the machine's own on `local`):
 
-```sh lab router
+```sh lab router os=linux
 awk '{ print $2, $5, $6, $7, $8 }' /var/log/titer/access.log | sort | uniq -c
 nft list chain inet titer nat_prerouting | grep -c redirect
 ```
@@ -198,6 +276,32 @@ nft list chain inet titer nat_prerouting | grep -c redirect
       1 local www.example.com http rule=2 denied
       1 local www.example.com tls rule=3 ok
       1 local www.tiktok.com tls rule=1 denied
+2
+```
+
+On OpenBSD, the lines of the LAN's listener (uniq(1) pads its counts to four places) and the anchor's two divert-to rules:
+
+```sh lab router os=openbsd
+awk '{ print $2, $5, $6, $7, $8 }' /var/log/titer/access.log | sort | uniq -c
+pfctl -a titer -s rules | grep -c divert-to
+```
+```
+   1 lan www.example.com http rule=2 ok
+   1 lan www.example.com tls rule=2 ok
+   1 lan www.tiktok.com tls rule=1 denied
+2
+```
+
+On FreeBSD, the lines of the LAN's listener (uniq(1) pads its counts to four places) and the anchor's two rdr-to rules (pfctl lists one for each port of the list):
+
+```sh lab router os=freebsd
+awk '{ print $2, $5, $6, $7, $8 }' /var/log/titer/access.log | sort | uniq -c
+pfctl -a titer -s rules | grep -c rdr-to
+```
+```
+   1 lan www.example.com http rule=2 ok
+   1 lan www.example.com tls rule=2 ok
+   1 lan www.tiktok.com tls rule=1 denied
 2
 ```
 
@@ -214,7 +318,9 @@ ERR_SSL_PROTOCOL_ERROR
 
 HTTP/3 passes this setup: Chrome forced onto QUIC for the refused site (as a browser that learned HTTP/3 for it does by itself) loads it over UDP, which no rule sees (the lab's HTTP/3 server answers with the name, its address and port, and the client it sees):
 
-```sh lab client needs=chrome,py:aioquic
+<!-- lab openbsd: Chromium 154 of OpenBSD 8.0 ends every QUIC connection before it sends (its net-log: QUIC_SESSION_POOL_JOB_CONNECT net_error -2, ERR_FAILED), while the aioquic client reaches the same HTTP/3 server from the same client; measured 23 December 2026 -->
+
+```sh lab client needs=chrome,py:aioquic os=linux,freebsd
 google-chrome --headless=new --enable-quic --origin-to-force-quic-on=www.tiktok.com:443 \
     --dump-dom https://www.tiktok.com/ 2> /dev/null | grep -o 'www.tiktok.com [0-9.]* 443 [0-9.]*'
 ```
@@ -224,7 +330,7 @@ www.tiktok.com 10.0.0.12 443 192.168.1.20
 
 Stopping titer removes the redirect (the `ExecStop=` of titer-system.service, which stops with titer: `titer system undo --stop`, run for a stop job alone, also of a titer that failed), and the clients go directly; forwarding stays on, so that they keep their route. Starting it puts the redirect back:
 
-```sh lab router
+```sh lab router os=linux
 systemctl stop titer
 nft list table inet titer > /dev/null 2>&1 || echo 'no titer table: traffic goes directly'
 sysctl -n net.ipv4.ip_forward
@@ -237,9 +343,39 @@ no titer table: traffic goes directly
 2
 ```
 
+On OpenBSD `rcctl stop titer` takes the anchor's rules away (`titer system undo --stop`), and `rcctl start titer` loads them again:
+
+```sh lab router os=openbsd
+rcctl stop titer
+pfctl -a titer -s rules | grep -q divert-to || echo 'no divert-to rule: traffic goes directly'
+sysctl -n net.inet.ip.forwarding
+rcctl start titer
+pfctl -a titer -s rules | grep -c divert-to
+```
+```
+no divert-to rule: traffic goes directly
+1
+2
+```
+
+On FreeBSD `service titer stop` takes the anchor's rules away (`titer system undo --stop`), and `service titer start` loads them again:
+
+```sh lab router os=freebsd
+service titer stop
+pfctl -a titer -s rules | grep -q rdr-to || echo 'no rdr-to rule: traffic goes directly'
+sysctl -n net.inet.ip.forwarding
+service titer start
+pfctl -a titer -s rules | grep -c rdr-to
+```
+```
+no rdr-to rule: traffic goes directly
+1
+2
+```
+
 A restart keeps the table; its chain `forward` holds the guard of both families, for the clients' packets arriving on eth1 and the servers' replies leaving on it, after a first rule that lets every connection sent elsewhere by DNAT (a port forward of the router's own firewall) leave the chain:
 
-```sh lab router
+```sh lab router os=linux
 systemctl restart titer
 nft list chain inet titer forward | grep -o 'ct status dnat accept'
 nft list chain inet titer forward | grep -c 'reject with tcp reset'
@@ -249,18 +385,60 @@ ct status dnat accept
 2
 ```
 
+On OpenBSD a restart keeps the anchor; its guard answers with a reset what reaches the redirected ports on em1 without the divert-to (a connection opened while the anchor was empty), in both directions:
+
+```sh lab router os=openbsd
+rcctl restart titer
+pfctl -a titer -s rules | grep -c '^block return in quick on em1 inet proto tcp'
+pfctl -a titer -s rules | grep -c '^block return out quick on em1 inet proto tcp'
+```
+```
+2
+2
+```
+
+On FreeBSD a restart keeps the anchor; its guard answers with a reset what reaches the redirected ports on em1 without the rdr-to (a connection opened while the anchor was empty), in both directions:
+
+```sh lab router os=freebsd
+service titer restart
+pfctl -a titer -s rules | grep -c '^block return in quick on em1 inet proto tcp'
+pfctl -a titer -s rules | grep -c '^block return out quick on em1 inet proto tcp'
+```
+```
+2
+2
+```
+
 Each apply that loads the table (the start, a reload, a change that widens the guard) also takes the connections the guard rejects out of connection tracking (ctnetlink): a flowtable (OpenWrt's `flow_offloading`, any `flow add @ft` rule) switches an offloaded connection past the forward chain, so the guard alone would never see it. Only forwarded connections to the redirected ports whose client the router reaches through `firewall_interfaces` (a route lookup, so a client behind another router counts too) are deleted, none of DNAT, none of the router's own and none that titer holds a socket for (TPROXY); `titer system apply` prints how many, and warns of any that stay. On a kernel without the socket lookup of UDP (`CONFIG_INET_UDP_DIAG` not set, as in some distributions) or of TCP, no entry of that protocol is recognised as titer's own, and each one the guard covers is deleted: it is only tracked anew.
 
 The iptables form of the redirects, for a machine whose firewall is iptables, with `firewall no` in place of the nftables table: a client's HTTPS and the machine's own reach titer as before (the counters of the two rules count one packet each):
 
-```sh lab router
+```sh lab router os=linux
 sed -i 's/^firewall yes$/firewall no/' /etc/titer/titer.conf
 systemctl restart titer
 iptables -t nat -A PREROUTING -i eth1 -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 299
 iptables -t nat -A OUTPUT ! -o lo -p tcp -m owner ! --uid-owner titer -m multiport --dports 80,443 -j REDIRECT --to-ports 298
 ```
 
-```sh lab local
+On OpenBSD the same by hand, with `firewall no`: one divert-to rule in an anchor that pf.conf calls (here the anchor titer, which titer leaves alone with `firewall no`):
+
+```sh lab router os=openbsd
+sed -i 's/^firewall yes$/firewall no/' /etc/titer/titer.conf
+rcctl restart titer
+echo 'pass in quick on em1 inet proto tcp to port { 80 443 } divert-to 192.168.1.1 port 299' | pfctl -a titer -f -
+```
+
+On FreeBSD the same by hand, with `firewall no`: one rdr-to rule in the anchor titer, which pf.conf calls and which titer leaves alone with `firewall no`:
+
+```sh lab router os=freebsd
+sed -i '' 's/^firewall yes$/firewall no/' /usr/local/etc/titer/titer.conf
+service titer restart
+echo 'pass in quick on em1 inet proto tcp to port { 80 443 } rdr-to 192.168.1.1 port 299' | pfctl -a titer -f -
+```
+
+<!-- lab openbsd: this machine's own connections are not redirected there (titer refuses a loopback transparent listener with firewall yes, above) -->
+
+```sh lab local os=linux
 curl -sS -o /dev/null -w 'this machine: %{http_code}\n' https://www.example.com/
 ```
 ```
@@ -274,7 +452,7 @@ curl -sS -o /dev/null -w 'a client: %{http_code}\n' https://www.example.com/
 a client: 200
 ```
 
-```sh lab router
+```sh lab router os=linux
 iptables -t nat -L -v -n | awk '$3 == "REDIRECT" { print $1, $NF }'
 iptables -t nat -F
 sed -i 's/^firewall no$/firewall yes/' /etc/titer/titer.conf
@@ -283,6 +461,30 @@ systemctl restart titer
 ```
 1 299
 1 298
+```
+
+On OpenBSD, the rule loaded (pf makes one rule of each port of the list), then the anchor emptied and `firewall yes` back:
+
+```sh lab router os=openbsd
+pfctl -a titer -s rules | grep -c 'divert-to 192.168.1.1 port 299'
+pfctl -a titer -F rules 2> /dev/null
+sed -i 's/^firewall no$/firewall yes/' /etc/titer/titer.conf
+rcctl restart titer
+```
+```
+2
+```
+
+On FreeBSD, the rule loaded (pfctl lists one rule for each port of the list), then the anchor emptied and `firewall yes` back:
+
+```sh lab router os=freebsd
+pfctl -a titer -s rules | grep -c 'rdr-to 192.168.1.1 port 299'
+pfctl -a titer -F rules 2> /dev/null
+sed -i '' 's/^firewall no$/firewall yes/' /usr/local/etc/titer/titer.conf
+service titer restart
+```
+```
+2
 ```
 
 ## Logs and Grafana
@@ -296,12 +498,34 @@ curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.1:299/ || true
 502
 ```
 
-```sh lab router
+```sh lab router os=linux
 grep ' loop ' /var/log/titer/access.log | awk '{ print $2, $4, $5, $6, $7, $8 }'
 journalctl -u titer | grep -o 'refusing a connection to [0-9.:]*: that is titer itself, it would loop' | sort -u
 ```
 ```
 lan 192.168.1.1:299 192.168.1.1 http rule=3 loop
+refusing a connection to 192.168.1.1:299: that is titer itself, it would loop
+```
+
+On OpenBSD the rule that held is rule 2 (its rules have no line for this machine's own connections), and titer's messages are in syslog (the rc.d script sends titer's standard error there, daemon.err):
+
+```sh lab router os=openbsd
+grep ' loop ' /var/log/titer/access.log | awk '{ print $2, $4, $5, $6, $7, $8 }'
+grep -o 'refusing a connection to [0-9.:]*: that is titer itself, it would loop' /var/log/daemon | sort -u
+```
+```
+lan 192.168.1.1:299 192.168.1.1 http rule=2 loop
+refusing a connection to 192.168.1.1:299: that is titer itself, it would loop
+```
+
+On FreeBSD the rule that held is rule 2 as well, and titer's messages are in syslog (the rc.d script sends titer's standard error there, daemon.err, to /var/log/messages):
+
+```sh lab router os=freebsd
+grep ' loop ' /var/log/titer/access.log | awk '{ print $2, $4, $5, $6, $7, $8 }'
+grep -o 'refusing a connection to [0-9.:]*: that is titer itself, it would loop' /var/log/messages | sort -u
+```
+```
+lan 192.168.1.1:299 192.168.1.1 http rule=2 loop
 refusing a connection to 192.168.1.1:299: that is titer itself, it would loop
 ```
 
@@ -323,7 +547,7 @@ A rising `rate(titer_connections_refused_total{reason="loop"}[5m]) > 0` after a 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `titer -t` or the start log: `warning: listener lan (transparent 0.0.0.0:8443): the firewall sends connections to port 8443, which any local user may bind while titer is not running` | a listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above: while titer is down (stopped by hand, crashed, a start that failed with the rules loaded) any local user can bind that port and receive the LAN's redirected connections | a port below 1024 for the listener (`listen 0.0.0.0:299 transparent`, `listen 0.0.0.0:299 quic`), then `systemctl restart titer` (the apply before the start loads the redirect to the new port); deprecated in 1.0.0-63, refused from the next release |
+| `titer -t` or the start refuses: `listener lan (transparent 0.0.0.0:8443): the firewall sends connections to port 8443, which any local user may bind while titer is not running and so receive them: a port below 1024 is needed (such as tcp 299)` | a listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above: while titer is down (stopped by hand, crashed, a start that failed with the rules loaded) any local user can bind that port and receive the LAN's redirected connections | a port below 1024 for the listener (`listen 0.0.0.0:299 transparent`, `listen 0.0.0.0:299 quic`), then `systemctl restart titer` (the apply before the start loads the redirect to the new port); a warning in 1.0.0-63, refused since |
 | the clients get no answer at all | the router does not forward, or `firewall_interfaces` is not the clients' interface | `forwarding yes`; `sysctl net.ipv4.ip_forward` (1); `ip -br addr`; `titerctl changes` |
 | sites load, but nothing in the access log | the redirect is not loaded: `firewall yes` missing, a titer started without its service, or a titer built without the feature firewall | `titerctl changes`; `nft list table inet titer`; `titer -V`; titer's log warns `firewall yes, but titer system apply has not loaded the table inet titer` |
 | the service does not start: `titer system apply` failed | nft is missing, or a policy rule or route of another program is in the way (chapter 7) | `journalctl -u titer`; `titer system show -c /etc/titer/titer.conf` |

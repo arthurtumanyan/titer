@@ -221,7 +221,7 @@ hello from 10.0.0.12
 
 With Firefox, a profile of its own whose `user.js` holds the settings of the dialog (`network.proxy.type` 2 is "Automatic proxy configuration URL", 1 "Manual proxy configuration"); `--screenshot` loads the page and ends:
 
-```sh lab client needs=firefox
+```sh lab client needs=firefox os=linux
 p=$(mktemp -d)
 cat > "$p/user.js" <<'EOF'
 user_pref("network.proxy.type", 2);
@@ -241,6 +241,30 @@ ls "$p/page.png" "$q/page.png" | wc -l
 ```
 ```
 2
+```
+
+On OpenBSD, wc(1) pads its count to eight places:
+
+```sh lab client needs=firefox os=openbsd
+p=$(mktemp -d)
+cat > "$p/user.js" <<'EOF'
+user_pref("network.proxy.type", 2);
+user_pref("network.proxy.autoconfig_url", "http://192.168.1.1:8081/proxy.pac");
+EOF
+firefox --headless --profile "$p" --screenshot "$p/page.png" https://www.example.com/ > /dev/null 2>&1
+q=$(mktemp -d)
+cat > "$q/user.js" <<'EOF'
+user_pref("network.proxy.type", 1);
+user_pref("network.proxy.http", "192.168.1.1");
+user_pref("network.proxy.http_port", 3910);
+user_pref("network.proxy.ssl", "192.168.1.1");
+user_pref("network.proxy.ssl_port", 3910);
+EOF
+firefox --headless --profile "$q" --screenshot "$q/page.png" https://www.example.com/ > /dev/null 2>&1
+ls "$p/page.png" "$q/page.png" | wc -l
+```
+```
+       2
 ```
 
 On the titer machine, the browsers' tunnels in the access log (Firefox also opens connections of its own to Mozilla's services, which the lab cannot resolve):
@@ -301,9 +325,21 @@ curl -sS -o /dev/null -w '%{http_connect} %{http_code}\n' -x http://bob:ieb6Shoo
 
 The 407 carries a page: a browser shows it when its login dialog is cancelled, other programs get one line of text. The page names the host asked for, the client, the time and the connection's number, never the login; `auth_page FILE` replaces it with a template (the placeholders of `error_page`, chapter 11), examples/pages/auth.html is one to start from:
 
-```sh lab client
+```sh lab client os=linux,freebsd
 curl -s -x http://192.168.1.1:3910 http://www.example.com/
 curl -s -H 'Accept: text/html' -x http://192.168.1.1:3910 http://www.example.com/ | grep -o '<h1>[^<]*</h1>\|<code>[^<]*</code>'
+```
+```
+Proxy Authentication Required: This proxy needs a user name and password (Proxy-Authorization: Basic).
+<h1>Sign-in required</h1>
+<code>www.example.com</code>
+```
+
+On OpenBSD, grep(1) takes the two patterns as two -e options (its basic expressions have no `\|`):
+
+```sh lab client os=openbsd
+curl -s -x http://192.168.1.1:3910 http://www.example.com/
+curl -s -H 'Accept: text/html' -x http://192.168.1.1:3910 http://www.example.com/ | grep -o -e '<h1>[^<]*</h1>' -e '<code>[^<]*</code>'
 ```
 ```
 Proxy Authentication Required: This proxy needs a user name and password (Proxy-Authorization: Basic).
@@ -315,13 +351,25 @@ Proxy Authentication Required: This proxy needs a user name and password (Proxy-
 
 With logins, each access-log line names its login (`user=`), a wrong login never:
 
-```sh lab router
+```sh lab router os=linux
 grep -o 'www.example.com tls rule=5 [a-z-]* .*user=[a-z]*' /var/log/titer/access.log | awk '{ print $4, $NF }' | sort | uniq -c
 grep -c 'auth-required' /var/log/titer/access.log
 ```
 ```
       1 ok user=alice
       1 ok user=bob
+4
+```
+
+On OpenBSD and FreeBSD, uniq(1) pads its counts to four places:
+
+```sh lab router os=openbsd,freebsd
+grep -o 'www.example.com tls rule=5 [a-z-]* .*user=[a-z]*' /var/log/titer/access.log | awk '{ print $4, $NF }' | sort | uniq -c
+grep -c 'auth-required' /var/log/titer/access.log
+```
+```
+   1 ok user=alice
+   1 ok user=bob
 4
 ```
 

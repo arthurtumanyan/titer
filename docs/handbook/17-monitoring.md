@@ -124,7 +124,7 @@ make monitoring-down
 
 The files parse, and where Docker has the image, promtool accepts the scrape configuration with its rules:
 
-```sh doctest
+```sh doctest needs=python-yaml
 cd packaging/monitoring
 python3 -c 'import json, sys, yaml
 for f in sys.argv[1:]:
@@ -154,7 +154,7 @@ titer-monitoring status
 
 packaging/test-installed-monitoring.sh runs these lines in containers of Fedora, Rocky Linux 9, AlmaLinux 10, Debian 12 and 13, Ubuntu 24.04 and 26.04 (systemd) and Alpine (OpenRC) and checks the target up, the alert rules loaded and the dashboard served by Grafana. The package's files parse, and where Docker has the image, promtool accepts its scrape configuration with the rules at the paths the package installs them to:
 
-```sh doctest
+```sh doctest needs=python-yaml
 cd packaging/monitoring
 python3 -c 'import sys, yaml
 for f in sys.argv[1:]:
@@ -360,7 +360,7 @@ titer_connection_duration_seconds_count 3
 
 `admin`, `admin_users`, `events`, `events_format`, `account_redis`, `account_interval` and `client_address` are removed from titer.conf; a reload applies the login file and the access log, a restart the endpoint, the events and the accounting settings. Then the secrets and the fleet's totals go:
 
-```sh lab router needs=redis
+```sh lab router needs=redis os=linux
 rm -f /etc/titer/admin.users /etc/titer/client.key
 redis-cli -h 10.0.0.5 --scan --pattern 'titer:acct:*' | xargs -r redis-cli -h 10.0.0.5 DEL > /dev/null
 ls /etc/titer/admin.users /etc/titer/client.key 2>&1 | grep -c 'No such file'
@@ -369,6 +369,19 @@ redis-cli -h 10.0.0.5 --scan --pattern 'titer:acct:*' | wc -l
 ```
 2
 0
+```
+
+On OpenBSD and FreeBSD, wc(1) pads its count to eight places:
+
+```sh lab router needs=redis os=openbsd,freebsd
+rm -f /etc/titer/admin.users /etc/titer/client.key
+redis-cli -h 10.0.0.5 --scan --pattern 'titer:acct:*' | xargs -r redis-cli -h 10.0.0.5 DEL > /dev/null
+ls /etc/titer/admin.users /etc/titer/client.key 2>&1 | grep -c 'No such file'
+redis-cli -h 10.0.0.5 --scan --pattern 'titer:acct:*' | wc -l
+```
+```
+2
+       0
 ```
 
 (With the key gone, the hashes already written in logs can no longer be linked to addresses.) `titer-monitoring disable` stops the services of the package `titer-monitoring` and leaves them out of the boot; its purge (`apt purge titer-monitoring`) removes its passwords and data; the removal takes the login `prometheus` out of `admin_users` when `enable` added it, a login written by hand leaves when its line is deleted there (a reload applies it). `make monitoring-down` stops the packaged stack; its data stays in ~/.local/share/titer-monitoring, and the generated passwords in packaging/monitoring/titer.password and packaging/monitoring/.env, until removed.

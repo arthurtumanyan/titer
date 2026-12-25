@@ -56,6 +56,8 @@ bool cidr_contains(const cidr_t *c, int family, const uint8_t *addr);
 bool parse_sockaddr(const char *s, struct sockaddr_storage *ss, socklen_t *len);
 
 /* Plain IP address without port. */
+/* inet_pton(3) that refuses a dotted part with a leading zero on every system (OpenBSD takes it as decimal) */
+int ip_pton(int af, const char *s, void *dst);
 bool parse_ip(const char *s, struct sockaddr_storage *ss, socklen_t *len);
 
 /* Address as 16 bytes: IPv6 as is, IPv4 as IPv4-mapped IPv6 (::ffff:a.b.c.d). */

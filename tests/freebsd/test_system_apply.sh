@@ -8,7 +8,7 @@
 # vnet of the process that opens it
 set -u
 T=${1:-./titer}; case $T in /*) ;; *) T=$PWD/$T;; esac
-D=/var/run/titer-sysapply; rm -rf $D; mkdir -p $D; chmod 755 $D     # root's, as titer system apply wants a titer.conf
+D=/var/run/titer-sysapply; rm -rf $D $D-system; mkdir -p $D; chmod 755 $D     # root's, as titer system apply wants a titer.conf
 E0= E1= E2=
 kldstat -q -m pflog && PFLOG=kept || PFLOG=loaded     # the test unloads only what it loaded
 kldstat -q -m ipfw && IPFW=kept || IPFW=loaded
@@ -21,7 +21,7 @@ cleanup() {
     jail -r c r s 2>/dev/null
     [ $PFLOG = loaded ] && kldunload pflog 2>/dev/null
     [ $IPFW = loaded ] && kldunload ipfw 2>/dev/null
-    rm -rf $D
+    rm -rf $D $D-system
 }
 trap cleanup EXIT
 kldload -n pf if_epair
@@ -38,7 +38,7 @@ jexec s sh -c 'while :; do printf "HTTP/1.0 200 OK\r\nContent-Length: 13\r\n\r\n
 jexec s sh -c 'while :; do nc -l 10.99.2.2 443 >/dev/null; done' >/dev/null 2>&1 &
 
 cat > $D/titer.conf <<C
-listen 0.0.0.0:18080 transparent name=lan
+listen 0.0.0.0:299 transparent name=lan
 firewall yes
 firewall_interfaces $E0
 firewall_ports 80 443
@@ -60,7 +60,7 @@ rules() { jexec r pfctl -a titer -sr 2>/dev/null; }
 get() { jexec c fetch -q -T 3 -o - http://10.99.2.2/index.html 2>/dev/null; }
 
 out=$($T system show -c $D/titer.conf 2>&1)
-ck "show prints the anchor's rules as pfctl input" "$(printf '%s' "$out" | grep -q "^pfctl -a titer -f -" && printf '%s' "$out" | grep -q "rdr-to 127.0.0.1 port 18080" && echo 1)"
+ck "show prints the anchor's rules as pfctl input" "$(printf '%s' "$out" | grep -q "^pfctl -a titer -f -" && printf '%s' "$out" | grep -q "rdr-to 127.0.0.1 port 299" && echo 1)"
 
 out=$(apply 2>&1); rc=$?
 ck "pf disabled: the apply refuses and says how to enable pf" "$([ $rc != 0 ] && printf '%s' "$out" | grep -q "pf is not enabled" && echo 1)"
@@ -77,7 +77,7 @@ sleep 1
 ck "a connection to a redirected port forwarded before the apply" "$(jexec r pfctl -ss | grep -q '10.99.2.2:443 <- 10.99.1.2' && echo 1)"
 out=$(apply 2>&1); rc=$?
 echo "$out" | sed 's/^/     /'
-ck "the apply loads the anchor (rdr-to titer's port on $E0)" "$([ $rc = 0 ] && rules | grep -q "pass in quick on $E0 inet proto tcp from any to ! <titer_local> port = http .*rdr-to 127.0.0.1 port 18080" && echo 1)"
+ck "the apply loads the anchor (rdr-to titer's port on $E0)" "$([ $rc = 0 ] && rules | grep -q "pass in quick on $E0 inet proto tcp from any to ! <titer_local> port = http .*rdr-to 127.0.0.1 port 299" && echo 1)"
 ck "the apply sets net.inet.ip.forwarding" "$([ "$(fwd)" = 1 ] && echo 1)"
 ck "the connection from before the apply is ended (its state)" "$(printf '%s' "$out" | grep -q "[1-9][0-9]* forwarded connection(s) of the redirected ports ended" && ! jexec r pfctl -ss | grep -q '10.99.2.2:443 <- 10.99.1.2' && echo 1)"
 ck "the journal names the pf anchor and the sysctl" "$(grep -q '"pf-anchor"' $D/changes.json && grep -q '"net.inet.ip.forwarding"' $D/changes.json && echo 1)"
@@ -178,7 +178,7 @@ ck "the journal is empty after the undo" "$([ -z "$(jexec r $J $T system status 
 [ $IPFW = loaded ] && { kenv -q net.inet.ip.fw.default_to_accept=1; kldload ipfw; }
 jexec r sysctl -q net.inet.ip.forwarding=1 >/dev/null     # routed again (the undo above set it back to 0)
 cat > $D/keep.conf <<C
-listen 0.0.0.0:18443 tproxy name=lan keep_client_ip
+listen 0.0.0.0:299 tproxy name=lan keep_client_ip
 firewall yes
 firewall_interfaces $E0
 firewall_ports 8000
@@ -213,7 +213,7 @@ jexec r ipfw -q delete 55
 jexec r ipfw -q add 20000 set 30 count ip from any to any     # the system's own rule in set 30, outside 50-59
 out=$(kapply 2>&1); rc=$?
 echo "$out" | sed 's/^/     /'
-ck "the apply loads titer's ipfw rules (set 30) beside the anchor" "$([ $rc = 0 ] && ipfwr | grep -q '^00058 set 30 fwd 127.0.0.1,1023 ip4 from any to any in' && [ "$(ipfwr | grep -vc ' set 30 ')" = 0 ] && rules | grep -q 'rdr-to 127.0.0.1 port 18443' && echo 1)"
+ck "the apply loads titer's ipfw rules (set 30) beside the anchor" "$([ $rc = 0 ] && ipfwr | grep -q '^00058 set 30 fwd 127.0.0.1,1023 ip4 from any to any in' && [ "$(ipfwr | grep -vc ' set 30 ')" = 0 ] && rules | grep -q 'rdr-to 127.0.0.1 port 299' && echo 1)"
 ck "the journal names the ipfw rules" "$(grep -q '"ipfw-rules"' $D/changes.json && echo 1)"
 jexec r $J $T -c $D/keep.conf 2>$D/run/error3.log & sleep 2
 wait_for "jexec c nc -z -w 1 10.99.2.2 8000 2>/dev/null" 5 >/dev/null
@@ -236,6 +236,30 @@ ck "the system's own rule 20000 of set 30 stays through apply and undo" "$(jexec
 jexec r ipfw -q delete 20000
 got=$(jexec c fetch -q -T 5 -o - http://10.99.2.2:8000/ 2>/dev/null)
 ck "after the undo the client goes to the server directly" "$([ "$got" = 10.99.1.2 ] && echo 1)"
+# the journal's lock is a regular file of root's with one link: another name of it, put where only
+# root may write, is refused before anything is changed; the journal's directory is made with mode 0711 whatever the
+# umask: the unit's umask would leave 0710, which titer's user cannot enter
+JD=$D/jd
+jj() { jexec r env TITER_JOURNAL=$JD/changes.json "$T" system "$@"; }
+mkdir -p $JD; chmod 755 $JD; : > $D/lock2; ln $D/lock2 $JD/changes.json.lock
+out=$(jj apply -c $D/titer.conf 2>&1); rc=$?
+ck "a lock with two names: apply refused, nothing applied, no journal" "$([ $rc != 0 ] && printf '%s' "$out" | grep -q "changes.json.lock: not a regular file of root's with one link" && [ -z "$(rules)" ] && [ ! -e $JD/changes.json ] && echo 1)"
+out=$(jj undo 2>&1); rc=$?
+ck "... undo refused too" "$([ $rc != 0 ] && printf '%s' "$out" | grep -q "not a regular file of root's with one link" && echo 1)"
+rm -f $JD/changes.json.lock $D/lock2
+jj apply -c $D/titer.conf >/dev/null 2>&1; rc=$?
+ck "the lock made again, one link (root's, a regular file): apply goes on, the anchor loaded" "$([ $rc = 0 ] && [ -n "$(rules)" ] && [ "$(stat -f '%u %l' $JD/changes.json.lock)" = '0 1' ] && echo 1)"
+jj undo --stop -c $D/titer.conf >/dev/null 2>&1; rm -rf $JD
+ck "... taken back (the anchor empty)" "$([ -z "$(rules)" ] && echo 1)"
+(umask 027; jj apply -c $D/titer.conf >/dev/null 2>&1)
+ck "umask 027, first apply: the journal's directory made 0 711, the journal 0644" "$([ "$(stat -f '%u %Lp' $JD)" = '0 711' ] && [ "$(stat -f '%Lp' $JD/changes.json)" = 644 ] && echo 1)"
+jj undo --stop -c $D/titer.conf >/dev/null 2>&1; rm -rf $JD
+(umask 027; jj undo >/dev/null 2>&1)
+ck "umask 027, undo before any apply (the lock makes the directory): 0 711" "$([ "$(stat -f '%u %Lp' $JD)" = '0 711' ] && echo 1)"
+(umask 027; jj apply -c $D/titer.conf >/dev/null 2>&1)
+ck "... and 0 711 after the apply that follows" "$([ "$(stat -f '%u %Lp' $JD)" = '0 711' ] && [ -n "$(rules)" ] && echo 1)"
+jj undo --stop -c $D/titer.conf >/dev/null 2>&1; rm -rf $JD
+ck "... taken back, the anchor empty" "$([ -z "$(rules)" ] && echo 1)"
 # a journal in a directory the service user may write (it could take root's journal away or swap it): refused
 mkdir -p $D/run/sys; chown titer $D/run/sys
 out=$(jexec r env TITER_JOURNAL=$D/run/sys/changes.json $T system status 2>&1)

@@ -1,5 +1,6 @@
 .\" SPDX-License-Identifier: AGPL-3.0-only
 .\" Copyright (c) 2026 Arthur Tumanyan
+.ds AD l
 .TH TITER.CONF 5 2026-11-05 "titer 1.0.0" "File Formats"
 .SH NAME
 titer.conf \- titer configuration and rule files
@@ -1875,9 +1876,12 @@ such connections, so that a flowtable (flow offload) cannot keep switching them 
 (and Restart= after a crash) keeps the table, its stop takes it back, also of a unit that failed (titer(8),
 SYSTEM CHANGES); while titer is down the redirected connections fail.
 .B titer \-t
-and the start log warn about a transparent, tproxy or quic listener on a port of 1024 or above (the same on Linux,
-FreeBSD and OpenBSD): the rules stay while titer is down (a crash, a start that failed), and any local user may then
-bind such a port and receive the redirected connections. A port below 1024 is bound only by root and by a service
+and the start refuse a transparent, tproxy or quic listener on a port of 1024 or above, naming the listener and a
+port below 1024 to use (the same on Linux, FreeBSD and OpenBSD; a warning in 1.0.0-63): the rules stay while titer is
+down (a crash, a start that failed), and any local user could then bind such a port and receive the redirected
+connections. Proxy, socks and the other listeners, and every listener without
+.BR "firewall yes" ,
+keep any port. A port below 1024 is bound only by root and by a service
 with
 .B CAP_NET_BIND_SERVICE
 (the packaged systemd units and the OpenRC script give it; OpenWrt's procd starts titer as root, as do
@@ -1904,8 +1908,7 @@ The examples use
 .B 299
 (TCP for transparent and tproxy, UDP for quic; IANA unassigned) and
 .B 298
-for a second transparent listener on a loopback address. Such a port is deprecated in 1.0.0-63 and refused from
-the next release.
+for a second transparent listener on a loopback address.
 On FreeBSD the firewall is the pf anchor
 .B titer
 in place of the table (titer(8), SYSTEM CHANGES): the rules redirect with
@@ -2187,6 +2190,13 @@ Build feature firewall: the packet mark of TPROXY, 1 to 0xffffffff, decimal or 0
 A mark the machine uses otherwise (a
 .B mark
 rule of titer's own included) is to be avoided: such packets are delivered locally.
+On FreeBSD and OpenBSD no packet mark takes part: pf delivers to the listener itself (rdr-to on FreeBSD,
+divert-to on OpenBSD). The capture rules of tproxy and quic listeners carry the pf
+.B tag
+.BI titer_mark_0x MARK
+(the mark in hexadecimal, default titer_mark_0x7469), by which they are told apart in
+.BR "pfctl -sr" ;
+the packets end at titer's socket and the later ones match their state, so no later rule sees the tag.
 .TP
 .BI firewall_table " TABLE"
 Build feature firewall: the policy routing table of TPROXY, 1 to 4294967295 other than 253, 254 and 255 (default
@@ -2198,6 +2208,11 @@ Build feature firewall: the policy routing table of TPROXY, 1 to 4294967295 othe
 of another program, makes
 .B titer system apply
 fail (it takes nothing over).
+On FreeBSD and OpenBSD the table is read and not used: pf delivers to the listener without one, and a pf
+.B rtable
+on the capture rules would route into that table the replies of the taken connections (FreeBSD: the syncache
+answers through that FIB; FIBs are 0 to net.fibs \- 1, so the default names none) or the kernel's refusals while
+titer is not running (OpenBSD: TCP resets, ICMP port unreachable), where they do not reach the clients.
 .TP
 .BR forwarding " no|ipv4|ipv6|yes"
 Build feature firewall: IP forwarding for the clients of a router, set by
@@ -2247,6 +2262,14 @@ bytes per second, or with
 .B gbit
 (powers of 1000, in bits). Examples:
 .BR 800kbit ", " 10mbit ", " 2MB .
+.TP
+.I ADDRESS
+an IPv4 address in four dotted decimal parts, or an IPv6 address. A part with a leading zero
+.RB ( 010.0.0.1 ,
+also inside an IPv6 address such as
+.BR ::ffff:010.0.0.1 )
+is refused on every system, as other programs read such a part as octal (010 is 8) and the same text would name
+another address.
 .SH RELOADING
 SIGHUP and
 .B titerctl reload

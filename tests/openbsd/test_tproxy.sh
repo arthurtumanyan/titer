@@ -94,7 +94,7 @@ get6() { route -T61 exec curl -s -m 3 'http://[fd96:2::2]/' 2>/dev/null; }
 apply() { $J "$T" system apply -c $D/titer.conf; }
 start() {
 	$J "$T" -c $D/titer.conf 2>>$D/error.log &
-	wait_for "[ -s $R/titer.pid ] && fstat -p \$(cat $R/titer.pid) 2>/dev/null | grep -q ':$1'" 5
+	wait_for "[ -s $R/titer.pid ] && fstat -p \$(cat $R/titer.pid) 2>/dev/null | grep -qE ':$1( |\$)'" 5
 }
 wait_for 'route -T61 exec nc -z -w 1 10.96.2.2 80 2>/dev/null' 10 ||
 	{ echo "test_tproxy.sh: the server does not answer"; exit 2; }
@@ -102,8 +102,8 @@ pfctl -q -f $D/pf.main1 || { echo "test_tproxy.sh: the main ruleset with anchor 
 
 # 1. transparent, one listener per family: the server sees the router's address of its link
 cat > $D/titer.conf <<C
-listen 10.96.1.1:18080 transparent name=t4
-listen [fd96:1::1]:18080 transparent name=t6
+listen 10.96.1.1:299 transparent name=t4
+listen [fd96:1::1]:299 transparent name=t6
 firewall yes
 firewall_interfaces pair61
 firewall_ports 80
@@ -118,8 +118,10 @@ chown _titer $D/run
 out=$(apply 2>&1); rc=$?
 echo "$out" | sed 's/^/     /'
 ck "transparent: the anchor holds a divert-to rule per family" \
-	"$([ $rc = 0 ] && rules | grep -q 'pass in quick on pair61 inet proto tcp .* port = 80 .*divert-to 10.96.1.1 port 18080' && rules | grep -q 'pass in quick on pair61 inet6 proto tcp .* port = 80 .*divert-to fd96:1::1 port 18080' && echo 1)"
-start 18080
+	"$([ $rc = 0 ] && rules | grep -q 'pass in quick on pair61 inet proto tcp .* port = 80 .*divert-to 10.96.1.1 port 299' && rules | grep -q 'pass in quick on pair61 inet6 proto tcp .* port = 80 .*divert-to fd96:1::1 port 299' && echo 1)"
+ck "transparent: its packets carry no firewall_mark tag (as on Linux, where only tproxy and quic mark)" \
+	"$([ $rc = 0 ] && ! rules | grep -q titer_mark_ && echo 1)"
+start 299
 got=$(get4)
 ck "transparent IPv4: the request reaches the server through titer ($got)" "$([ "$got" = "hello-from-s 10.96.2.1" ] && echo 1)"
 got=$(get6)
@@ -144,8 +146,10 @@ R=$D/run0
 out=$(apply 2>&1); rc=$?
 echo "$out" | sed 's/^/     /'
 ck "tproxy keep_client_ip: divert-to per family and divert-reply for root's connections per family" \
-	"$([ $rc = 0 ] && rules | grep -q 'inet proto tcp .* port = 80 .*divert-to 10.96.1.1 port 18080' && rules | grep -q 'inet6 proto tcp .* port = 80 .*divert-to fd96:1::1 port 18080' && rules | grep -q 'pass out quick inet proto tcp from ! <titer_local> to any user = 0 .*divert-reply' && rules | grep -q 'pass out quick inet6 proto tcp from ! <titer_local> to any user = 0 .*divert-reply' && echo 1)"
-start 18080
+	"$([ $rc = 0 ] && rules | grep -q 'inet proto tcp .* port = 80 .*divert-to 10.96.1.1 port 299' && rules | grep -q 'inet6 proto tcp .* port = 80 .*divert-to fd96:1::1 port 299' && rules | grep -q 'pass out quick inet proto tcp from ! <titer_local> to any user = 0 .*divert-reply' && rules | grep -q 'pass out quick inet6 proto tcp from ! <titer_local> to any user = 0 .*divert-reply' && echo 1)"
+ck "tproxy: firewall_mark as the pf tag titer_mark_0x7469 on the divert-to rule of each family, no rtable" \
+	"$(rules | grep -q 'inet proto tcp .* tag titer_mark_0x7469 .*divert-to 10.96.1.1 port 299' && rules | grep -q 'inet6 proto tcp .* tag titer_mark_0x7469 .*divert-to fd96:1::1 port 299' && ! rules | grep -q ' rtable ' && echo 1)"
+start 299
 got=$(get4)
 ck "tproxy keep_client_ip IPv4: the server sees the client's address ($got)" "$([ "$got" = "hello-from-s 10.96.1.2" ] && echo 1)"
 got=$(get6)
@@ -155,11 +159,14 @@ ck "tproxy: the access log names both destinations" \
 	"$(grep -q ' 10.96.1.2:[0-9]* 10.96.2.2:80 .* ok ' $R/access.log && grep -q ' \[fd96:1::2\]:[0-9]* \[fd96:2::2\]:80 .* ok ' $R/access.log && echo 1)"
 stop_titer
 
-# 3. tproxy without keep_client_ip as root: no divert-reply rule, the server sees the router
-sed 's/ keep_client_ip//' $D/kci.conf > $D/titer.conf
+# 3. tproxy without keep_client_ip as root: no divert-reply rule, the server sees the router; firewall_mark 0x7 names
+# the tag (firewall_table is read and not used on OpenBSD)
+{ sed 's/ keep_client_ip//' $D/kci.conf; echo "firewall_mark 0x7"; echo "firewall_table 107"; } > $D/titer.conf
 out=$(apply 2>&1); rc=$?
 ck "tproxy without keep_client_ip: no divert-reply rule" "$([ $rc = 0 ] && ! rules | grep -q divert-reply && echo 1)"
-start 18080
+ck "firewall_mark 0x7: the tag titer_mark_0x7, no rtable" \
+	"$(rules | grep -q 'inet6 proto tcp .* tag titer_mark_0x7 .*divert-to fd96:1::1 port 299' && ! rules | grep -qE 'titer_mark_0x7469| rtable ' && echo 1)"
+start 299
 got=$(get6)
 ck "tproxy IPv6 without keep_client_ip: the server sees the router ($got)" "$([ "$got" = "hello-from-s fd96:2::1" ] && echo 1)"
 stop_titer

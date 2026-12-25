@@ -296,8 +296,6 @@ int main(int argc, char **argv)
             char dw[512];
             if (config_divert_warning(&cfg, i, dw, sizeof dw))
                 fprintf(stderr, "titer: warning: %s\n", dw);
-            if (config_lowport_warning(&cfg, i, dw, sizeof dw))
-                fprintf(stderr, "titer: warning: %s\n", dw);
         }
         for (unsigned k = 0;; k++) {
             char iw[512];
@@ -370,8 +368,6 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < cfg.n_listeners; i++) {
         char dw[512];
         if (config_divert_warning(&cfg, i, dw, sizeof dw))
-            log_warn("%s", dw);
-        if (config_lowport_warning(&cfg, i, dw, sizeof dw))
             log_warn("%s", dw);
     }
     for (unsigned k = 0;; k++) {

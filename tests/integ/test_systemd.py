@@ -196,9 +196,10 @@ check("... systemctl reload returns once the changed rules are in use: the next 
       r.returncode == 0 and who(P) != "upstream", (r.stderr, journal()[-500:]))
 open(RULES, "w").write("* -> no_such_action\n")
 r = sctl("reload", f"{NAME}.service")
-check("... a reload titer refuses makes systemctl reload fail; the rules in use stay, the same process serves",
+check("... a reload titer refuses makes systemctl reload fail (the check of ExecReload= refuses the rules first); "
+      "the rules in use stay, the same process serves",
       r.returncode != 0 and who(P) != "upstream" and prop(f"{NAME}.service", "MainPID") == pid and
-      prop(f"{NAME}.service", "ActiveState") == "active" and logged("not reloaded (titerctl reload)"),
+      prop(f"{NAME}.service", "ActiveState") == "active" and logged("unknown action 'no_such_action'"),
       (r.returncode, r.stderr, journal()[-500:]))
 open(RULES, "w").write(f"* -> upstream 127.0.0.1:{UP}\n")
 conf = open(CONF).read()

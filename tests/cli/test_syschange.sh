@@ -71,11 +71,11 @@ same() { snap > "$T/now"; cmp -s "$T/before" "$T/now" || { diff "$T/before" "$T/
 mine() { nft list table inet mine | cmp -s - "$T/mine.before"; }
 
 cat > "$T/tproxy.conf" << 'C'
-listen 0.0.0.0:9443 tproxy keep_client_ip name=lan
-listen [::]:9443 tproxy keep_client_ip name=lan6
-listen 0.0.0.0:4433 quic keep_client_ip name=quic
-listen [::]:4433 quic keep_client_ip name=quic6
-listen 127.0.0.1:8444 transparent name=local
+listen 0.0.0.0:296 tproxy keep_client_ip name=lan
+listen [::]:296 tproxy keep_client_ip name=lan6
+listen 0.0.0.0:299 quic keep_client_ip name=quic
+listen [::]:299 quic keep_client_ip name=quic6
+listen 127.0.0.1:298 transparent name=local
 firewall yes
 firewall_interfaces eth1 wlan*
 forwarding yes
@@ -84,10 +84,10 @@ default allow
 C
 check "titer -t accepts the firewall directives" titer -t -c "$T/tproxy.conf"
 check "titer system show needs no root and changes nothing" sh -c "titer system show -c $T/tproxy.conf > $T/show && test ! -e $J"
-check "show: the TPROXY rule of each interface and family" sh -c "grep -c 'tproxy ip6\{0,1\} to :9443 meta mark set 0x7469 accept' $T/show | grep -qx 4"
-check "show: QUIC on UDP 443" grep -q 'iifname "wlan\*" fib daddr type != local meta nfproto ipv6 udp dport { 443 } tproxy ip6 to :4433' "$T/show"
+check "show: the TPROXY rule of each interface and family" sh -c "grep -c 'tproxy ip6\{0,1\} to :296 meta mark set 0x7469 accept' $T/show | grep -qx 4"
+check "show: QUIC on UDP 443" grep -q 'iifname "wlan\*" fib daddr type != local meta nfproto ipv6 udp dport { 443 } tproxy ip6 to :299' "$T/show"
 check "show: this machine's own connections, titer's user (uid 0 here) left out" \
-    grep -q 'meta skuid != 0 oifname != "lo" meta nfproto ipv4 tcp dport { 80, 443 } dnat ip to 127.0.0.1:8444' "$T/show"
+    grep -q 'meta skuid != 0 oifname != "lo" meta nfproto ipv4 tcp dport { 80, 443 } dnat ip to 127.0.0.1:298' "$T/show"
 check "show: policy routing of both families" sh -c "grep -c 'rule add fwmark 0x7469 lookup 29801' $T/show | grep -qx 2"
 # the forward guard: forwarded connections of eth1 and wlan* to the redirected ports that were not
 # redirected get a reset (TCP) or a port unreachable (UDP to the quic ports), in both directions, both families
@@ -153,26 +153,215 @@ fi
 
 # transparent (NAT): a LAN listener on both families, specific addresses, every interface
 cat > "$T/nat.conf" << 'C'
-listen *:8443 transparent name=lan
-listen [::1]:8444 transparent name=local6
+listen *:299 transparent name=lan
+listen [::1]:298 transparent name=local6
 firewall yes
 firewall_interfaces any
 firewall_ports 80 443 8080
 user root
 C
 check "transparent: apply" titer system apply -c "$T/nat.conf"
-check "transparent: redirect of both families on every interface" sh -c "nft list chain inet titer nat_prerouting | grep -c 'fib daddr type != local meta nfproto ipv[46] tcp dport { 80, 443, 8080 } redirect to :8443' | grep -qx 2"
-check "transparent: the machine's own IPv6 to [::1]:8444" sh -c "nft list chain inet titer nat_output | grep -q 'meta nfproto ipv6 tcp dport { 80, 443, 8080 } dnat ip6 to \\[::1\\]:8444'"
+check "transparent: redirect of both families on every interface" sh -c "nft list chain inet titer nat_prerouting | grep -c 'fib daddr type != local meta nfproto ipv[46] tcp dport { 80, 443, 8080 } redirect to :299' | grep -qx 2"
+check "transparent: the machine's own IPv6 to [::1]:298" sh -c "nft list chain inet titer nat_output | grep -q 'meta nfproto ipv6 tcp dport { 80, 443, 8080 } dnat ip6 to \\[::1\\]:298'"
 check "transparent: no policy routing" sh -c "! ip -4 rule | grep -q fwmark"
 check "transparent, every interface: the guard of both families without an interface, no UDP without a quic listener" sh -c \
     "nft list chain inet titer forward > $T/fw && grep -c '^[[:space:]]*tcp \(dport\|sport\) { 80, 443, 8080 } counter packets [0-9]* bytes [0-9]* reject with tcp reset\$' $T/fw | grep -qx 2 && ! grep -q udp $T/fw"
-printf 'listen 127.0.0.1:8444 transparent name=local\nfirewall yes\nuser root\n' > "$T/local.conf"
+printf 'listen 127.0.0.1:298 transparent name=local\nfirewall yes\nuser root\n' > "$T/local.conf"
 check "only this machine's own connections taken: no forward chain (nothing forwarded is touched)" sh -c "titer system show -c $T/local.conf > $T/show2 && grep -q 'chain nat_output' $T/show2 && ! grep -q 'chain forward' $T/show2"
 # a table inet titer of another origin: titer owns the name and replaces it
 check "undo" titer system undo
+# The firewall an earlier release loaded for a titer.conf with a transparent listener on a port of 1024 or above (a
+# warning in 1.0.0-63; made here as that release left it: the journal's table of the same titer.conf, its redirect to
+# :8443) is taken back by the start's apply (--start) that refuses the configuration, and by the package scripts'
+# titer system undo --low-port, so that no redirect to a port any local user may bind outlives it; a reload's apply
+# (no --start) leaves it to the titer that serves it
+hp_setup() {    # the earlier release's state: true when made; with KEEP=1 the journal's other changes stay
+    [ "${KEEP:-}" = 1 ] || titer system undo > /dev/null 2>&1
+    sed 's/^listen \*:299 transparent/listen *:299 transparent/' "$T/nat.conf" > "$T/hp.conf"
+    titer system apply -c "$T/hp.conf" > "$T/out" 2>&1 && nft list table inet titer > "$T/hp.nft" &&
+        sed 's/redirect to :299/redirect to :8443/g' "$T/hp.nft" > "$T/hp8443.nft" &&
+        nft delete table inet titer && nft -f "$T/hp8443.nft" &&
+        sed -i 's/^listen \*:299 transparent/listen *:8443 transparent/' "$T/hp.conf" &&
+        nft list table inet titer | grep -q 'redirect to :8443'
+}
+if hp_setup; then
+    check "a reload's apply refusing a listener on port 8443: fails, the loaded firewall kept for the running titer" sh -c \
+        "! titer system apply -c $T/hp.conf > $T/hp.out 2>&1 && grep -q 'a port below 1024 is needed' $T/hp.out && nft list table inet titer | grep -q 'redirect to :8443' || { cat $T/hp.out; exit 1; }"
+    check "the start's apply (--start) refusing it: fails, names it, takes the earlier firewall back" sh -c \
+        "! titer system apply --start -c $T/hp.conf > $T/hp.out 2>&1 && grep -q 'listener lan (transparent .*8443).*a port below 1024 is needed' $T/hp.out && grep -q 'the firewall of .*hp.conf sent connections to a port of 1024 or above.*: taken back' $T/hp.out || { cat $T/hp.out; exit 1; }"
+    check "... no redirect to :8443 left, no table inet titer" sh -c "! nft list table inet titer > $T/hp.left 2>&1 || { cat $T/hp.left; exit 1; }"
+    check "... the journal holds no runtime change of that titer.conf" sh -c "! titer system status | grep -q 'inet titer'"
+else
+    bad "the firewall of a titer.conf on port 299 not applied"; sed 's/^/    /' "$T/out" | head -5
+fi
+if hp_setup; then
+    check "titer system undo --low-port of that titer.conf: status 0, the firewall taken back" sh -c \
+        "titer system undo --low-port -c $T/hp.conf > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 && ! titer system status | grep -q 'inet titer' || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state not made again"
+fi
+# decided on what is loaded, not on the text: a titer.conf that does not parse at all, the earlier release's redirect
+# to :8443 still loaded
+if hp_setup; then
+    echo 'colour blue' >> "$T/hp.conf"
+    check "an unparsable titer.conf, a reload's apply: fails, the loaded firewall kept" sh -c \
+        "! titer system apply -c $T/hp.conf > $T/hp.out 2>&1 && nft list table inet titer | grep -q 'redirect to :8443'"
+    check "... the start's apply (--start): fails, the redirect to :8443 taken back" sh -c \
+        "! titer system apply --start -c $T/hp.conf > $T/hp.out 2>&1 && grep -q 'colour' $T/hp.out && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state not made again (unparsable case)"
+fi
+if hp_setup; then
+    echo 'colour blue' >> "$T/hp.conf"
+    check "... undo --low-port of the unparsable titer.conf: status 0, taken back" sh -c \
+        "titer system undo --low-port -c $T/hp.conf > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state not made again (unparsable undo case)"
+fi
+# every configuration of the journal, decided on root-owned facts: undo --low-port without -c keeps
+# the firewall while a live titer (a process of this titer's binary) holds a socket on its port of 1024 or above (an
+# instance with a configuration of its own, -c anywhere), and takes it back once that titer is stopped; a socket on
+# that port of another program, or of a copy of titer under another path, keeps nothing
+held() { grep -qi ":$(printf %04X "$1") [0-9A-F:]* 0A " /proc/net/tcp /proc/net/tcp6; }
+listen_on() {   # listen_on PID-FILE CMD...: CMD in the background, waits (at most 10 s) for a listener on port 8443
+    pf=$1; shift
+    "$@" > "$T/lo.out" 2>&1 &
+    echo $! > "$pf.pid"
+    i=0; until held 8443; do i=$((i + 1)); [ $i -lt 100 ] || return 1; sleep 0.1; done
+}
+stop_on() { kill "$(cat "$1.pid")" 2> /dev/null; wait "$(cat "$1.pid")" 2> /dev/null; i=0; while held 8443 && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.1; done; }
+# on any address of both families (one IPv6 socket that takes IPv4 too): it holds both redirects of the table
+printf 'listen *:8443 transparent name=inst\nuser root\n' > "$T/custom-instance.conf"
+if hp_setup && listen_on "$T/inst" titer -c "$T/custom-instance.conf"; then
+    check "a running titer (own -c) holds port 8443: undo --low-port status 3, the redirect kept" sh -c \
+        "{ titer system undo --low-port; test \$? = 3; } && nft list table inet titer | grep -q 'redirect to :8443'"
+    stop_on "$T/inst"
+    check "... that titer stopped: undo --low-port status 0, the redirect to :8443 taken back" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with a running titer on 8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+    stop_on "$T/inst"
+fi
+cp "$T/titer" "$T/copy-of-titer"
+if hp_setup && listen_on "$T/cp" "$T/copy-of-titer" -c "$T/custom-instance.conf"; then
+    check "a copy of titer under another path on port 8443: not a running titer, the redirect taken back" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with a copy of titer on 8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/cp"
+if hp_setup && listen_on "$T/py" python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 8443)); s.listen(); time.sleep(60)'; then
+    check "another program on port 8443: the redirect taken back" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with another program on 8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/py"
+# a holder counts for the protocol, family and address of each redirect alone: a titer on tcp only
+# leaves a udp redirect to the port bindable, one on IPv4 only the IPv6 redirect, one on 127.0.0.1 a redirect to
+# 127.0.0.2; a titer of exactly the redirect's address keeps it
+hp_redo() {     # hp_redo SED: the earlier release's table, edited by SED, loaded in place of the one hp_setup made
+    hp_setup && sed "$1" "$T/hp8443.nft" > "$T/hpx.nft" && nft delete table inet titer && nft -f "$T/hpx.nft"
+}
+printf 'listen 0.0.0.0:8443 transparent name=v4\nuser root\n' > "$T/v4.conf"
+printf 'listen 127.0.0.1:8443 transparent name=lo4\nuser root\n' > "$T/lo4.conf"
+if hp_redo 's/^\(.*\)tcp dport \(.*\) redirect to :8443$/&\n\1udp dport 443 redirect to :8443/' &&
+    nft list table inet titer | grep -q 'udp dport 443 redirect to :8443' && listen_on "$T/inst" titer -c "$T/custom-instance.conf"; then
+    check "a titer on tcp/8443 alone, a udp redirect to :8443 loaded beside the tcp ones: taken back, the udp one named" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 && grep -q '(udp IPv[46]' $T/hp.out || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with a udp redirect and a titer on tcp/8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/inst"
+if hp_setup && listen_on "$T/v4" titer -c "$T/v4.conf"; then
+    check "a titer on 0.0.0.0:8443 alone, the IPv6 redirect to :8443 loaded too: taken back, IPv6 named" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 && grep -q '(tcp IPv6' $T/hp.out || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with a titer on 0.0.0.0:8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/v4"
+if hp_redo '/nfproto ipv6/d; s/redirect to :8443/dnat ip to 127.0.0.2:8443/' && nft list table inet titer | grep -q 'dnat ip to 127.0.0.2:8443' &&
+    listen_on "$T/lo4" titer -c "$T/lo4.conf"; then
+    check "a titer on 127.0.0.1:8443, the redirect to 127.0.0.2:8443: another address, taken back" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 && grep -q '(tcp IPv4 127.0.0.2 port 8443)' $T/hp.out || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with a redirect to 127.0.0.2:8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+if hp_redo '/nfproto ipv6/d; s/redirect to :8443/dnat ip to 127.0.0.1:8443/' && nft list table inet titer | grep -q 'dnat ip to 127.0.0.1:8443' &&
+    { held 8443 || listen_on "$T/lo4" titer -c "$T/lo4.conf"; }; then
+    check "... the redirect to 127.0.0.1:8443, the titer's own address: status 3, kept" sh -c \
+        "{ titer system undo --low-port > $T/hp.out 2>&1; test \$? = 3; } && nft list table inet titer | grep -q 'dnat ip to 127.0.0.1:8443' || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with a redirect to 127.0.0.1:8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/lo4"
+# a local user's 300 sockets on the port (SO_REUSEPORT): every one is looked at, the redirect taken back; no limit of
+# the sockets read makes it a state that cannot be told, which kept the redirect
+rm -f "$T/rp.ready"
+if hp_setup && listen_on "$T/rp" python3 -c 'import socket,sys,time
+l=[]
+for i in range(300):
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1); s.bind(("0.0.0.0", 8443)); s.listen(); l.append(s)
+open(sys.argv[1], "w").close()
+time.sleep(60)' "$T/rp.ready" && i=0 && until [ -e "$T/rp.ready" ] || [ $i -ge 100 ]; do i=$((i + 1)); sleep 0.1; done &&
+    [ "$(grep -ci ':20FB [0-9A-F:]* 0A ' /proc/net/tcp)" -ge 300 ]; then
+    check "300 sockets of another program on port 8443: undo --low-port status 0, the redirect taken back" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with 300 sockets on 8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/rp"
+# 12000 sockets of another program on [::]:8443 that take IPv4 too (SO_REUSEPORT, IPV6_V6ONLY 0) cover the IPv4
+# redirect's target: whether a socket takes IPv4 is asked of sock_diag only for a running titer's own sockets, so the
+# cleanup ends within 10 s with the redirect taken back; one dump per socket of the table took minutes
+rm -f "$T/rp.ready"
+if hp_setup && listen_on "$T/rp" python3 -c 'import resource,socket,sys,time
+resource.setrlimit(resource.RLIMIT_NOFILE, (16384, max(16384, resource.getrlimit(resource.RLIMIT_NOFILE)[1])))
+l=[]
+for i in range(12000):
+    s=socket.socket(socket.AF_INET6); s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1); s.bind(("::", 8443)); s.listen(); l.append(s)
+open(sys.argv[1], "w").close()
+time.sleep(300)' "$T/rp.ready" && i=0 && until [ -e "$T/rp.ready" ] || [ $i -ge 1800 ]; do i=$((i + 1)); sleep 0.1; done &&
+    [ "$(grep -ci ':20FB [0-9A-F:]* 0A ' /proc/net/tcp6)" -ge 12000 ]; then
+    check "12000 IPv6 sockets of another program on [::]:8443: undo --low-port ends within 10 s, the redirect taken back" sh -c \
+        "timeout 10 titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { echo \"exit \$?\"; cat $T/hp.out; exit 1; }"
+else
+    bad "the earlier release's state with 12000 IPv6 sockets on 8443 not made (ready file: $([ -e "$T/rp.ready" ] && echo yes || echo no), sockets: $(grep -ci ':20FB [0-9A-F:]* 0A ' /proc/net/tcp6))"; sed 's/^/    /' "$T/lo.out" | head -5
+fi
+stop_on "$T/rp"
+# a titer of another user than root and the service user (uid 1000 of the namespace) on that port is not the
+# service: the redirect taken back; without a second uid of the namespace not checked here
+printf 'listen 0.0.0.0:8443 transparent name=other\n' > "$T/other-user.conf"; chmod 644 "$T/other-user.conf"
+if chown 1000 "$T/lo.out" 2> /dev/null && command -v setpriv > /dev/null; then
+    if hp_setup && listen_on "$T/ou" setpriv --reuid=1000 --regid=1000 --clear-groups titer -c "$T/other-user.conf"; then
+        check "a titer of uid 1000 holds port 8443: not the service, undo --low-port status 0, taken back" sh -c \
+            "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 || { cat $T/hp.out; exit 1; }"
+    else
+        bad "the earlier release's state with a titer of uid 1000 on 8443 not made"; sed 's/^/    /' "$T/lo.out" | head -5
+    fi
+    stop_on "$T/ou"
+fi
+# the table belongs to one configuration: another one's changes (its forwarding sysctl alone) stay when the table's
+# configuration is taken back
+printf 'listen 127.0.0.1:3910 proxy name=p\nforwarding ipv4\nuser root\n' > "$T/fwd-only.conf"
+# the forwarding's titer.conf is the journal's first, so that it is judged before the table's is taken back
+titer system undo > /dev/null 2>&1; echo 0 > /proc/sys/net/ipv4/ip_forward
+if titer system apply -c "$T/fwd-only.conf" > "$T/fo.out" 2>&1 && KEEP=1 hp_setup; then
+    check "another titer.conf's forwarding beside that table: undo --low-port takes back the table's titer.conf alone" sh -c \
+        "titer system undo --low-port > $T/hp.out 2>&1 && ! nft list table inet titer > /dev/null 2>&1 && test \"\$(cat /proc/sys/net/ipv4/ip_forward)\" = 1 && titer system status | grep -q 'ip_forward' || { cat $T/hp.out; titer system status; exit 1; }"
+else
+    bad "the earlier release's state beside a forwarding-only titer.conf not made"; sed 's/^/    /' "$T/fo.out" | head -5
+fi
+titer system undo > /dev/null 2>&1
+rm -f "$T/copy-of-titer"
+sed -i -e 's/^listen \*:8443 transparent/listen *:299 transparent/' -e '/^colour/d' "$T/hp.conf"
+check "titer system undo --low-port of a titer.conf on port 299 with its firewall loaded: status 3, nothing taken back" sh -c \
+    "titer system apply -c $T/hp.conf > /dev/null && { titer system undo --low-port -c $T/hp.conf; test \$? = 3; } && nft list table inet titer | grep -q 'redirect to :299'"
+titer system undo > /dev/null 2>&1
 nft -f - << 'NFT'
 table inet titer {
-  chain prerouting { type nat hook prerouting priority dstnat; tcp dport { 80, 443 } redirect to :8443; }
+  chain prerouting { type nat hook prerouting priority dstnat; tcp dport { 80, 443 } redirect to :299; }
 }
 NFT
 check "a table inet titer of a script is replaced" sh -c "titer system apply -c $T/nat.conf && nft list chain inet titer nat_prerouting > /dev/null && ! nft list chain inet titer prerouting 2> /dev/null"
@@ -181,8 +370,8 @@ check "... as before" same
 
 # firewall_forward deny, firewall_ports all, firewall_quic_ports all and firewall_bypass (F-SYSCHANGE-FORWARD)
 cat > "$T/deny.conf" << 'C'
-listen *:8443 transparent name=lan
-listen 0.0.0.0:4433 quic name=quic
+listen *:299 transparent name=lan
+listen 0.0.0.0:299 quic name=quic
 firewall yes
 firewall_interfaces eth1 wlan*
 firewall_ports all
@@ -194,9 +383,9 @@ C
 check "deny: titer -t accepts it" titer -t -c "$T/deny.conf"
 check "deny: apply" sh -c "titer system apply -c $T/deny.conf > $T/o 2>&1 && nft list table inet titer > $T/dn"
 check "deny: every TCP port of both families redirected but the bypassed ones and DNS, unicast only" sh -c \
-    "grep -c 'iifname \"[^\"]*\" fib daddr type unicast meta nfproto ipv[46] tcp dport != @fw_excl_tcp redirect to :8443\$' $T/dn | grep -qx 4"
+    "grep -c 'iifname \"[^\"]*\" fib daddr type unicast meta nfproto ipv[46] tcp dport != @fw_excl_tcp redirect to :299\$' $T/dn | grep -qx 4"
 check "deny: every UDP port to the quic listener but the bypassed ones and DNS" sh -c \
-    "grep -c 'fib daddr type unicast meta nfproto ipv4 udp dport != @fw_excl_udp tproxy ip to :4433' $T/dn | grep -qx 2"
+    "grep -c 'fib daddr type unicast meta nfproto ipv4 udp dport != @fw_excl_udp tproxy ip to :299' $T/dn | grep -qx 2"
 check "deny: the left-out sets: bypass and DNS (53, 853) of each protocol" sh -c \
     "nft list set inet titer fw_excl_tcp | grep -q 'elements = { 22, 53, 853 }' && nft list set inet titer fw_excl_udp | grep -q 'elements = { 53, 853, 51820, 60000-60010 }'"
 check "deny: the forward chain jumps to forward_deny for each LAN interface, after the guard" sh -c \
@@ -216,14 +405,14 @@ counter packets 0 bytes 0 reject with icmpx admin-prohibited
 X
 check "deny: undo takes it all back" sh -c "titer system undo > /dev/null && ! nft list table inet titer 2> /dev/null"
 check "... as before" same
-printf 'listen *:8443 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_forward deny\nuser root\n' > "$T/deny2.conf"
+printf 'listen *:299 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_forward deny\nuser root\n' > "$T/deny2.conf"
 check "deny with explicit ports: the redirect keeps its ports, no left-out set, a forward chain with forward_deny" sh -c \
-    "titer system show -c $T/deny2.conf > $T/s2 && grep -q 'tcp dport { 80, 443 } redirect to :8443' $T/s2 && ! grep -q fw_excl $T/s2 && ! grep -q fw_bypass $T/s2 && grep -q 'iifname \"eth1\" jump forward_deny' $T/s2 && ! grep -q 'tcp dport @' $T/s2"
+    "titer system show -c $T/deny2.conf > $T/s2 && grep -q 'tcp dport { 80, 443 } redirect to :299' $T/s2 && ! grep -q fw_excl $T/s2 && ! grep -q fw_bypass $T/s2 && grep -q 'iifname \"eth1\" jump forward_deny' $T/s2 && ! grep -q 'tcp dport @' $T/s2"
 check "firewall_forward allow (the default): no forward_deny chain" sh -c \
     "sed 's/^firewall_forward deny/firewall_forward allow/' $T/deny2.conf > $T/allow.conf && titer system show -c $T/allow.conf > $T/s3 && ! grep -q forward_deny $T/s3 && grep -q 'chain forward {' $T/s3"
-printf 'listen *:8443 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_ports all\nuser root\n' > "$T/all.conf"
+printf 'listen *:299 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_ports all\nuser root\n' > "$T/all.conf"
 check "all without deny or bypass: every TCP port, no set, DNS taken too" sh -c \
-    "titer system show -c $T/all.conf > $T/s4 && grep -q 'fib daddr type unicast meta nfproto ipv4 meta l4proto tcp redirect to :8443' $T/s4 && ! grep -q 'fw_excl' $T/s4 && grep -q 'iifname \"eth1\" meta l4proto tcp counter reject with tcp reset' $T/s4"
+    "titer system show -c $T/all.conf > $T/s4 && grep -q 'fib daddr type unicast meta nfproto ipv4 meta l4proto tcp redirect to :299' $T/s4 && ! grep -q 'fw_excl' $T/s4 && grep -q 'iifname \"eth1\" meta l4proto tcp counter reject with tcp reset' $T/s4"
 for bad in "firewall_forward deny|firewall_interfaces any|needs a listener for the LAN and firewall_interfaces" \
            "firewall_bypass tcp/443|firewall_interfaces eth1|firewall_bypass tcp/443: the port is one of firewall_ports" \
            "firewall_bypass tcp/20-30 tcp/25|firewall_interfaces eth1|overlaps an earlier entry" \
@@ -236,16 +425,16 @@ for bad in "firewall_forward deny|firewall_interfaces any|needs a listener for t
            "firewall_forward maybe|firewall_interfaces eth1|expected allow, deny or deny strict" \
            "firewall_forward allow strict|firewall_interfaces eth1|expected allow, deny or deny strict"; do
     line=${bad%%|*}; rest=${bad#*|}; ifl=${rest%%|*}; msg=${rest#*|}
-    printf 'listen *:8443 transparent\nfirewall yes\n%s\n%s\nuser root\n' "$ifl" "$line" > "$T/bad.conf"
+    printf 'listen *:299 transparent\nfirewall yes\n%s\n%s\nuser root\n' "$ifl" "$line" > "$T/bad.conf"
     check "titer -t refuses '$line' ($msg)" sh -c "! titer -t -c $T/bad.conf 2> $T/err && grep -q '$msg' $T/err"
 done
-printf 'listen 127.0.0.1:8444 transparent\nfirewall yes\nfirewall_forward deny\nuser root\n' > "$T/bad.conf"
+printf 'listen 127.0.0.1:298 transparent\nfirewall yes\nfirewall_forward deny\nuser root\n' > "$T/bad.conf"
 check "titer -t refuses deny with this machine's own connections only (no LAN)" sh -c "! titer -t -c $T/bad.conf 2> $T/err && grep -q 'needs a listener for the LAN' $T/err"
-printf 'listen *:8443 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_bypass udp/443\nuser root\n' > "$T/ok.conf"
+printf 'listen *:299 transparent\nfirewall yes\nfirewall_interfaces eth1\nfirewall_bypass udp/443\nuser root\n' > "$T/ok.conf"
 check "bypass udp/443 without a quic listener: accepted (no UDP is taken)" titer -t -c "$T/ok.conf"
 # firewall_forward deny strict: every protocol but ICMP, ICMPv6 and the bypassed ones refused (F-SYSCHANGE-STRICT)
 cat > "$T/strict.conf" << 'C'
-listen *:8443 transparent name=lan
+listen *:299 transparent name=lan
 firewall yes
 firewall_interfaces eth1
 firewall_forward deny strict
@@ -425,7 +614,7 @@ check "... as before" same
 # a directory of root's (a rename and a symbolic link need write on the parent only): the link is not followed,
 # neither the configuration of root's it reaches applied nor the text of a file of that name quoted
 mkdir -m 755 "$T/rootetc"
-printf 'listen 127.0.0.1:9040 transparent\nfirewall yes\nfirewall_ports 80 443\n' > "$T/rootetc/titer.conf"
+printf 'listen 127.0.0.1:295 transparent\nfirewall yes\nfirewall_ports 80 443\n' > "$T/rootetc/titer.conf"
 mkdir -m 777 "$T/svc"; mkdir -m 755 "$T/svc/conf"
 printf 'listen 127.0.0.1:9041 sni\n' > "$T/svc/conf/titer.conf"
 check "a file and directory of root's below one others may write, no firewall directive: nothing to do" sh -c "titer system apply -c $T/svc/conf/titer.conf && test ! -e $J"
@@ -445,12 +634,12 @@ rm "$T/svc/conf"; mv "$T/svc/conf.real" "$T/svc/conf"; chmod 755 "$T/svc"
 # to read as the user the unit runs it as (User=titer, mostly without a 'user' line), so apply neither opens nor
 # checks them (a page file of the service's user stopped the start)
 mkdir -m 755 "$T/u675"
-{ printf 'listen *:8443 transparent name=lan\nfirewall yes\nfirewall_interfaces any\ndeny_page deny.html\n'
+{ printf 'listen *:299 transparent name=lan\nfirewall yes\nfirewall_interfaces any\ndeny_page deny.html\n'
 } > "$T/u675/titer.conf"
-check "files named by titer.conf missing: apply builds the firewall all the same" sh -c "titer system apply -c $T/u675/titer.conf > $T/out2 && grep -q 'applied .* of $T/u675/titer.conf' $T/out2 && nft list chain inet titer nat_prerouting | grep -q 'redirect to :8443' && titer system undo -c $T/u675/titer.conf > /dev/null && test ! -e $J"
+check "files named by titer.conf missing: apply builds the firewall all the same" sh -c "titer system apply -c $T/u675/titer.conf > $T/out2 && grep -q 'applied .* of $T/u675/titer.conf' $T/out2 && nft list chain inet titer nat_prerouting | grep -q 'redirect to :299' && titer system undo -c $T/u675/titer.conf > /dev/null && test ! -e $J"
 printf '<p>denied</p>\n' > "$T/u675/deny.html"
 if chown 1000 "$T/u675/deny.html" 2> /dev/null; then
-    check "files of the service's user, no 'user' line: apply builds the firewall" sh -c "titer system apply -c $T/u675/titer.conf > $T/out2 2> $T/err && grep -q 'applied .* of $T/u675/titer.conf' $T/out2 && nft list chain inet titer nat_prerouting | grep -q 'redirect to :8443' && ! grep -q . $T/err"
+    check "files of the service's user, no 'user' line: apply builds the firewall" sh -c "titer system apply -c $T/u675/titer.conf > $T/out2 2> $T/err && grep -q 'applied .* of $T/u675/titer.conf' $T/out2 && nft list chain inet titer nat_prerouting | grep -q 'redirect to :299' && ! grep -q . $T/err"
     check "... and takes it back" sh -c "titer system undo -c $T/u675/titer.conf > /dev/null && test ! -e $J"
 fi
 
@@ -529,18 +718,20 @@ if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces "
 if ! tconf 'firewall_table 254\n' && grep -q 'other than 253, 254 and 255' "$T/t.out"; then ok; else bad "the main table"; fi
 if ! tconf 'forwarding maybe\n' && grep -q 'expected no, ipv4, ipv6 or yes' "$T/t.out"; then ok; else bad "forwarding value"; fi
 # A listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above
-# is named in a warning by titer -t and at the start (any local user may bind the port while titer is down); not one
-# below 1024, not without firewall yes, not a listener no firewall rule targets
+# is refused by titer -t and at the start, naming the listener and a port below 1024 (any local user may bind the port
+# while titer is down); not one below 1024, not without firewall yes, not a listener no firewall rule
+# targets
 LW='which any local user may bind while titer is not running'
-lw() { tconf "$1" && grep -q "warning: listener $2 ($3).*$LW.*below 1024" "$T/t.out"; }
+lw() { ! tconf "$1" && grep -q "^titer: $T/t.conf: listener $2 ($3): .*port $4, $LW.*a port below 1024 is needed (such as $5 299)" "$T/t.out" && ! grep -q 'is valid' "$T/t.out"; }
 nlw() { tconf "$1" && grep -q 'is valid' "$T/t.out" && ! grep -q "$LW" "$T/t.out"; }
-if lw 'listen 0.0.0.0:8443 transparent name=lan\nfirewall yes\nfirewall_interfaces eth1\n' lan 'transparent 0.0.0.0:8443'; then ok; else bad "a transparent listener on 8443 with firewall yes: no warning"; fi
-if lw 'listen 0.0.0.0:4433 quic name=q\nfirewall yes\nfirewall_interfaces eth1\n' q 'quic 0.0.0.0:4433'; then ok; else bad "a quic listener on 4433 with firewall yes: no warning"; fi
-if lw 'listen 0.0.0.0:9443 tproxy name=t\nfirewall yes\nfirewall_interfaces eth1\n' t 'tproxy 0.0.0.0:9443'; then ok; else bad "a tproxy listener on 9443 with firewall yes: no warning"; fi
-if lw 'listen 127.0.0.1:1024 transparent name=own\nfirewall yes\n' own 'transparent 127.0.0.1:1024'; then ok; else bad "a loopback transparent listener on 1024 with firewall yes: no warning"; fi
-if nlw 'listen 0.0.0.0:299 transparent name=lan\nlisten 0.0.0.0:299 quic name=q\nlisten [::]:1023 transparent name=lan6\nfirewall yes\nfirewall_interfaces eth1\n'; then ok; else bad "listeners on 299 and 1023 with firewall yes: a warning"; fi
-if nlw 'listen 0.0.0.0:8443 transparent name=lan\nlisten 0.0.0.0:4433 quic name=q\n'; then ok; else bad "listeners on 8443 and 4433 without firewall: a warning"; fi
-if nlw 'listen 0.0.0.0:299 transparent name=lan\nlisten 127.0.0.1:3910 proxy name=p\nlisten 127.0.0.1:1080 socks name=s\nfirewall yes\nfirewall_interfaces eth1\n'; then ok; else bad "proxy and socks listeners on 3910 and 1080 with firewall yes: a warning"; fi
+if lw 'listen 0.0.0.0:8443 transparent name=lan\nfirewall yes\nfirewall_interfaces eth1\n' lan 'transparent 0.0.0.0:8443' 8443 tcp; then ok; else bad "a transparent listener on 8443 with firewall yes: not refused"; fi
+if lw 'listen 0.0.0.0:4433 quic name=q\nfirewall yes\nfirewall_interfaces eth1\n' q 'quic 0.0.0.0:4433' 4433 udp; then ok; else bad "a quic listener on 4433 with firewall yes: not refused"; fi
+if lw 'listen 0.0.0.0:9443 tproxy name=t\nfirewall yes\nfirewall_interfaces eth1\n' t 'tproxy 0.0.0.0:9443' 9443 tcp; then ok; else bad "a tproxy listener on 9443 with firewall yes: not refused"; fi
+if lw 'listen 127.0.0.1:1024 transparent name=own\nfirewall yes\n' own 'transparent 127.0.0.1:1024' 1024 tcp; then ok; else bad "a loopback transparent listener on 1024 with firewall yes: not refused"; fi
+if lw 'listen 0.0.0.0:299 transparent name=lan\nlisten 0.0.0.0:4433 quic name=q\nfirewall yes\nfirewall_interfaces eth1\n' q 'quic 0.0.0.0:4433' 4433 udp; then ok; else bad "a quic listener on 4433 beside a transparent one on 299: not refused"; fi
+if nlw 'listen 0.0.0.0:299 transparent name=lan\nlisten 0.0.0.0:299 quic name=q\nlisten [::]:1023 transparent name=lan6\nfirewall yes\nfirewall_interfaces eth1\n'; then ok; else bad "listeners on 299 and 1023 with firewall yes: refused"; fi
+if nlw 'listen 0.0.0.0:8443 transparent name=lan\nlisten 0.0.0.0:4433 quic name=q\n'; then ok; else bad "listeners on 8443 and 4433 without firewall: refused"; fi
+if nlw 'listen 0.0.0.0:299 transparent name=lan\nlisten 127.0.0.1:3910 proxy name=p\nlisten 127.0.0.1:1080 socks name=s\nfirewall yes\nfirewall_interfaces eth1\n'; then ok; else bad "proxy and socks listeners on 3910 and 1080 with firewall yes: refused"; fi
 # started OUT PID: true once OUT says started; false once PID ended without it. Waits on the event, not on a time:
 # the bound (60 s) only ends a titer that never gets there, and then names the state of its threads, so that a start
 # that is held says where (a start takes milliseconds; a fixed 10 s bound failed once with nothing to show)
@@ -555,14 +746,16 @@ started() {
         "$(cut -d' ' -f3 $t/stat)" "$(cat $t/wchan 2> /dev/null)"; done)"
     return 1
 }
-# the same warning in the start log (a loopback listener on a free port, as this user)
+# the same refusal at the start (a loopback listener on a free port, as this user): titer ends with an error that names
+# the listener and opens no listener (bounded: a titer that does start is ended after 60 s by started)
 P=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 printf 'listen 127.0.0.1:%s transparent name=own\nfirewall yes\n' "$P" > "$T/s.conf"
 "$BIN" -c "$T/s.conf" > "$T/s.out" 2>&1 &
 SP=$!
 started "$T/s.out" $SP; st=$?
-kill -TERM $SP 2> /dev/null; wait $SP 2> /dev/null
-if [ $st = 0 ] && grep -q "warn.*listener own (transparent 127.0.0.1:$P).*$LW" "$T/s.out"; then ok; else bad "the start log names the listener on port $P"; sed 's/^/    /' "$T/s.out" | head -5; fi
+kill -TERM $SP 2> /dev/null; wait $SP; rc=$?
+if [ $st != 0 ] && [ $rc != 0 ] && grep -q "listener own (transparent 127.0.0.1:$P): .*$LW" "$T/s.out" && \
+   ! grep -q started "$T/s.out"; then ok; else bad "the start refuses the listener on port $P (rc $rc)"; sed 's/^/    /' "$T/s.out" | head -5; fi
 # the journal is root's: a titer of another user (User=titer) whose open of it is refused starts without a warning
 #; one that may read it still checks the firewall of this boot, and so does the root of a namespace
 slog() {        # slog JOURNAL CONF [PREFIX...]: start, wait for "started" (started), stop; the log in $T/s2.out
@@ -578,16 +771,32 @@ HNL='has not loaded the table inet titer'
 mkdir -m 711 "$T/jd"
 printf '{"version":1,"changes":[]}\n' > "$T/jd/changes.json"
 chmod 0000 "$T/jd/changes.json"
-if [ "$(id -u)" != 0 ]; then
-    if slog "$T/jd/changes.json" "$T/s.conf" && ! grep -q 'system changes' "$T/s2.out" && ! grep -q "$HNL" "$T/s2.out"; then ok
+# a user other than the journal's owner on port 299 (a port of 1024 or above is refused with firewall yes): uid 1 of a
+# user and network namespace with subordinate uids, whose ip_unprivileged_port_start is 0; titer, its configuration and
+# the journal's directory are made reachable for that uid
+if [ "$(id -u)" != 0 ] && unshare -rn --map-auto true 2> /dev/null; then
+    chmod 711 "$T"
+    cp "$BIN" "$T/titer-u"; chmod 755 "$T/titer-u"
+    printf 'listen 127.0.0.1:299 transparent name=own\nfirewall yes\n' > "$T/u.conf"; chmod 644 "$T/u.conf"
+    # asuser BIN -c CONF (as slog calls it): $T/titer-u as uid 1 with that configuration
+    cat > "$T/asuser" << 'ASU'
+#!/bin/sh
+exec unshare -rn --map-auto sh -c 'echo 0 > /proc/sys/net/ipv4/ip_unprivileged_port_start &&
+    exec setpriv --reuid=1 --regid=1 --clear-groups env TITER_JOURNAL="$1" "$2" -c "$3"' sh "$TITER_JOURNAL" "${0%/*}/titer-u" "$3"
+ASU
+    chmod 755 "$T/asuser"
+    if slog "$T/jd/changes.json" "$T/u.conf" "$T/asuser" && grep -q started "$T/s2.out" && \
+       ! grep -q 'system changes' "$T/s2.out" && ! grep -q "$HNL" "$T/s2.out"; then ok
     else bad "a start as a user the journal's mode refuses: a warning about the journal"; sed 's/^/    /' "$T/s2.out" | head -5; fi
     chmod 0644 "$T/jd/changes.json"
-    if slog "$T/jd/changes.json" "$T/s.conf" && grep -q "warn.*$HNL" "$T/s2.out"; then ok
+    if slog "$T/jd/changes.json" "$T/u.conf" "$T/asuser" && grep -q "warn.*$HNL" "$T/s2.out"; then ok
     else bad "a start as a user who reads the journal: no check of the firewall of this boot"; sed 's/^/    /' "$T/s2.out" | head -5; fi
     chmod 0600 "$T/jd/changes.json"
+elif [ "$(id -u)" != 0 ]; then
+    echo "SKIP: the starts as another user than the journal's (no subordinate uids for unshare --map-auto)"
 fi
 # the root of a namespace reads a journal of mode 0600 (its own file maps to uid 0 there) and makes the check
-printf 'listen 127.0.0.1:%s transparent name=own\nfirewall yes\nuser root\n' "$P" > "$T/s3.conf"
+printf 'listen 127.0.0.1:299 transparent name=own\nfirewall yes\nuser root\n' > "$T/s3.conf"
 chmod 0600 "$T/jd/changes.json"
 if slog "$T/jd/changes.json" "$T/s3.conf" unshare -rn && grep -q "warn.*$HNL" "$T/s2.out"; then ok
 else bad "a start as root: the journal of mode 0600 not read (no check of the firewall of this boot)"; sed 's/^/    /' "$T/s2.out" | head -5; fi

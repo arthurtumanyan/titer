@@ -79,7 +79,7 @@ grep -q "TITER_JOURNAL=$D/changes.json" $D/titer.rc || { echo "test_rcd_system.s
 install -m 555 $D/titer.rc /etc/rc.d/titer_fwtest
 mkdir -p $D/run; chown $U:$U $D/run
 cat > $D/fwtest.conf <<C
-listen 10.97.5.1:18080 transparent name=lan
+listen 10.97.5.1:299 transparent name=lan
 firewall yes
 firewall_interfaces pair61
 firewall_ports 80
@@ -93,7 +93,7 @@ C
 chown $U:$U $D/fwtest.conf; chmod 640 $D/fwtest.conf
 fwd6() { sysctl -n net.inet6.ip6.forwarding; }
 rules() { pfctl -a $A -sr 2>/dev/null; }
-loaded() { rules | grep -q "pass in quick on pair61 inet proto tcp from any to ! <titer_local> port = 80 .*divert-to 10.97.5.1 port 18080"; }
+loaded() { rules | grep -q "pass in quick on pair61 inet proto tcp from any to ! <titer_local> port = 80 .*divert-to 10.97.5.1 port 299"; }
 tpid() { pgrep -U $U -xf "$D/titer -c $D/fwtest.conf"; }
 get() { route -T61 exec curl -s -m 3 http://10.97.6.2/ 2>/dev/null; }
 listed() { o=$("$@" 2>&1); echo "$o" | grep -q "pf anchor $A" && echo "$o" | grep -q 'net.inet6.ip6.forwarding'; }
@@ -141,7 +141,7 @@ within 50 eval '[ -n "$(tpid)" ] && loaded'
 rcctl stop titer_fwtest >/dev/null 2>&1
 # the package's removal: the @unexec-delete line of the packing list, its %D the prefix of the test's titer
 line=$(sed -n 's/^@unexec-delete //p' "$T/packaging/openbsd/port/pkg/PLIST" | grep 'system undo')
-cmd=$(printf '%s\n' "$line" | sed "s,%D/sbin/,$D/,")
+cmd=$(printf '%s\n' "$line" | sed -e "s,cd %D \&\& sbin/,cd $D \&\& ./," -e "s,%D/sbin/,$D/,")
 chk "the packing list takes the changes back at a removal (@unexec-delete $line)" eval '[ -n "$line" ]'
 $J sh -c "$cmd" >/dev/null 2>&1
 chk "after the removal line: forwarding as before titer, the journal empty" \

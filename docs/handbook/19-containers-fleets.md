@@ -508,7 +508,7 @@ titer[warn]: redis://10.0.0.5:6379/titer:rules: 10.0.0.5:6379: Connection refuse
 
 `docker rm -f titer`; `kubectl delete -f` of the manifests; on OpenWrt `opkg remove titer` (or `apk del titer`), which stops the service and removes the redirect. A titer leaves a fleet when its titer.conf names files instead of the Redis sources (a reload) or when it stops; its totals stay in Redis until the hashes are deleted. The fleet of this chapter's checks, taken apart on the titer machine and on Redis:
 
-```sh lab router needs=redis
+```sh lab router needs=redis os=linux
 systemctl disable --now titer@edge2
 rm /etc/titer/edge2.conf
 R="redis-cli -h 10.0.0.5"
@@ -520,6 +520,42 @@ $R ACL USERS
 ```
 ```
 0
+default
+```
+
+On OpenBSD, rcctl(8) and the instance titer_edge2 (a link /etc/rc.d/titer_edge2 to the rc.d script) in place of the systemd unit titer@edge2, and wc(1) pads its count to eight places:
+
+```sh lab router needs=redis os=openbsd
+rcctl stop titer_edge2
+rcctl disable titer_edge2
+rm /etc/titer/edge2.conf
+R="redis-cli -h 10.0.0.5"
+$R DEL titer:rules titer:ads > /dev/null
+$R --scan --pattern 'titer:acct:*' | xargs -r $R DEL > /dev/null
+$R ACL DELUSER titer-src titer-acct > /dev/null
+$R --scan --pattern 'titer:*' | wc -l
+$R ACL USERS
+```
+```
+       0
+default
+```
+
+On FreeBSD, service(8) and sysrc(8) for the profile edge2 (`titer_profiles` names the profiles the rc.d script starts) in place of the systemd unit titer@edge2, and wc(1) pads its count to eight places:
+
+```sh lab router needs=redis os=freebsd
+service titer stop edge2
+sysrc titer_profiles-=edge2
+rm /usr/local/etc/titer/edge2.conf
+R="redis-cli -h 10.0.0.5"
+$R DEL titer:rules titer:ads > /dev/null
+$R --scan --pattern 'titer:acct:*' | xargs -r $R DEL > /dev/null
+$R ACL DELUSER titer-src titer-acct > /dev/null
+$R --scan --pattern 'titer:*' | wc -l
+$R ACL USERS
+```
+```
+       0
 default
 ```
 

@@ -17,7 +17,7 @@ titer runs as a long-lived service under systemd (the packaged `titer.service`),
 | Landlock | every file outside titer's directories: `/home`, `/root`, `/var/lib` of other services, keys of others | `landlock yes` (default) | a file in a directory new since the start: the reload is refused, a restart takes the directory in (not below `/var/lib/titer/lists`, read beneath from the start when it is there) |
 | the unit's sandbox | writing outside `/run/titer`, `/var/lib/titer`, `/var/log/titer`; devices, kernel tunables, other address families | titer.service | `EROFS` or `EACCES` for a path outside them (a drop-in adds `ReadWritePaths=`) |
 
-**What the service changes on the machine.** The daemon changes nothing outside its own files. What a configuration asks of the machine (the nftables redirects and the policy routing of `firewall yes`, the forwarding of `forwarding`, chapters 6 and 7) is made as root by `titer system apply` before titer starts and in a reload (`ExecStartPre=+`, `ExecReload=+`; OpenRC's `start_pre` and `reload`; procd's start), and the redirects and routing are taken back by `titer system undo --stop` when the service stops, not when it restarts (the `ExecStop=` of titer-system.service, a oneshot unit that titer.service pulls in and that stops with it, `PartOf=`, while its own job is a stop, as `systemctl list-jobs` shows it; `stop_post` and procd's stop except for a restart): `systemctl restart`, a crash that `Restart=always` answers and a package upgrade (the binary handover, then a reload that loads the new version's ruleset in one nft transaction) keep the table, so that no connection passes outside titer in the gap; `systemctl stop`, `disable --now`, the shutdown and the removal take it back, also when titer has failed for good or waits for its next start after a crash. Under OpenRC and procd a start that fails after `titer system apply` (titer not ready within `TITER_WAIT` tenths of a second of /etc/conf.d/titer or `start_wait` seconds of /etc/config/titer, as when a listener cannot be opened) takes the changes back, and so does a stop of a titer that crashed; neither touches them while another titer of the same titer.conf runs (one started by hand). Each change is recorded first, with its value before, in /var/lib/titer-system/changes.json (a directory of mode 0711 whatever the umask, so that titer's user reads the journal and the accepted plan; the journal of revision 56 and earlier, /var/lib/titer/changes.json, is moved there by the first command run as root, which is the unit's `titer system apply` or, on an upgrade of a running service, `titer system status` of the post-install script, and titer's own check at its start reads only the new place); `titerctl changes` lists it, `titerctl undo` takes everything back (forwarding to its value before). The removal of the package (deb `remove`, `dnf remove`, `apk del`, `opkg remove`) does the same, and purge removes the journal: the ruleset, the policy rules and routes and the sysctls are as before the installation. titer writes into the nftables table `inet titer` only; every other table stays as it is. Root acts on `firewall`, `firewall_*` and `forwarding` only in a titer.conf of root's, in a directory of root's, neither writable by others, with every directory above it root's and not writable by others: in a file titer's user owns they stop the start, while a titer.conf without them starts whoever owns it (`titer system apply` then changes nothing and leaves the journal as it is), as long as the owner of a directory root may not trust also owns the file: a titer.conf of root's in /etc/titer of titer's user is refused unread. Of titer.conf root reads only the text; the files it names (keys, users, pages) are titer's to read as its user and are checked by `titer -t` run as that user, not by `titer system apply`. The take-back after the stop and at the removal reads only the journal, which is root's, and works whatever titer.conf has become.
+**What the service changes on the machine.** The daemon changes nothing outside its own files. What a configuration asks of the machine (the nftables redirects and the policy routing of `firewall yes`, the forwarding of `forwarding`, chapters 6 and 7) is made as root by `titer system apply` before titer starts and in a reload (`ExecStartPre=+`, `ExecReload=+`; OpenRC's `start_pre` and `reload`; procd's start), and the redirects and routing are taken back by `titer system undo --stop` when the service stops, not when it restarts (the `ExecStop=` of titer-system.service, a oneshot unit that titer.service pulls in and that stops with it, `PartOf=`, while its own job is a stop, as `systemctl list-jobs` shows it; `stop_post` and procd's stop except for a restart): `systemctl restart`, a crash that `Restart=always` answers and a package upgrade (the binary handover, then a reload that loads the new version's ruleset in one nft transaction) keep the table, so that no connection passes outside titer in the gap; `systemctl stop`, `disable --now`, the shutdown and the removal take it back, also when titer has failed for good or waits for its next start after a crash. Under OpenRC and procd a start that fails after `titer system apply` (titer not ready within `TITER_WAIT` tenths of a second of /etc/conf.d/titer or `start_wait` seconds of /etc/config/titer, as when a listener cannot be opened) takes the changes back, and so does a stop of a titer that crashed; neither touches them while another titer of the same titer.conf runs (one started by hand). The start's apply (`titer system apply --start`, run before `titer -t`) takes back the firewall an earlier release loaded for a titer.conf refused for a transparent, tproxy or quic listener on a port of 1024 or above; a reload checks titer.conf first and leaves the loaded firewall to the running titer when it is refused, and a package upgrade takes such a firewall back with `titer system undo --low-port` where no running titer of root or the service user holds that target (its protocol, family, address and port; a socket on the any address holds the family's addresses), judging only the configuration that holds the loaded firewall (a real upgrade of the deb and of the rpm from a package of an earlier release is tested by packaging/test-lowport-upgrade.sh; titer(8), SYSTEM CHANGES; on FreeBSD a titer whose binary the upgrade replaced counts when it runs under the rc script's titer-supervise and daemon(8); on OpenBSD the holders are read from the kernel's file table, a replaced binary counts under a titer-supervise of root or `_titer`, and a divert-to target is held only by a socket bound to its exact address, with no any-address socket and no IPv4 in an IPv6 socket counting, so that a titer on 127.0.0.1 or on any address does not keep a redirect to another address; the package's `@exec-update` runs the command after the hand-over). A titer.conf with another error, which the apply does not find, has its firewall loaded by the start's apply and the start then fails at `titer -t` with the redirect in place: the LAN's connections to the redirected ports are refused, since they lead to a titer that does not run, and never passed around it (fail closed; tests/integ/test_fw_failclosed.py); the firewall stays until the next start's apply or `titer system undo`. Each change is recorded first, with its value before, in /var/lib/titer-system/changes.json (a directory of mode 0711 whatever the umask, so that titer's user reads the journal and the accepted plan; the journal of revision 56 and earlier, /var/lib/titer/changes.json, is moved there by the first command run as root, which is the unit's `titer system apply` or, on an upgrade of a running service, `titer system status` of the post-install script, and titer's own check at its start reads only the new place); `titerctl changes` lists it, `titerctl undo` takes everything back (forwarding to its value before). The removal of the package (deb `remove`, `dnf remove`, `apk del`, `opkg remove`) does the same, and purge removes the journal: the ruleset, the policy rules and routes and the sysctls are as before the installation. titer writes into the nftables table `inet titer` only; every other table stays as it is. Root acts on `firewall`, `firewall_*` and `forwarding` only in a titer.conf of root's, in a directory of root's, neither writable by others, with every directory above it root's and not writable by others: in a file titer's user owns they stop the start, while a titer.conf without them starts whoever owns it (`titer system apply` then changes nothing and leaves the journal as it is), as long as the owner of a directory root may not trust also owns the file: a titer.conf of root's in /etc/titer of titer's user is refused unread. Of titer.conf root reads only the text; the files it names (keys, users, pages) are titer's to read as its user and are checked by `titer -t` run as that user, not by `titer system apply`. The take-back after the stop and at the removal reads only the journal, which is root's, and works whatever titer.conf has become.
 
 The service setup is the same for every way titer is put in the path (Part II): the listeners and rules of titer.conf change, the service does not. A titer that is only tried out (chapter 3) runs in the foreground; a titer that serves a network runs as described here.
 
@@ -56,8 +56,8 @@ grep -E '^(Type|ExecStartPre|Restart|WatchdogSec|User|AmbientCapabilities|Capabi
 ```
 ```
 Type=notify
+ExecStartPre=+/usr/sbin/titer system apply --start -c /etc/titer/titer.conf
 ExecStartPre=/usr/sbin/titer -t -c /etc/titer/titer.conf
-ExecStartPre=+/usr/sbin/titer system apply -c /etc/titer/titer.conf
 Restart=always
 WatchdogSec=20s
 User=titer
@@ -105,7 +105,7 @@ A file titer writes outside its three directories (an access log in /srv, for on
 
 **titer started as root by something else** (a script, a container as root, OpenRC without `command_user`): the `user` directive does the switch. On the titer machine, as root, an HTTP proxy that runs as `titer`, with the directories the unit would make; here a drop-in `User=root` stands for that something else, so that the checks below go through `systemctl` and `journalctl` as with the packaged unit (titer itself drops root and every capability it does not need, whatever the unit allows):
 
-```sh lab router needs=user
+```sh lab router needs=user os=linux
 mkdir -p /etc/titer
 install -d -o titer -g titer -m 0750 /run/titer /var/log/titer
 cat > /etc/titer/titer.conf <<'EOF'
@@ -124,6 +124,29 @@ mkdir -p /etc/systemd/system/titer.service.d
 printf '[Service]\nUser=root\nGroup=root\n' > /etc/systemd/system/titer.service.d/root.conf
 systemctl daemon-reload
 systemctl restart titer
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) from 1 file(s)
+```
+
+On OpenBSD, titer started as root by rcctl(8) (the rc.d script with `rcctl set titer user root`, or a script of the site's own) switches to the packages' user `_titer` itself; the rc.d script makes /var/run/titer for it:
+
+```sh lab router needs=user os=openbsd
+mkdir -p /etc/titer
+install -d -o _titer -g _titer -m 0750 /var/run/titer /var/log/titer
+cat > /etc/titer/titer.conf <<'EOF'
+user _titer
+listen 192.168.1.1:3910 proxy name=lan
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /var/run/titer/titer.pid
+admin_socket /var/run/titer/titer.sock
+seccomp yes
+landlock yes
+EOF
+echo '* -> allow' > /etc/titer/rules.conf
+titer -t -c /etc/titer/titer.conf | grep valid
+rcctl restart titer
 ```
 ```
 titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) from 1 file(s)
@@ -149,7 +172,7 @@ Clients see nothing of this: the same listeners answer the same way. What change
 
 **Who titer runs as, and what it kept.** On the titer machine (the `running as user titer` line comes also from the packaged unit, which starts titer as that user: then the line ends in "started as that user: nothing to switch"):
 
-```sh lab router needs=user
+```sh lab router needs=user os=linux
 p=$(cat /run/titer/titer.pid)
 ps -o user= -p "$p"
 grep -E '^(NoNewPrivs|Seccomp|CapEff|CapBnd):' /proc/$p/status
@@ -166,9 +189,23 @@ landlock: file system access restricted
 seccomp: system call filter in place
 ```
 
+On OpenBSD, where the rc.d script logs titer's standard error to syslog (/var/log/daemon), the user, and pledge(2) and unveil(2) in place of the system call filter and Landlock:
+
+```sh lab router needs=user os=openbsd
+p=$(cat /var/run/titer/titer.pid)
+ps -o user= -p "$p"
+grep -oE 'running as user _titer|landlock: file system access restricted to [0-9]+ paths \(unveil\)|seccomp: system calls restricted by pledge' /var/log/daemon
+```
+```
+_titer
+running as user _titer
+landlock: file system access restricted to 5 paths (unveil)
+seccomp: system calls restricted by pledge
+```
+
 `Seccomp: 2` is the filter mode; port 3910 needs no capability, so none is left, also in the bounding set (a listener on port 443 would show CAP_NET_BIND_SERVICE used at the start and none kept either: the socket is open by then). The proxy works as before:
 
-```sh lab client
+```sh lab client needs=user
 curl -s -o /dev/null -w '%{http_code}\n' -x http://192.168.1.1:3910 https://www.example.com/
 ```
 ```
@@ -177,7 +214,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -x http://192.168.1.1:3910 https://www.
 
 **What Landlock refuses.** A rules file in a directory that titer.conf did not name at the start (here /var/lib/titer) is outside the rules: the reload is refused with the reason, and the rules in use stay:
 
-```sh lab router needs=user
+```sh lab router needs=user os=linux
 install -d -o titer -g titer /var/lib/titer
 echo 'host .example.org -> deny' > /var/lib/titer/extra.rules
 echo 'rules /var/lib/titer/extra.rules' >> /etc/titer/titer.conf
@@ -189,6 +226,22 @@ sed -i '$d' /etc/titer/titer.conf
 titerctl: not reloaded, the configuration and rules in use stay: /var/lib/titer/extra.rules: Permission denied (titer.conf(5) landlock: outside the file system rules; a directory new since the start needs a restart)
 reload refused
 not reloaded, the configuration and rules in use stay: /var/lib/titer/extra.rules: Permission denied (titer.conf(5) landlock: outside the file system rules; a directory new since the start needs a restart)
+```
+
+On OpenBSD unveil(2) takes the place of Landlock, and it hides what lies outside the paths titer named at its start: the file is reported as missing, not as refused:
+
+```sh lab router needs=user os=openbsd
+install -d -o _titer -g _titer /var/lib/titer
+echo 'host .example.org -> deny' > /var/lib/titer/extra.rules
+echo 'rules /var/lib/titer/extra.rules' >> /etc/titer/titer.conf
+titerctl reload 2>&1 || echo "reload refused"
+grep -o 'not reloaded (titerctl reload).*extra.rules: No such file or directory' /var/log/daemon | tail -1
+sed -i '$d' /etc/titer/titer.conf
+```
+```
+titerctl: not reloaded, the configuration and rules in use stay: /var/lib/titer/extra.rules: No such file or directory
+reload refused
+not reloaded (titerctl reload), the configuration and rules in use stay: /var/lib/titer/extra.rules: No such file or directory
 ```
 
 A restart takes the new directory in (the start reads titer.conf and grants its directories); a binary upgrade does not, since the new process starts under the old one's rules.
@@ -207,7 +260,7 @@ reload refused
 
 **A capability given up.** titer kept no CAP_NET_ADMIN, since its first configuration had no `mark` rule; a reload that brings one is refused, and a restart (with the capability in the unit's drop-in) takes it:
 
-```sh lab router needs=user
+```sh lab router needs=user os=linux
 cp /etc/titer/rules.conf /etc/titer/rules.conf.good
 printf 'host .backup.example -> mark 0x2\n* -> allow\n' > /etc/titer/rules.conf
 titerctl reload 2>&1 || echo "reload refused"
@@ -215,6 +268,19 @@ mv /etc/titer/rules.conf.good /etc/titer/rules.conf
 ```
 ```
 titerctl: not reloaded, the configuration and rules in use stay: /etc/titer/rules.conf:1: 'mark' needs CAP_NET_ADMIN, which titer does not have (with 'user', titer keeps it only when the rules it starts with use a mark)
+reload refused
+```
+
+On OpenBSD the pledge(2) promise `wroute` takes the place of the capability: titer keeps it only when the rules it starts with use a mark:
+
+```sh lab router needs=user os=openbsd
+cp /etc/titer/rules.conf /etc/titer/rules.conf.good
+printf 'host .backup.example -> mark 0x2\n* -> allow\n' > /etc/titer/rules.conf
+titerctl reload 2>&1 || echo "reload refused"
+mv /etc/titer/rules.conf.good /etc/titer/rules.conf
+```
+```
+titerctl: not reloaded, the configuration and rules in use stay: /etc/titer/rules.conf:1: 'mark' needs the pledge promise "wroute", which titer keeps only when the rules it starts with use a mark
 reload refused
 ```
 

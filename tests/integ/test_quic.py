@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
 """The quic listener end to end, in unprivileged network namespaces: HTTP/3 (aioquic) through
-TPROXY, with the nftables rules and routing of handbook chapter 7. Names the rules allow reach the
-server they asked for, over IPv4 and IPv6, and the answers come back from that server's address;
-denied names (by host, JA4, client network, or the default verdict) get nothing, and the server
+TPROXY, with the nftables rules and routing of handbook chapter 7 (FreeBSD, as root: in the vnet jails of
+tests/integ/netlab.py, the UDP redirected by pf rdr-to to the listener as `titer system apply` loads it, keep_client_ip
+with the ipfw rules `titer system show` prints; OpenBSD, as root: in the routing domains of tests/integ/netlab.py, the
+UDP diverted by pf divert-to to listeners on the router's address, the reply sockets made by titer-opener(8), which
+binds no address of the machine: the clients ask for foreign addresses that pf rdr-to maps onto the servers in their
+routing domain, netlab.server_aliases; keep_client_ip refused there; a check about a mechanism another system lacks
+is skipped, with its reason). Names the rules allow reach the server they asked for, over IPv4 and IPv6, and the
+answers come back from that server's address; denied names (by host, JA4, client network, or the default verdict) get nothing, and the server
 sees nothing; an upstream rule sends a flow elsewhere; rules whose actions do not apply to UDP
 refuse the flow; plain UDP is decided as proto udp, zero-length datagrams included; a flow sent to
 titer's own address (also a second address, IPv6, and a dual-stack listener) goes to the rule's
@@ -22,7 +27,7 @@ over HTTP/3 (when installed); a binary upgrade: the socket is handed over, the o
 relaying its flows, stops at once on SIGTERM (drain_timeout 0: a drain without end), and ends them at drain_timeout; the JSON access log.
 
 The QUIC client and server are aioquic's, from the Python named by TITER_AIOQUIC_PYTHON (default
-~/.cache/titer/venv/bin/python); without it the test is skipped. Hand-made Initials (for what a
+~/.cache/titer/venv/bin/python, else the Python that runs the test); without it the test is skipped. Hand-made Initials (for what a
 real client does not send) are built here with the cryptography package. TITER_TEST_CHROME=0
 leaves Chrome out.
 
@@ -33,7 +38,7 @@ titer (the owner of its socket to the server, in /proc/PID/fd), which alone hold
 usage: tests/integ/test_quic.py [path/to/titer]     (exit 77 = skipped)
 proves: F-QUIC-RELAY F-CTL-QUIC
 """
-import atexit, ctypes, hashlib, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import atexit, ctypes, hashlib, json, os, re, resource, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -41,6 +46,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
 
 AIOQUIC_PY = os.environ.get("TITER_AIOQUIC_PYTHON") or os.path.expanduser("~/.cache/titer/venv/bin/python")
+if not os.environ.get("TITER_AIOQUIC_PYTHON") and not os.path.exists(AIOQUIC_PY):
+    AIOQUIC_PY = sys.executable                 # aioquic of the system's Python (OpenBSD: the package py3-aioquic)
 netlab.reexec_in_namespace()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -66,8 +73,10 @@ except ImportError:
 
 work = tempfile.mkdtemp(prefix="titer-integ-", dir=os.environ.get("TITER_TEST_TMP") or None)
 atexit.register(shutil.rmtree, work, ignore_errors=True)
-ctypes.CDLL(None).prctl(36, 1)                  # PR_SET_CHILD_SUBREAPER: the titer of an upgrade comes back here
-passed = failed = 0
+if netlab.LINUX:
+    ctypes.CDLL(None).prctl(36, 1)              # PR_SET_CHILD_SUBREAPER: the titer of an upgrade comes back here
+# the BSDs: titer-supervise keeps the titers of an upgrade (netlab.supervisor); it is their parent, not this test
+passed = failed = skipped = 0
 _t_last = [time.monotonic()]
 
 
@@ -83,6 +92,12 @@ def check(name, ok, detail=""):
         print(f"FAIL {name} [{dt:.1f}s] {detail}", flush=True)
         if os.environ.get("TITER_FAIL_FAST"):
             sys.exit(1)
+
+
+def skip(name, why):
+    global skipped
+    skipped += 1
+    print(f"SKIP {name}: {why}", flush=True)
 
 
 def wait_for(cond, timeout, step=0.05):
@@ -113,13 +128,59 @@ table inet titer_quic_test {
   }
 }
 """
-lab = netlab.Lab(nft)
-for line in blocks["titer-integ-quic-routing"].splitlines():
-    if line.strip():
-        netlab.sh(*line.split())
-netlab.sh("ip", "addr", "add", "10.1.0.10/24", "dev", "c0")            # a second address of titer's
-netlab.sh("ip", "-6", "addr", "add", "fd01::10/64", "dev", "c0", "nodad")
-netlab.sh("ip", "addr", "add", "203.0.113.1/24", "dev", "c0")           # and a public one (TEST-NET-3)
+lab = netlab.Lab(nft if netlab.LINUX else "")
+if netlab.LINUX:
+    for line in blocks["titer-integ-quic-routing"].splitlines():
+        if line.strip():
+            netlab.sh(*line.split())
+else:
+    # pf rdr-to the listeners, as `titer system apply` loads it (the quic listener reads the original destination from
+    # pf's state; IPv4 to 127.0.0.1, IPv6 to the address of the interface the packet came in on: the kernel drops
+    # one redirected to ::1): the TPROXY rules above, by port: 443 and 8443 to :4433 (IPv4 and IPv6), 8444 to the
+    # dual-stack :4437, 4443 to the keep_client_ip listeners :4434. OpenBSD: divert-to, which reaches a listener
+    # bound to the address its rule names: the router's 10.1.0.1 and fd01::1 (netlab.divert_listeners below)
+    to4 = "10.1.0.1" if netlab.OPENBSD else "127.0.0.1"
+    netlab.reassemble("c0")                     # datagrams above the link's MTU (8 KB ones below) arrive whole
+    netlab.redirect("c0", None, [443, 8443], to4, 4433, to6="fd01::1", proto="udp")
+    netlab.redirect("c0", None, 8444, to4, 4437, proto="udp")
+    netlab.redirect("c0", None, 4443, to4, 4434, to6="fd01::1", proto="udp")
+# the server address a client asks for: 10.2.0.2 and fd02::2. OpenBSD: titer-opener makes the reply socket of a diverted
+# flow bound to the address the client asked for and binds no address of the machine in any routing domain (the
+# servers' are, in theirs): the client asks for 10.22.0.2 and fd22::2, which the router routes to the server and pf
+# rdr-to maps onto 10.2.0.2 and fd02::2 there; what the server answers and sees is the same. The rules' upstreams and
+# the names titer resolves keep the servers' own addresses (titer connects to them; no reply socket is made)
+SRV, SRV6 = netlab.server_aliases() if netlab.OPENBSD else ("10.2.0.2", "fd02::2")
+SRV_RE = re.escape(SRV)
+netlab.addr_add(None, "c0", "10.1.0.10/24")                             # a second address of titer's
+netlab.addr_add(None, "c0", "fd01::10/64")
+netlab.addr_add(None, "c0", "203.0.113.1/24")                           # and a public one (TEST-NET-3)
+IPFW_SET = None
+if netlab.OPENBSD:
+    kconf = os.path.join(work, "keep.conf")
+    open(kconf, "w").write("listen 10.1.0.1:4434 quic name=qk keep_client_ip\n")
+    r = netlab.sh(TITER, "-t", "-c", kconf, check=False)
+    check("keep_client_ip on a quic listener (OpenBSD): refused by titer -t, with the reason",
+          r.returncode != 0 and "keep_client_ip on a quic listener: not on OpenBSD" in r.stdout + r.stderr,
+          r.stdout + r.stderr)
+    # the reply sockets of the diverted flows, for the ports the client asks for (as rc.d starts it); titer-opener
+    # loads the anchor of a test build (titer-test-opener), which the lab's main ruleset calls
+    netlab.openbsd_test_build(TITER)
+    netlab.opener(lab, TITER, work, (443, 8443, 8444, 4443), user="nobody")
+elif not netlab.LINUX:
+    # keep_client_ip: pf has no divert-reply; titer's ipfw rules (beside pf, set 30) take the servers' answers to the
+    # client's address to titer. They are the rules `titer system show` prints for the keep_client_ip listeners
+    kconf = os.path.join(work, "keep.conf")
+    open(kconf, "w").write("listen 0.0.0.0:299 quic name=qk keep_client_ip\nlisten [::]:299 quic name=qk6 keep_client_ip\n"
+                           "firewall yes\nfirewall_interfaces c0\n")
+    r = netlab.sh(TITER, "system", "show", "-c", kconf, check=False)
+    m = re.search(r"^ipfw -q /dev/stdin <<'EOF'\n(.*?)^EOF$", r.stdout, re.S | re.M)
+    check("keep_client_ip on a quic listener (FreeBSD): titer system show prints titer's ipfw rules for UDP, IPv4 and IPv6",
+          bool(m) and " udp from not me to any ip4 out " in m.group(1) and " udp from not me6 to any ip6 out " in m.group(1)
+          and " sockarg record-state " in m.group(1), r.stdout + r.stderr)
+    if m:
+        netlab.sh("ipfw", "-q", "/dev/stdin", input=m.group(1))
+        IPFW_SET = "30"
+        atexit.register(netlab.sh, "ipfw", "-q", "delete", "set", IPFW_SET, check=False)
 # names for titer's resolver: this test's own /etc/hosts (its mount namespace is private), and only it
 hosts_file = os.path.join(work, "hosts")
 open(hosts_file, "w").write("127.0.0.1 localhost\n10.2.0.3 up.name.test\n10.2.0.2 sni.test.example\n"
@@ -195,6 +256,9 @@ rules = ("host retry.test.example proto quic -> upstream 10.2.0.2:4446\n"   # se
          "host r.retry.tst proto quic -> upstream 10.2.0.2:4447\n") + rules
 rules += "host *.test.example proto quic alpn h3 -> allow log\n"
 open(RULES, "w").write(rules)
+_lines = [l for l in rules.splitlines() if l.strip() and not l.startswith("#")]
+UDP_PORT_RULE = _lines.index("proto udp udp_port 4443 -> deny") + 1      # the rule numbers of the access log
+UDP_ALLOW_RULE = _lines.index("proto udp -> allow") + 1
 admin = "admin" in FEATURES
 CONF = (f"""listen 0.0.0.0:4433 quic name=q
 listen [::]:4433 quic name=q6
@@ -214,15 +278,26 @@ drain_timeout 0
 """
     + ("admin 127.0.0.1:9901\nadmin_users none\naccount_max 100\n" if admin else "")
     + (f"events unix:{EVSOCK}\n" if "events" in FEATURES else ""))
+if netlab.OPENBSD:
+    # keep_client_ip on a quic listener is refused there (checked above): qk and qk6 without it, for the original port
+    # 4443 they get; the listeners on any address bound to the router's (divert-to), and titer's public address
+    # 203.0.113.1, which a client reaches on 4433 without a divert, gets a listener of its own
+    CONF = netlab.divert_listeners(CONF.replace(" keep_client_ip\n", "\n"), quic=True) + \
+        "listen 203.0.113.1:4433 quic name=qp\n"
 CONFFILE = os.path.join(work, "titer.conf")
 open(CONFFILE, "w").write(CONF)
 ERRFILE = os.path.join(work, "titer.err")
 titer_err = open(ERRFILE, "w")
 
 
-def start_titer(conf=CONFFILE):
+def start_titer(conf=CONFFILE, supervised=False):
+    """supervised (the BSDs): under titer-supervise, which makes a binary upgrade there (netlab.supervisor)"""
     n = err_text().count("started ")
-    p = lab.start(None, TITER, "-c", conf, stdout=titer_err, stderr=subprocess.STDOUT)
+    if supervised and not netlab.LINUX:
+        p = netlab.Supervised(lab.start(None, *netlab.supervisor(TITER, work), "-c", conf, stdout=titer_err,
+                                        stderr=subprocess.STDOUT))
+    else:
+        p = lab.start(None, TITER, "-c", conf, stdout=titer_err, stderr=subprocess.STDOUT)
     if not wait_for(lambda: err_text().count("started ") > n, 10):
         print("FAIL titer did not start: " + err_text())
         sys.exit(1)
@@ -240,7 +315,7 @@ def access():
         return []
 
 
-def get(host, addr="10.2.0.2", port=443, timeout=4):
+def get(host, addr=SRV, port=443, timeout=4):
     r = lab.client.run(AIOQUIC_PY, os.path.join(HERE, "h3peer.py"), "client", host, addr, str(port), cert,
                        str(timeout), check=False, timeout=timeout + 10)
     return r.stdout.strip()
@@ -281,21 +356,72 @@ def ms(f):
     return int(f[10].split("=")[1])
 
 
-titer = start_titer()
+titer = start_titer(supervised=True)
 
 # the open-file limit counts 2 descriptors per quic flow (max_connections of them) besides the 6 per TCP
 # connection: a titer started with a soft limit of 1024 raises it to max_connections * 8 + 64 per worker (its kept
 # pipes) + 1024
 FDCONF, FDERR = os.path.join(work, "fd.conf"), os.path.join(work, "fd.err")
-open(FDCONF, "w").write("listen 0.0.0.0:4498 quic\nmax_connections 1000\nworkers 2\n")
-hard = int([l.split() for l in open("/proc/self/limits") if l.startswith("Max open files")][0][4])
-fdp = subprocess.Popen(["prlimit", f"--nofile=1024:{hard}", TITER, "-c", FDCONF], stderr=open(FDERR, "w"))
+if netlab.LINUX:
+    hard = int([l.split() for l in open("/proc/self/limits") if l.startswith("Max open files")][0][4])
+else:
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]       # the system's cap per process (kern.maxfilesperproc)
+# max_connections 1000, fewer where the hard limit is below what those need (OpenBSD: the lab's processes get a
+# quarter of kern.maxfiles, the file table of the whole system), so that the soft limit titer sets is the formula's
+MAXC = 1000 if hard >= 1000 * 8 + 2 * 64 + 1024 else (hard - 2 * 64 - 1024) // 8
+open(FDCONF, "w").write(f"listen 0.0.0.0:4498 quic\nmax_connections {MAXC}\nworkers 2\n")
+KTRACE = os.path.join(work, "fd.ktrace")
+
+
+def nofile_titer(conf, soft, hard, err):
+    """titer started with the open-file limits soft and hard (prlimit on Linux, the shell's ulimit elsewhere)"""
+    if netlab.LINUX:
+        return subprocess.Popen(["prlimit", f"--nofile={soft}:{hard}", TITER, "-c", conf], stderr=open(err, "w"))
+    if netlab.OPENBSD:              # traced: no tool shows another process's limits there (nofile_soft)
+        return subprocess.Popen(["ktrace", "-f", KTRACE, "-t", "ct", "sh", "-c",
+                                 f'ulimit -H -n {hard} && ulimit -S -n {soft} && exec "$0" -c "$1"', TITER, conf],
+                                stderr=open(err, "w"))
+    return subprocess.Popen(["sh", "-c", f'ulimit -H -n {hard} && ulimit -S -n {soft} && exec "$0" -c "$1"', TITER, conf],
+                            stderr=open(err, "w"))
+
+
+def nofile_soft(p):
+    """the soft open-file limit the running process p has (/proc/PID/limits, procstat -l), or None. OpenBSD: the soft
+    limit of the last setrlimit(RLIMIT_NOFILE) of p that succeeded, from its ktrace (nofile_titer; the shell's ulimit
+    before the exec of titer is one: a titer that sets none keeps that one), read after p has ended"""
+    if netlab.LINUX:
+        lim = [l.split() for l in open(f"/proc/{p.pid}/limits") if l.startswith("Max open files")]
+        return int(lim[0][3]) if lim else None
+    if netlab.OPENBSD:
+        p.terminate()
+        p.wait(timeout=10)
+        soft, cur = None, None
+        for l in netlab.sh("kdump", "-f", KTRACE).stdout.splitlines():
+            f = l.split()
+            if len(f) < 3 or f[0] != str(p.pid):
+                continue
+            if f[2] == "CALL":
+                cur = "nofile" if "setrlimit(RLIMIT_NOFILE," in l else None
+            elif f[2] == "STRU" and cur == "nofile" and "struct rlimit" in l:
+                cur = int(re.search(r"cur=(\d+)", l).group(1))
+            elif f[2] == "RET" and f[3:4] == ["setrlimit"] and isinstance(cur, int):
+                soft = cur if f[4:5] == ["0"] else soft
+                cur = None
+        return soft
+    for l in netlab.procstat("-l", p.pid).stdout.splitlines():
+        f = l.split()
+        if len(f) >= 5 and f[2] == "openfiles":
+            return int(f[3])
+    return None
+
+
+fdp = nofile_titer(FDCONF, 1024, hard, FDERR)
 wait_for(lambda: "started" in open(FDERR).read(), 5)
-lim = [l.split() for l in open(f"/proc/{fdp.pid}/limits") if l.startswith("Max open files")]
+lim = nofile_soft(fdp)
 fdp.terminate()
 fdp.wait(timeout=10)
-check("the open-file limit is raised for the quic flows too (max_connections * 8 + 2 * 64 + 1024)",
-      hard >= 9152 and lim and int(lim[0][3]) == 1000 * 8 + 2 * 64 + 1024, (hard, lim, open(FDERR).read()[-300:]))
+check(f"the open-file limit is raised for the quic flows too (max_connections {MAXC} * 8 + 2 * 64 + 1024)",
+      MAXC >= 64 and lim == MAXC * 8 + 2 * 64 + 1024, (hard, MAXC, lim, open(FDERR).read()[-300:]))
 
 # the packaged defaults: under the hard limit the shipped service files set (LimitNOFILE= of titer.service and
 # titer@.service, TITER_NOFILE of the OpenRC script; systemd's own default hard limit, 524288, where a unit sets none)
@@ -314,7 +440,12 @@ def openrc_hard():
     return int(m.group(1)) if m else 0
 
 
-if "dns" in FEATURES:
+if not netlab.LINUX:
+    skip("the open-file limit under the hard limits of the packaged service files",
+         "the files are systemd's LimitNOFILE and OpenRC's TITER_NOFILE; the rc scripts of FreeBSD and OpenBSD set no "
+         "limit (a process is capped at kern.maxfilesperproc there, on OpenBSD at its login class and kern.maxfiles, "
+         "which the first check above runs under)")
+elif "dns" in FEATURES:
     open(FDCONF, "w").write("listen 0.0.0.0:4497 quic\nlisten 127.0.0.1:5397 dns answer=10.9.9.9\nworkers 64\n")
     need = 65536 * 8 + 1024 + 256 + 64 * 32 * 2 + 64
     for what, h in (("titer.service", shipped_hard("packaging/systemd/titer.service", "LimitNOFILE")),
@@ -327,7 +458,7 @@ if "dns" in FEATURES:
             print(f"SKIP {what}: its hard limit {h} is above this process's {hard}", flush=True)
             continue
         open(FDERR, "w").close()
-        fdp = subprocess.Popen(["prlimit", f"--nofile=1024:{h}", TITER, "-c", FDCONF], stderr=open(FDERR, "w"))
+        fdp = nofile_titer(FDCONF, 1024, h, FDERR)
         wait_for(lambda: "started" in open(FDERR).read(), 10)
         lim = [l.split() for l in open(f"/proc/{fdp.pid}/limits") if l.startswith("Max open files")]
         fdp.terminate()
@@ -341,32 +472,77 @@ else:
 
 # ---- refused at the start -------------------------------------------------------------------------
 BUSY = os.path.join(work, "busy.conf")
-open(BUSY, "w").write("listen 0.0.0.0:4433 quic\n")
-r = subprocess.run([TITER, "-c", BUSY], capture_output=True, text=True, timeout=10)
-check("a quic port in use refuses the start", r.returncode == 1 and "listen 0.0.0.0:4433 quic: Address already in use"
-      in r.stderr, (r.returncode, r.stderr[-300:]))
+BUSY_ADDR = "10.1.0.1:4433" if netlab.OPENBSD else "0.0.0.0:4433"       # OpenBSD: the address of the listener q
+open(BUSY, "w").write(f"listen {BUSY_ADDR} quic\n")
+p = subprocess.Popen([TITER, "-c", BUSY], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+try:
+    err = p.communicate(timeout=10)[1]
+except subprocess.TimeoutExpired:           # a titer that started: it is stopped
+    p.terminate()
+    try:
+        err = p.communicate(timeout=5)[1]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        err = p.communicate()[1]
+check("a quic port in use refuses the start", p.returncode == 1 and f"listen {BUSY_ADDR} quic: Address already in use"
+      in err, (p.returncode, err[-300:]))
 open(BUSY, "w").write("listen 0.0.0.0:4499 quic\n")
-r = subprocess.run(["setpriv", "--bounding-set=-net_admin,-net_raw", "--inh-caps=-net_admin,-net_raw", TITER, "-c", BUSY],
-                   capture_output=True, text=True, timeout=10)
-check("without CAP_NET_ADMIN and CAP_NET_RAW a quic listener refuses the start, and says why",
-      r.returncode == 1 and "listen 0.0.0.0:4499 quic: needs CAP_NET_ADMIN or CAP_NET_RAW (IP_TRANSPARENT)" in r.stderr,
-      (r.returncode, r.stderr[-300:]))
+if netlab.LINUX:
+    r = subprocess.run(["setpriv", "--bounding-set=-net_admin,-net_raw", "--inh-caps=-net_admin,-net_raw", TITER, "-c", BUSY],
+                       capture_output=True, text=True, timeout=10)
+    check("without CAP_NET_ADMIN and CAP_NET_RAW a quic listener refuses the start, and says why",
+          r.returncode == 1 and "listen 0.0.0.0:4499 quic: needs CAP_NET_ADMIN or CAP_NET_RAW (IP_TRANSPARENT)" in r.stderr,
+          (r.returncode, r.stderr[-300:]))
+elif netlab.OPENBSD:
+    # OpenBSD: divert-to gives each datagram's original destination, and titer-opener (here for the user nobody) makes
+    # the reply sockets: a titer without root starts and asks it at the start, without an error
+    import pwd
+    os.chmod(work, 0o755)
+    os.chmod(BUSY, 0o644)
+    p = subprocess.Popen(netlab.as_user(pwd.getpwnam("nobody").pw_uid) + [TITER, "-c", BUSY], stderr=subprocess.PIPE,
+                         text=True)
+    wait_for(lambda: p.poll() is not None, 1.0)
+    p.terminate()
+    try:
+        err = p.communicate(timeout=10)[1]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        err = p.communicate()[1]
+    os.chmod(work, 0o700)
+    check("without root a quic listener starts, and titer-opener serves it (no error at its start)",
+          re.search(r"started \d+ worker\(s\), 1 listener\(s\)", err) and "titer[error]" not in err and
+          "dropped until it runs" not in err, err[-400:])
+else:
+    # FreeBSD: pf's original destinations come from /dev/pf, which only root opens; a titer without root starts and says so
+    os.chmod(work, 0o755)
+    os.chmod(BUSY, 0o644)
+    p = subprocess.Popen(netlab.as_user(65534) + [TITER, "-c", BUSY], stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: p.poll() is not None, 1.0)
+    p.terminate()
+    try:
+        err = p.communicate(timeout=10)[1]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        err = p.communicate()[1]
+    os.chmod(work, 0o700)
+    check("without root a quic listener starts and says that pf's original destinations are not readable (/dev/pf)",
+          re.search(r"started \d+ worker\(s\), 1 listener\(s\)", err) and "the original destinations of pf rdr-to are not readable: /dev/pf: Permission denied" in err, err[-400:])
 
 # ---- allowed, denied, routed ---------------------------------------------------------------------
 body = get("a.test.example")
 check("an allowed name over IPv4: the server it asked for answers (titer's flow socket as client)",
       body == "a.test.example 10.2.0.2 443 10.2.0.1", body)
 check("'log' on the rule logs the decision, with the client's address and port",
-      re.search(r"^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3} )?titer\[info\]: quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:443 a\.test\.example: rule$", err_text(), re.M),
+      re.search(r"^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3} )?titer\[info\]: quic 10\.1\.0\.2:\d+ -> " + SRV_RE + r":443 a\.test\.example: rule$", err_text(), re.M),
       err_text()[-400:])
-body6 = get("b.test.example", "fd02::2")
+body6 = get("b.test.example", SRV6)
 check("over IPv6", body6 == "b.test.example fd02::2 443 fd02::1", body6)
 n_srv = len(server_lines())
 body = get("blocked.test.example", timeout=2)
 check("a denied name gets nothing", body == "ERROR timeout", body)
 check("and the server sees nothing of it", len(server_lines()) == n_srv, server_lines()[n_srv:])
 check("'log' on a deny rule logs the denial",
-      re.search(r"quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:443 blocked\.test\.example: denied$", err_text(), re.M),
+      re.search(r"quic 10\.1\.0\.2:\d+ -> " + SRV_RE + r":443 blocked\.test\.example: denied$", err_text(), re.M),
       err_text()[-400:])
 body = get("up.test.example")
 check("an upstream rule: the flow goes to the upstream", body == "up.test.example 10.2.0.3 443 10.2.0.1", body)
@@ -380,13 +556,13 @@ check("no rule matches: the default verdict (deny), rule=0, and nothing logged",
       "other.example.org" not in err_text(), (body, fields("other.example.org")))
 body = get("cidr.test.example", timeout=2)
 check("a client network rule (10.1.0.0/24) denies an IPv4 client", body == "ERROR timeout", body)
-body = get("cidr.test.example", "fd02::2", timeout=2)
+body = get("cidr.test.example", SRV6, timeout=2)
 check("and one for fd01::/64 an IPv6 client", body == "ERROR timeout", body)
 body = get("cidr1.test.example", timeout=2)
-body6 = get("cidr1.test.example", "fd02::2", timeout=2)
+body6 = get("cidr1.test.example", SRV6, timeout=2)
 check("the client's whole address counts (10.1.0.2/32, fd01::2/128)", body == body6 == "ERROR timeout", (body, body6))
 body = get("cidrno.test.example")
-body6 = get("cidrno.test.example", "fd02::2")
+body6 = get("cidrno.test.example", SRV6)
 check("client networks the clients are not in do not match (IPv4 and IPv6)",
       body.startswith("cidrno.test.example 10.2.0.2") and body6.startswith("cidrno.test.example fd02::2"), (body, body6))
 body = get("loop.test.example", timeout=2)
@@ -422,9 +598,9 @@ check("the same over IPv6 (fd01::10), to an upstream on a local address of titer
 r = udp([b"dual"], "10.1.0.1", 4437)
 check("a dual-stack listener: an IPv4 client sent to titer, answered from 10.1.0.1:4437",
       r[0] and r[0][0].startswith(b"echo:dual from 10.2.0.1:") and r[0][1] == "10.1.0.1:4437", r)
-r = udp([b"dualtp"], "10.2.0.2", 8444)
+r = udp([b"dualtp"], SRV, 8444)
 check("and an IPv4 flow it gets by TPROXY, answered from the original destination",
-      r[0] and r[0][0].startswith(b"echo:dualtp from 10.2.0.1:") and r[0][1] == "10.2.0.2:8444", r)
+      r[0] and r[0][0].startswith(b"echo:dualtp from 10.2.0.1:") and r[0][1] == f"{SRV}:8444", r)
 
 # ---- names resolved for flows, keep_client_ip -----------------------------------------------------
 body = get("sni.test.example", "10.1.0.1", 4433)
@@ -459,49 +635,62 @@ check("sent to a public address of titer's without an upstream: refused without 
 r = udp([b"plain"], "10.1.0.1", 4433, port=40103, wait=0.5)
 check("plain UDP to titer's own address without an upstream: no name to resolve, no-destination",
       r == [None] and wait_for(lambda: fields(port=40103, result="no-destination"), 3), (r, fields(port=40103)))
-body = get("k.test.example", "10.2.0.2", 4443)
-check("keep_client_ip on a quic listener: the server sees the client's own address (10.1.0.2), titer decided the flow",
-      body == "k.test.example 10.2.0.2 4443 10.1.0.2" and
-      re.search(r"quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:4443 k\.test\.example: rule", err_text()), (body, err_text()[-300:]))
-body = get("k6.test.example", "fd02::2", 4443)
-check("over IPv6 (fd01::2), to an upstream given by name", body == "k6.test.example fd02::2 4443 fd01::2" and
-      re.search(r"quic \[fd01::2\]:\d+ -> \[fd02::2\]:4443 k6\.test\.example: rule", err_text()), (body, err_text()[-300:]))
-body = get("k2.test.example", "10.1.0.1", 4434, timeout=2)
-check("keep_client_ip: a flow sent to titer's own address is refused (nothing to answer from)",
-      body == "ERROR timeout" and wait_for(lambda: fields("k2.test.example", "refused"), 3) and
-      "k2.test.example: refused: keep_client_ip does not apply to a flow sent to titer's own address" in err_text(),
-      (body, err_text()[-300:]))
+if netlab.OPENBSD:
+    for what in ("keep_client_ip on a quic listener: the server sees the client's own address (10.1.0.2), titer decided the flow",
+                 "over IPv6 (fd01::2), to an upstream given by name",
+                 "keep_client_ip: a flow sent to titer's own address is refused (nothing to answer from)"):
+        skip(what, "keep_client_ip on a quic listener is refused on OpenBSD (pf sends no UDP answer to the client's "
+             "address back to titer; the refusal is checked above)")
+else:
+    body = get("k.test.example", "10.2.0.2", 4443)
+    check("keep_client_ip on a quic listener: the server sees the client's own address (10.1.0.2), titer decided the flow",
+          body == "k.test.example 10.2.0.2 4443 10.1.0.2" and
+          re.search(r"quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:4443 k\.test\.example: rule", err_text()), (body, err_text()[-300:]))
+    body = get("k6.test.example", "fd02::2", 4443)
+    check("over IPv6 (fd01::2), to an upstream given by name", body == "k6.test.example fd02::2 4443 fd01::2" and
+          re.search(r"quic \[fd01::2\]:\d+ -> \[fd02::2\]:4443 k6\.test\.example: rule", err_text()), (body, err_text()[-300:]))
+    body = get("k2.test.example", "10.1.0.1", 4434, timeout=2)
+    check("keep_client_ip: a flow sent to titer's own address is refused (nothing to answer from)",
+          body == "ERROR timeout" and wait_for(lambda: fields("k2.test.example", "refused"), 3) and
+          "k2.test.example: refused: keep_client_ip does not apply to a flow sent to titer's own address" in err_text(),
+          (body, err_text()[-300:]))
 
 # ---- plain UDP ------------------------------------------------------------------------------------
-for address, source, family, sport in (("10.2.0.2", "10.1.0.2", "4", 40104), ("fd02::2", "fd01::2", "6", 40105)):
+for address, source, family, sport in ((SRV, "10.1.0.2", "4", 40104), (SRV6, "fd01::2", "6", 40105)):
     client = source if family == "4" else f"[{source}]"
     result = udp([b"plain"], address, 4443, port=sport, src=source, fam=family, wait=0.3)
     check(f"IPv{family} plain UDP refused by original port 4443 on listener port 4434",
           result == [None] and wait_for(lambda: fields(port=sport, client=client, result="denied"), 3), (result, fields(port=sport, client=client)))
-r = udp([b"hi", b"", b"again"], "10.2.0.2", 8443, port=40100)
+    # the rule that decided it is 'proto udp udp_port 4443 -> deny' (L-FW-04), not the default deny
+    fd = fields(port=sport, client=client, result="denied")
+    check(f"IPv{family} the refusal is the udp_port rule's (rule {UDP_PORT_RULE}), on the original port 4443, as proto udp",
+          fd and fd[0][5] == "udp" and fd[0][6] == f"rule={UDP_PORT_RULE}" and fd[0][3].endswith(":4443"), fd)
+r = udp([b"hi", b"", b"again"], SRV, 8443, port=40100)
 check("plain UDP is decided as proto udp and relayed; the answer comes from the server's address",
-      r[0] and re.fullmatch(rb"echo:hi from 10\.2\.0\.1:\d+", r[0][0]) and r[0][1] == "10.2.0.2:8443", r)
-check("an empty datagram is relayed both ways", r[1] == (b"", "10.2.0.2:8443"), r)
+      r[0] and re.fullmatch(rb"echo:hi from 10\.2\.0\.1:\d+", r[0][0]) and r[0][1] == f"{SRV}:8443", r)
+check("an empty datagram is relayed both ways", r[1] == (b"", f"{SRV}:8443"), r)
 check("and the flow goes on after it", r[2] and r[2][0].startswith(b"echo:again"), r)
-udp([b""], "10.2.0.2", 8443, port=40101, wait=0.2)
+udp([b""], SRV, 8443, port=40101, wait=0.2)
 udp([b"x"], "10.1.0.1", 8443, port=40102, wait=0.2)
 
 # ---- the access log, accounting and deny events --------------------------------------------------
 f = fields("blocked.test.example", "denied")
-check("a denied flow is logged at once as denied, proto quic", f and f[0][5] == "quic" and f[0][3] == "10.2.0.2:443",
+check("a denied flow is logged at once as denied, proto quic", f and f[0][5] == "quic" and f[0][3] == f"{SRV}:443",
       access()[-5:])
 ok = wait_for(lambda: fields("a.test.example", "closed"), 8)
 f = fields("a.test.example", "closed")
 check("an allowed flow ends after idle_timeout (3 s), logged with its bytes both ways",
-      ok and f[0][1] == "q" and f[0][3] == "10.2.0.2:443" and int(f[0][8].split("=")[1]) > 1200 and
+      ok and f[0][1] == "q" and f[0][3] == f"{SRV}:443" and int(f[0][8].split("=")[1]) > 1200 and
       int(f[0][9].split("=")[1]) > 1000 and 3000 <= ms(f[0]) < 6000, f)
 ok = wait_for(lambda: fields("b.test.example", "closed"), 5)
 f = fields("b.test.example", "closed")
-check("the IPv6 flow too, on listener q6", ok and f[0][1] == "q6" and f[0][3] == "[fd02::2]:443", f)
+check("the IPv6 flow too, on listener q6", ok and f[0][1] == "q6" and f[0][3] == f"[{SRV6}]:443", f)
 ok = wait_for(lambda: fields(port=40100, result="closed"), 6)
 f = fields(port=40100, result="closed")
 check("the plain UDP flow: proto udp, no host, the bytes of all three datagrams",
       ok and f[0][4] == "-" and f[0][5] == "udp" and f[0][8] == "up=7" and int(f[0][9].split("=")[1]) > 30, f)
+check(f"plain UDP to the original port 8443 is not the udp_port 4443 rule's: decided by 'proto udp -> allow' (rule {UDP_ALLOW_RULE}), "
+      "relayed", ok and f[0][6] == f"rule={UDP_ALLOW_RULE}" and f[0][7] == "closed" and f[0][3] == f"{SRV}:8443", f)
 check("a zero-length first datagram makes no flow", not fields(port=40101), fields(port=40101))
 f = fields(port=40102)
 check("a flow TPROXY sends to titer's own machine (10.1.0.1:8443) is refused as a loop: relayed, it would come "
@@ -530,7 +719,7 @@ if "events" in FEATURES:
 from quicinit import HELLO, crypto, hkdf_label, initial  # noqa: E402
 
 
-def send_raw(datagrams, port, dst="10.2.0.2", dport=443, gap=0.02):
+def send_raw(datagrams, port, dst=SRV, dport=443, gap=0.02):
     code = (f"import socket,sys,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
             f"s.bind(('10.1.0.2',{port}))\n"
             f"for h in sys.argv[1:]:\n s.sendto(bytes.fromhex(h),('{dst}',{dport}))\n time.sleep({gap})\n")
@@ -558,9 +747,9 @@ TWO = (r"import socket,sys,time" "\n"
        r"s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)" "\n"
        r"s.bind(('10.1.0.2',int(sys.argv[1])))" "\n"
        r"first,then=sys.argv[2].split(','),sys.argv[3].split(',')" "\n"
-       r"for h in first:" "\n" r" s.sendto(bytes.fromhex(h),('10.2.0.2',443)); time.sleep(0.02)" "\n"
+       r"for h in first:" "\n" r" s.sendto(bytes.fromhex(h),('" + SRV + r"',443)); time.sleep(0.02)" "\n"
        r"print('sent',flush=True); sys.stdin.readline()" "\n"
-       r"for h in then:" "\n" r" s.sendto(bytes.fromhex(h),('10.2.0.2',443)); time.sleep(0.02)" "\n"
+       r"for h in then:" "\n" r" s.sendto(bytes.fromhex(h),('" + SRV + r"',443)); time.sleep(0.02)" "\n"
        r"print('done',flush=True)" "\n")
 
 
@@ -594,7 +783,7 @@ check("an empty datagram is not read: the hello after it from the same port is d
 # server would answer it (a CONNECTION_CLOSE at least: ALPN "alpn" is not h3).
 ANSWER = ("import socket,sys,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
           "s.bind(('10.1.0.2',int(sys.argv[1])))\n"
-          "for h in sys.argv[2:]:\n s.sendto(bytes.fromhex(h),('10.2.0.2',443))\n time.sleep(0.2)\n"
+          f"for h in sys.argv[2:]:\n s.sendto(bytes.fromhex(h),('{SRV}',443))\n time.sleep(0.2)\n"
           "s.settimeout(1.5)\ntry:\n s.recv(2000)\n print('answer')\nexcept socket.timeout:\n print('none')\n")
 for port, first, what in ((40010, b"junk" * 300, "junk"),):
     r = lab.client.run(sys.executable, "-I", "-c", ANSWER, str(port), first.hex(), initial(dcid, 1, crypto(0, HELLO)).hex(),
@@ -618,13 +807,14 @@ check("and for 7 datagrams of 8 KB, dropped as bad-hello when the 8th makes 64 K
       none7 and wait_for(lambda: fields(port=40005, result="bad-hello"), 2), fields(port=40005))
 
 # the flows waiting for a hello are capped: 300 incomplete hellos, 30 from each of 10 client addresses
-# (each below its share of 32; paced: the listener's receive buffer holds about 200 datagrams)
+# (each below its share of 32; paced: the listener's receive buffer holds about 200 datagrams; 30 ms after every
+# tenth, a pause the scheduler's tick (10 ms on OpenBSD) does not stretch beyond hello_timeout for the 300)
 for x in [21] + list(range(31, 41)):
-    lab.client.run("ip", "addr", "add", f"10.1.0.{x}/24", "dev", "c1")
+    netlab.addr_add(lab.client, "c1", f"10.1.0.{x}/24")
 n_ht = len(fields(result="hello-timeout"))
 code = ("import socket,sys,time\nd=bytes.fromhex(sys.argv[1])\nss=[]\n"
         "for x in range(31,41):\n for p in range(41000,41030):\n  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
-        "  s.bind(('10.1.0.%d'%x,p))\n  s.sendto(d,('10.2.0.2',443))\n  ss.append(s)\n  time.sleep(0.003)\n")
+        f"  s.bind(('10.1.0.%d'%x,p))\n  s.sendto(d,('{SRV}',443))\n  ss.append(s)\n  p%10==9 and time.sleep(0.03)\n")
 lab.client.run(sys.executable, "-I", "-c", code, initial(dcid, 0, crypto(0, HELLO[:100])).hex(), check=False)
 ok = wait_for(lambda: re.search(r"titer\[warn\]: quic: \d+ new flow\(s\) dropped: \d+ flows, 256 waiting", err_text()), 3)
 check("at most 256 flows wait for a hello; more are dropped, with a warning", ok, err_text()[-300:])
@@ -639,10 +829,10 @@ check("then new flows are taken again", body.startswith("a2.test.example 10.2.0.
 n_ht = len(fields(result="hello-timeout"))
 code = ("import socket,sys,time\nd=bytes.fromhex(sys.argv[1])\nss=[]\n"
         "for p in range(41400,41440):\n s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n s.bind(('10.1.0.2',p))\n"
-        " s.sendto(d,('10.2.0.2',443))\n ss.append(s)\n time.sleep(0.003)\n")
+        f" s.sendto(d,('{SRV}',443))\n ss.append(s)\n p%10==9 and time.sleep(0.03)\n")
 lab.client.run(sys.executable, "-I", "-c", code, initial(dcid, 0, crypto(0, HELLO[:100])).hex(), check=False)
-mine = udp([b"own"], "10.2.0.2", 8443, port=41500, wait=1)
-other = udp([b"other"], "10.2.0.2", 8443, port=41501, src="10.1.0.21", wait=3)
+mine = udp([b"own"], SRV, 8443, port=41500, wait=1)
+other = udp([b"other"], SRV, 8443, port=41501, src="10.1.0.21", wait=3)
 wait_for(lambda: len(fields(result="hello-timeout")) - n_ht >= 32, 6)
 ports = sorted(int(f[2].split(":")[1]) for f in fields(result="hello-timeout")[n_ht:] if f[2].startswith("10.1.0.2:"))
 check("one client address has at most 32 flows waiting for a hello: its next ones are dropped, another "
@@ -668,7 +858,7 @@ if chrome and os.environ.get("TITER_TEST_CHROME", "1") != "0":
         t0 = time.monotonic()       # once in 2800 runs under the load of mutation testing); a wrong page fails
         r = lab.client.run(chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
                            f"--user-data-dir={prof}", "--enable-quic", "--origin-to-force-quic-on=web.test.example:443",
-                           "--host-resolver-rules=MAP web.test.example 10.2.0.2",
+                           f"--host-resolver-rules=MAP web.test.example {SRV}",
                            f"--ignore-certificate-errors-spki-list={spki}",
                            "--dump-dom", "https://web.test.example/", check=False, timeout=60,
                            env=dict(os.environ, HOME=prof))
@@ -678,7 +868,7 @@ if chrome and os.environ.get("TITER_TEST_CHROME", "1") != "0":
     check("Chrome over HTTP/3 through titer: the page of the name it asked for",
           "web.test.example 10.2.0.2 443 10.2.0.1" in r.stdout, (tries, r.stdout[-300:], r.stderr[-500:]))
     check("and titer decided it by the name in Chrome's QUIC Initials (the server speaks only QUIC)",
-          re.search(r"quic 10\.1\.0\.2:\d+ -> 10\.2\.0\.2:443 web\.test\.example: rule", err_text()) is not None,
+          re.search(r"quic 10\.1\.0\.2:\d+ -> " + SRV_RE + r":443 web\.test\.example: rule", err_text()) is not None,
           err_text()[-300:])
 
 
@@ -918,7 +1108,7 @@ def holder(port, go, n_after=1, every=0.0):
     """A client flow: 'before' at once, then (when the file go exists) n_after datagrams, every s apart."""
     code = ("import os,socket,sys,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
             f"s.bind(('10.1.0.2',{port}))\ns.settimeout(3)\n"
-            "def ask(m):\n s.sendto(m,('10.2.0.2',8443))\n"
+            f"def ask(m):\n s.sendto(m,('{SRV}',8443))\n"
             " try:\n  print(s.recv(999).decode(),flush=True)\n except OSError:\n  print('none',flush=True)\n"
             f"ask(b'before')\nend=time.time()+30\nwhile not os.path.exists('{go}') and time.time()<end:\n time.sleep(0.02)\n"
             f"for i in range({n_after}):\n ask(b'after')\n time.sleep({every})\n")
@@ -926,9 +1116,45 @@ def holder(port, go, n_after=1, every=0.0):
     return lab.start(lab.client, sys.executable, "-I", "-c", code, stdout=out), os.path.join(work, f"holder{port}.out")
 
 
+def ended(pid):
+    if not netlab.LINUX:
+        return not netlab.alive(pid)
+    try:
+        return open(f"/proc/{pid}/stat").read().split(") ", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True
+
+
+def bsd_sockets(proto):
+    """FreeBSD: the sockets of this jail (sockstat -i) as (pid, local, foreign, id, command) of the IPv4 `proto` ones; id
+    is the socket's inp_gencnt, the same for every process that holds it. OpenBSD: those of the router's routing domain
+    from fstat(1), which names a TCP socket's protocol control block (the id) but no UDP one's: a UDP socket's id is its
+    local and foreign address (a connected socket's are its own; an unconnected one's are those of every socket bound
+    there)"""
+    out = []
+    if netlab.OPENBSD:
+        dom = str(netlab.router_rdomain())
+        for l in netlab.sh("fstat").stdout.splitlines():
+            f = l.split()      # USER CMD PID FD internet[6] stream|dgram tcp|udp [PCB] LOCAL [<-- FOREIGN] [rtable N]
+            if len(f) < 8 or f[4] != "internet" or f[6] != proto or "rtable" not in f or f[f.index("rtable") + 1] != dom:
+                continue
+            rest = f[7:f.index("rtable")]
+            pcb = rest.pop(0) if rest[0].startswith("0x") else None
+            loc, fo = rest[0], (rest[2] if len(rest) >= 3 and rest[1] in ("<--", "-->", "<->") else "*:*")
+            out.append((int(f[2]), loc, fo, pcb or f"{loc}|{fo}", f[1]))
+        return out
+    for l in netlab.sh("sockstat", "-4", "-i", "-P", proto).stdout.splitlines()[1:]:
+        f = l.split()          # a socket of no process (closing, its last descriptor gone) has ?? for user and pid
+        if len(f) >= 8 and f[2].isdigit():
+            out.append((int(f[2]), f[5], f[6], f[7], f[1]))
+    return out
+
+
 def tcp_listeners(port):
-    """inodes of the listening TCP sockets on port (this namespace)"""
+    """ids of the listening TCP sockets on port (this namespace)"""
     out = set()
+    if not netlab.LINUX:
+        return {i for _, loc, fo, i, _c in bsd_sockets("tcp") if loc.endswith(f":{port}") and fo == "*:*"}
     for l in open("/proc/net/tcp").read().splitlines()[1:]:
         f = l.split()
         if f[1].endswith(f":{port:04X}") and f[3] == "0A":
@@ -953,8 +1179,8 @@ if "upgrade" in FEATURES:
     quic = [l for l in lines if " quic " in l]
     open(CONFFILE, "w").write("".join(quic[::-1] + [l for l in lines if " quic " not in l]))
     os.kill(old, signal.SIGUSR2)
-    ok = wait_for(lambda: err_text().count("quic: the UDP socket from the previous titer") == 7, 10)
-    check("a binary upgrade hands every quic socket over (seven listeners, a TCP one on the same address)", ok,
+    ok = wait_for(lambda: err_text().count("quic: the UDP socket from the previous titer") == len(quic), 10)
+    check(f"a binary upgrade hands every quic socket over ({len(quic)} listeners, a TCP one on the same address)", ok,
           err_text()[-600:])
     check("the old titer is still there while its flow is in use", titer.poll() is None)
     open(go, "w").close()
@@ -988,8 +1214,7 @@ if "upgrade" in FEATURES:
     open(go2, "w").close()
     os.kill(second, signal.SIGUSR2)
     t0 = time.monotonic()
-    ok = wait_for(lambda: not os.path.exists(f"/proc/{second}") or
-                  open(f"/proc/{second}/stat").read().split()[2] == "Z", 8)
+    ok = wait_for(lambda: ended(second), 8)
     took = time.monotonic() - t0
     check("drain_timeout ends a busy flow of the old titer: it exits after about 1 s",
           ok and 0.8 < took < 4, took)
@@ -1010,6 +1235,10 @@ def udp_socks(local=None, remote=None):
         ip, port = a.rsplit(":", 1)
         return "%08X:%04X" % (struct.unpack("<I", socket.inet_aton(ip))[0], int(port))
     out = set()
+    if not netlab.LINUX:
+        star = lambda a: ("*:*" if a == "0.0.0.0:0" else a.replace("0.0.0.0:", "*:")) if a else a   # noqa: E731  (sockstat's)
+        return {i for _, loc, fo, i, _c in bsd_sockets("udp") if (local is None or loc == star(local)) and
+                (remote is None or fo == star(remote))}
     for l in open("/proc/net/udp").read().splitlines()[1:]:
         f = l.split()
         if (local is None or f[1] == hx(local)) and (remote is None or f[2] == hx(remote)):
@@ -1019,6 +1248,9 @@ def udp_socks(local=None, remote=None):
 
 def holders_of(inodes):
     """pids of the processes with a descriptor of one of these sockets"""
+    if not netlab.LINUX:
+        # the titers' (not titer-supervise's, which holds the listeners too: they are handed to it)
+        return {pid for pid, _, _, i, c in bsd_sockets("udp") + bsd_sockets("tcp") if i in inodes and c == os.path.basename(TITER)}
     want, out = {f"socket:[{i}]" for i in inodes}, set()
     for d in os.listdir("/proc"):
         if not d.isdigit():
@@ -1033,13 +1265,6 @@ def holders_of(inodes):
     return out
 
 
-def ended(pid):
-    try:
-        return open(f"/proc/{pid}/stat").read().split(") ", 1)[1].split()[0] == "Z"
-    except OSError:
-        return True
-
-
 if "upgrade" in FEATURES:
     # the old titers end their flows at idle_timeout (3 s), not at a drain_timeout (0: none; the default is 30 s)
     keep = [l for l in open(CONFFILE).readlines() if not l.startswith("drain_timeout")]
@@ -1048,18 +1273,22 @@ if "upgrade" in FEATURES:
     n_re = err_text().count("reloaded (SIGHUP)")
     os.kill(cur, signal.SIGHUP)                             # the titer in use too
     wait_for(lambda: err_text().count("reloaded (SIGHUP)") > n_re, 5)
-    lsock = udp_socks("0.0.0.0:4433", "0.0.0.0:0")          # the quic listener's socket (handed over each time)
+    # the quic listener's socket (handed over each time; OpenBSD: bound to the router's address, divert-to)
+    lsock = udp_socks(("10.1.0.1" if netlab.OPENBSD else "0.0.0.0") + ":4433", "0.0.0.0:0")
     bad, olds, t0 = [], [], time.monotonic()
     for i in range(ROUNDS):
         port, go = 42100 + i, os.path.join(work, f"go-r{i}")
         hp, hout = holder(port, go)
         ok = wait_for(lambda: "echo:before" in open(hout).read(), 5)
         before = open(hout).read().split()
-        up = udp_socks(before[2], "10.2.0.2:8443") if ok and len(before) >= 3 else set()
+        up = udp_socks(before[2], f"{SRV}:8443") if ok and len(before) >= 3 else set()
         own = holders_of(up)
         if not (ok and up and own == {cur} and holders_of(lsock) == {cur}):
-            bad.append((i, "the new flow is not relayed by the titer that holds the listener", before, up, own, cur))
+            bad.append((i, "the new flow is not relayed by the titer that holds the listener", before, up, own, cur,
+                        holders_of(lsock), lsock, [r for r in bsd_sockets("udp") if ":4433" in r[1]] if not netlab.LINUX else None))
             break
+        if not netlab.LINUX:        # titer-supervise keeps 8 titers at most (the one that serves, a new one, those draining)
+            wait_for(lambda: len(netlab.supervised_pids(titer.sup.pid)) < 8, 15)
         os.kill(cur, signal.SIGUSR2)
         ok = wait_for(lambda: new_pid(n_up) is not None, 10)
         nxt = new_pid(n_up)
@@ -1094,6 +1323,9 @@ if "upgrade" in FEATURES:
 
 
 def titers():
+    if not netlab.LINUX:
+        rows = (l.split(None, 2) for l in netlab.sh("ps", "-axo", "pid=", "-o", "stat=", "-o", "comm=").stdout.splitlines())
+        return [int(r[0]) for r in rows if len(r) == 3 and r[2] == os.path.basename(TITER) and not r[1].startswith("Z")]
     return [int(d) for d in os.listdir("/proc") if d.isdigit() and os.path.exists(f"/proc/{d}/exe") and
             os.path.realpath(f"/proc/{d}/exe") == os.path.realpath(TITER) and
             open(f"/proc/{d}/stat").read().split()[2] != "Z"]
@@ -1119,12 +1351,12 @@ ACCESS2 = os.path.join(work, "access2.log")
 CONF2 = os.path.join(work, "titer2.conf")
 RULES2 = os.path.join(work, "rules2")
 open(RULES2, "w").write("host nothing.example -> deny\n")      # no rule matches: the default (allow)
-open(CONF2, "w").write(f"listen 0.0.0.0:4433 quic name=q\nrules {RULES2}\naccess_log {ACCESS2} json\n"
-                       "idle_timeout 8s\nmax_connections 2\n")
+open(CONF2, "w").write(netlab.divert_listeners("listen 0.0.0.0:4433 quic name=q\n", quic=True) +
+                       f"rules {RULES2}\naccess_log {ACCESS2} json\nidle_timeout 8s\nmax_connections 2\n")
 start_titer(CONF2)
-a = udp([b"one"], "10.2.0.2", 8443, port=43001, wait=3)
-b = udp([b"two"], "10.2.0.2", 8443, port=43002, wait=3)
-c = udp([b"three"], "10.2.0.2", 8443, port=43003, wait=1)
+a = udp([b"one"], SRV, 8443, port=43001, wait=3)
+b = udp([b"two"], SRV, 8443, port=43002, wait=3)
+c = udp([b"three"], SRV, 8443, port=43003, wait=1)
 first_drop = time.monotonic()
 check("max_connections 2: two flows are relayed, a third gets nothing while they last",
       a[0] and b[0] and c == [None], (a, b, c))
@@ -1138,23 +1370,24 @@ except ValueError:
 check("the JSON access log: one object per line, with the flow's fields (allowed by the default: rule 0)",
       ok and text.endswith("\n") and len(recs) == 2 and all(r["proto"] == "udp" and r["result"] == "closed" and
       r["rule"] == 0 and
-      r["listener"] == "q" and r["dst"] == "10.2.0.2:8443" and r["up"] == 3 for r in recs), text)
+      r["listener"] == "q" and r["dst"] == f"{SRV}:8443" and r["up"] == 3 for r in recs), text)
 time.sleep(max(0.0, first_drop + 10.5 - time.monotonic()))     # the warning comes again after 10 s
-udp([b"four"], "10.2.0.2", 8443, port=43004, wait=1)
-udp([b"five"], "10.2.0.2", 8443, port=43005, wait=1)
-udp([b"six"], "10.2.0.2", 8443, port=43006, wait=1)
+udp([b"four"], SRV, 8443, port=43004, wait=1)
+udp([b"five"], SRV, 8443, port=43005, wait=1)
+udp([b"six"], SRV, 8443, port=43006, wait=1)
 check("10 s later the warning comes again, with the flows dropped since",
       len(re.findall(r"quic: 1 new flow\(s\) dropped: 2 flows", err_text())) == 2, err_text()[-400:])
 check("every titer stops on SIGTERM", stop_all())
 
 # ---- max_connections_per_client counts a client's quic flows ---------------------------------------------
 CONF_PC = os.path.join(work, "titer-pc.conf")
-open(CONF_PC, "w").write(f"listen 0.0.0.0:4433 quic name=q\nrules {RULES2}\nidle_timeout 8s\nmax_connections_per_client 2\n")
+open(CONF_PC, "w").write(netlab.divert_listeners("listen 0.0.0.0:4433 quic name=q\n", quic=True) +
+                         f"rules {RULES2}\nidle_timeout 8s\nmax_connections_per_client 2\n")
 start_titer(CONF_PC)
-a = udp([b"one"], "10.2.0.2", 8443, port=43101, wait=3)
-b = udp([b"two"], "10.2.0.2", 8443, port=43102, wait=3)
-c = udp([b"three"], "10.2.0.2", 8443, port=43103, wait=1)
-d = udp([b"four"], "10.2.0.2", 8443, port=43104, src="10.1.0.21", wait=3)
+a = udp([b"one"], SRV, 8443, port=43101, wait=3)
+b = udp([b"two"], SRV, 8443, port=43102, wait=3)
+c = udp([b"three"], SRV, 8443, port=43103, wait=1)
+d = udp([b"four"], SRV, 8443, port=43104, src="10.1.0.21", wait=3)
 check("max_connections_per_client 2: a client's two quic flows are relayed, its third gets nothing, another "
       "client's flow is relayed", a[0] and b[0] and c == [None] and d[0], (a, b, c, d))
 check("every titer stops on SIGTERM", stop_all())
@@ -1168,8 +1401,9 @@ open(rconf, "w").write("nameserver 10.2.0.2\noptions timeout:5 attempts:1\n")
 netlab.etc_file(rconf, "/etc/resolv.conf")
 open(nss_file, "w").write("hosts: files dns\n")      # the bind mount shows the new text; titer starts after it
 CONF3 = os.path.join(work, "titer3.conf")
-open(CONF3, "w").write(f"listen 0.0.0.0:4433 quic name=q\nrules {RULES2}\naccess_log {ACCESS}\nopen_proxy yes\n"
-                       "connect_timeout 1s\nidle_timeout 3s\nlog_level info\n")
+open(CONF3, "w").write(netlab.divert_listeners("listen 0.0.0.0:4433 quic name=q\n", quic=True) +
+                       ("listen 203.0.113.1:4433 quic name=qp\n" if netlab.OPENBSD else "") +
+                       f"rules {RULES2}\naccess_log {ACCESS}\nopen_proxy yes\nconnect_timeout 1s\nidle_timeout 3s\nlog_level info\n")
 start_titer(CONF3)
 body = get("pub.test.example", "203.0.113.1", 4433)
 check("open_proxy yes: a flow sent to a public address of titer's is resolved by its name",
@@ -1190,5 +1424,5 @@ check("no errors in titer's log", not re.search(r"Sanitizer|runtime error|seccom
 if failed:                                       # what titer did, for a failure seen once under load
     print("titer's log (end):\n" + err_text()[-4000:])
     print("access log (end):\n" + "".join(open(ACCESS).readlines()[-60:]) if os.path.exists(ACCESS) else "no access log")
-print(f"{os.path.relpath(__file__)}: {passed}/{passed + failed} checks passed")
+print(f"{os.path.relpath(__file__)}: {passed}/{passed + failed} checks passed" + (f", {skipped} skipped" if skipped else ""))
 sys.exit(1 if failed else 0)

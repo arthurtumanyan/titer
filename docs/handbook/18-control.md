@@ -66,7 +66,7 @@ titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 3 rule(s) fr
 
 Some traffic from a client first, and one long connection that stays open:
 
-```sh lab client
+```sh lab client os=linux
 curl -s -o /dev/null -w '%{http_code}\n' -x http://192.168.1.1:3910 https://www.example.com/
 curl -s -o /dev/null -w '%{http_code}\n' -x http://192.168.1.1:3910 http://tracker.example/
 ( curl -s -o /dev/null --limit-rate 100k -x http://192.168.1.1:3910 http://www.example.com/big > /dev/null 2>&1 < /dev/null & )
@@ -77,6 +77,21 @@ ss -Htn state established dst 192.168.1.1:3910 | wc -l
 200
 403
 1
+```
+
+On OpenBSD and FreeBSD, netstat(1) in place of ss(8) (which only Linux has), and wc(1) pads its count to eight places:
+
+```sh lab client os=openbsd,freebsd
+curl -s -o /dev/null -w '%{http_code}\n' -x http://192.168.1.1:3910 https://www.example.com/
+curl -s -o /dev/null -w '%{http_code}\n' -x http://192.168.1.1:3910 http://tracker.example/
+( curl -s -o /dev/null --limit-rate 100k -x http://192.168.1.1:3910 http://www.example.com/big > /dev/null 2>&1 < /dev/null & )
+for i in $(seq 50); do netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | grep -q . && break; sleep 0.1; done
+netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | wc -l
+```
+```
+200
+403
+       1
 ```
 
 **titerctl: reading.** `stats` is the `/stats` object, `metrics` the `/metrics` text, `top` the accounting tables, `conns` the open connections with their IDs, `status` titer's version (its first line):

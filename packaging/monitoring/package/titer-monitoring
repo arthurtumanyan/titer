@@ -373,7 +373,7 @@ cmd_exec() {
             select_dashboard
             # the address, and the data source's URL in the provisioning files ($TITER_PROMETHEUS_URL)
             GF_SERVER_HTTP_ADDR=${GRAFANA_LISTEN%:*}; GF_SERVER_HTTP_PORT=${GRAFANA_LISTEN##*:}
-            GF_SERVER_HTTP_ADDR=${GF_SERVER_HTTP_ADDR#[}; GF_SERVER_HTTP_ADDR=${GF_SERVER_HTTP_ADDR%]}
+            GF_SERVER_HTTP_ADDR=${GF_SERVER_HTTP_ADDR#\[}; GF_SERVER_HTTP_ADDR=${GF_SERVER_HTTP_ADDR%\]}
             TITER_PROMETHEUS_URL=http://$PROMETHEUS_LISTEN
             export GF_SERVER_HTTP_ADDR GF_SERVER_HTTP_PORT TITER_PROMETHEUS_URL
             case $g in

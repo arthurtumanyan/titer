@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
 # OpenBSD, as root: `access_log syslog` (text and json) and `error_log syslog` reach syslogd. titer logs by
-# sendsyslog(2) there (no socket a test can stand in for, unlike tests/integ/test_logging.py on Linux and FreeBSD),
-# so the lines are read where syslog.conf(5) puts facility daemon at severity info: /var/log/daemon (the host's
+# sendsyslog(2) there (tests/integ/test_logging.py stands in for syslogd by a socket on /dev/klog, with the lab's syslogd
+# stopped), so the lines are read here where syslog.conf(5) puts facility daemon at severity info: /var/log/daemon (the host's
 # own file; the lines are found by titer's pid). Checked: one line per connection with the tag titer[PID], the text
 # form of the access log and its json form (each a JSON object), titer's own start line by error_log syslog.
 # tests/openbsd/test_syslog.sh [TITER]

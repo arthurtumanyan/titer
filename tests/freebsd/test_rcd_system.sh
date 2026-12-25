@@ -47,11 +47,12 @@ printf 'anchor "titer"\npass all\n' > /var/tmp/titer-fwtest-pf.conf
 jexec r pfctl -q -f /var/tmp/titer-fwtest-pf.conf; jexec r pfctl -q -e 2>/dev/null
 fwd() { jexec r sysctl -n net.inet.ip.forwarding; }
 rules() { jexec r pfctl -a titer -sr 2>/dev/null; }
-loaded() { rules | grep -q "pass in quick on $E0 inet proto tcp .* port = http .*rdr-to 127.0.0.1 port 18080"; }
+loaded() { rules | grep -q "pass in quick on $E0 inet proto tcp .* port = http .*rdr-to 127.0.0.1 port 299"; }
 running() { [ -f $P ] && [ -n "$(pgrep -f "^/usr/local/sbin/titer -c $C\$")" ]; }
 listed() { o=$(jexec r "$@" 2>&1); echo "$o" | grep -q 'pf anchor titer' && echo "$o" | grep -q 'net.inet.ip.forwarding'; }
 cat > $C <<CONF
-listen 0.0.0.0:18080 transparent name=lan
+listen 0.0.0.0:299 transparent name=lan
+user $U
 firewall yes
 firewall_interfaces $E0
 firewall_ports 80

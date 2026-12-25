@@ -443,15 +443,25 @@ tp=$!
 for _ in $(seq 50); do grep -qs started "$tmp/fd5.err" && break; sleep 0.1; done
 soft=$(softlimit "$tp" "$tmp/fd5.err")
 stop_titer "$tp"
-nofile 256 $((DNEED - 1)); "${LIM[@]}" "$T" -c "$tmp/fd5.conf" 2> "$tmp/fd6.err" &
-tp=$!
-for _ in $(seq 50); do grep -qs started "$tmp/fd6.err" && break; sleep 0.1; done
-stop_titer "$tp"
-if soft_is 3032 "$soft" "$tmp/fd5.err" && ! grep -q "open-file limit" "$tmp/fd5.err" &&
-   grep -q "open-file limit $((DNEED - 1)) is low for max_connections $DMC with dns listeners (needs about $DNEED)" "$tmp/fd6.err"; then
-    pass=$((pass + 1)); else
-    fail=$((fail + 1)); echo "FAIL: fd limit with a dns listener: soft=$soft (want 100*6+2*64+1024+256+1024=3032)"
-    cat "$tmp/fd5.err" "$tmp/fd6.err"; fi
+if [ "$OS" = OpenBSD ] && [ "$FDHI" -lt "$DNEED" ]; then
+    # the hard limit of the user (login.conf openfiles-max, 1024 by default) is below what a dns listener needs, and an
+    # unprivileged user cannot raise it: titer raises the soft limit to the hard one and warns with its need
+    if grep -q "open-file limit $FDHI is low for max_connections $DMC with dns listeners (needs about $DNEED)" "$tmp/fd5.err"; then
+        pass=$((pass + 1)); else
+        fail=$((fail + 1)); echo "FAIL: fd limit with a dns listener under a hard limit of $FDHI: no warning naming the need $DNEED"
+        cat "$tmp/fd5.err"; fi
+    skip "the dns listener's descriptor need ($DNEED) is above the hard limit of $FDHI: the limit that is just enough and the one short of it cannot be set by an unprivileged user (they run where the hard limit is $DNEED or more); the warning with the need is checked instead"
+else
+    nofile 256 $((DNEED - 1)); "${LIM[@]}" "$T" -c "$tmp/fd5.conf" 2> "$tmp/fd6.err" &
+    tp=$!
+    for _ in $(seq 50); do grep -qs started "$tmp/fd6.err" && break; sleep 0.1; done
+    stop_titer "$tp"
+    if soft_is 3032 "$soft" "$tmp/fd5.err" && ! grep -q "open-file limit" "$tmp/fd5.err" &&
+       grep -q "open-file limit $((DNEED - 1)) is low for max_connections $DMC with dns listeners (needs about $DNEED)" "$tmp/fd6.err"; then
+        pass=$((pass + 1)); else
+        fail=$((fail + 1)); echo "FAIL: fd limit with a dns listener: soft=$soft (want 100*6+2*64+1024+256+1024=3032)"
+        cat "$tmp/fd5.err" "$tmp/fd6.err"; fi
+fi
 
 # out of descriptors with clients waiting: the listeners of the workers, the dns listener's TCP socket, the admin
 # address and the control socket are each left alone for a moment instead of waking their thread again at once

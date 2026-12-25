@@ -208,7 +208,7 @@ int src_url_pwkey(const char *url, char *out, unsigned *flags)
     bool v6 = strchr(u.host, ':') != NULL;
     unsigned char a[16];
     *flags = (tls ? FETCH_PWKEY_TLS : 0) |
-             (inet_pton(AF_INET, u.host, a) == 1 || inet_pton(AF_INET6, u.host, a) == 1 ? 0 : FETCH_PWKEY_NAME);
+             (ip_pton(AF_INET, u.host, a) == 1 || ip_pton(AF_INET6, u.host, a) == 1 ? 0 : FETCH_PWKEY_NAME);
     int n = snprintf(out, CFG_PWKEY_MAX, "%s%s://%s@%s%s%s:%u?password_file=%s", u.kind == SRC_RIAK ? "riak" : "redis",
                      tls ? "s" : "", u.user, v6 ? "[" : "", u.host, v6 ? "]" : "", u.port, u.pwfile);
     if (n < 0 || n >= CFG_PWKEY_MAX) {
@@ -847,12 +847,12 @@ static bool set_addr(const char *ip, uint16_t port, struct sockaddr_storage *sa)
     memset(sa, 0, sizeof *sa);
     struct sockaddr_in *s4 = (struct sockaddr_in *)sa;
     struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)sa;
-    if (inet_pton(AF_INET, ip, &s4->sin_addr) == 1) {
+    if (ip_pton(AF_INET, ip, &s4->sin_addr) == 1) {
         s4->sin_family = AF_INET;
         s4->sin_port = htons(port);
         return true;
     }
-    if (inet_pton(AF_INET6, ip, &s6->sin6_addr) == 1) {
+    if (ip_pton(AF_INET6, ip, &s6->sin6_addr) == 1) {
         s6->sin6_family = AF_INET6;
         s6->sin6_port = htons(port);
         return true;
@@ -1069,7 +1069,7 @@ static bool rs_wanted(const src_url *u)
     if (!u->pwfile[0])
         return false;
     unsigned char a[16];
-    if (inet_pton(AF_INET, u->host, a) == 1 || inet_pton(AF_INET6, u->host, a) == 1)
+    if (ip_pton(AF_INET, u->host, a) == 1 || ip_pton(AF_INET6, u->host, a) == 1)
         return false;
     pthread_mutex_lock(&g_rs_lock);
     bool dns = g_rs_dns;

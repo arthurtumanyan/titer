@@ -4,12 +4,13 @@
 # The event tags of src/proxy.c on a 32-bit x86 target (OpenWrt i386/i686, FreeBSD i386): every tagged object is
 # 8-aligned also where uint64_t and sockaddr_storage are 4-aligned inside a struct, so the static assertion of
 # proxy.c holds. A syntax-only compile for i386 of the system's own kind (clang --target=i386-linux-gnu on Linux,
-# i386-unknown-freebsd on FreeBSD, else gcc -m32) with the default features; exit 77 without a compiler that
-# targets i386 with the system's headers.
+# i386-unknown-freebsd on FreeBSD, i386-unknown-openbsd on OpenBSD, else gcc -m32) with the default features; exit 77
+# without a compiler that targets i386 with the system's headers.
 #   tests/cli/test_i386_align.sh
 cd "$(dirname "$0")/../.." || exit 1
 case $(uname -s) in
     FreeBSD) target=i386-unknown-freebsd ;;
+    OpenBSD) target=i386-unknown-openbsd ;;
     *)       target=i386-linux-gnu ;;
 esac
 cc=

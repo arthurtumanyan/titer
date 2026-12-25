@@ -7,7 +7,8 @@ The copy has two chapters not written yet (the fixtures of tests/handbook-fixtur
 21) and is checked for made-up items: it reports exactly the gaps of those chapters and items. Structure: a
 chapter left out of the index, a title other than the index's (an entry inside an HTML comment counts for none), another part, a missing or extra part heading,
 parts out of order, an unknown kind each fail. Links: a link to a missing file, to a heading that does not exist,
-an image without alt text or without its file each fail; a link to an existing heading passes. Coverage: a name in
+an image without alt text or without its file each fail; the expected output of a lab block opens with a bare fence (an info
+string such as ```2 fails); a link to an existing heading passes. Coverage: a name in
 a block or a `code` span covers it, the same name in prose does not; a metric only as /metrics output, PromQL or
 the first cell of a metric table (not in a shell command, titer.conf or a span of prose); a limit counts on a line
 with its value only; reference-only items need no task chapter; a written part and a lab block close their gaps;
@@ -160,6 +161,18 @@ try:
     fresh()
     edit(LINKS, "## Diagram\n\n", "## Diagram\n\n```sh\n[not a link](99-none.md)\n```\n\n")
     check(others() == [], "a link inside a code block is not followed")
+    fresh()
+
+    # the expected output of a lab block opens with a bare fence: "```2" is a block of its own, nothing is compared
+    edit(LINKS, "## Diagram\n\n", "## Diagram\n\n```sh lab router\ntrue\n```\n```\n```\n\n")
+    check(others() == [], "a lab block followed by a bare fence passes")
+    fresh()
+    edit(LINKS, "## Diagram\n\n", "## Diagram\n\n```sh lab router\ntrue\n```\n```2\n```\n\n")
+    p = others()
+    check(len(p) == 1 and "opens with ```2, not a bare fence" in p[0], f"an expected output opened with an info string fails ({p})")
+    fresh()
+    edit(LINKS, "## Diagram\n\n", "## Diagram\n\n```sh lab router\ntrue\n```\n\ntext\n\n```sh\nls\n```\n\n")
+    check(others() == [], "a typed block after text, not directly after a lab block, passes")
     fresh()
 
     # ---- coverage ---------------------------------------------------------------------------------------

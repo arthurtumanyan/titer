@@ -1287,29 +1287,6 @@ bool config_inthost_warning(const config *c, unsigned k, char *out, size_t outle
     return false;
 }
 
-bool config_lowport_warning(const config *c, uint32_t i, char *out, size_t outlen)
-{
-    /* with firewall yes the firewall sends the LAN's connections to the transparent, tproxy and quic listeners'
-     * ports (nftables redirect or TPROXY, pf rdr-to or divert-to), and the rules stay while titer is down; a port of
-     * 1024 or above may then be bound by any local user, who receives every redirected connection.
-     * Deprecated in 1.0.0-63 with this warning, refused from the next release. */
-    const listener_cfg *l = &c->listeners[i];
-    if (!FEAT_firewall || !c->firewall ||
-        (l->mode != LM_TRANSPARENT && l->mode != LM_TPROXY && l->mode != LM_QUIC))
-        return false;
-    unsigned port = l->addr.ss_family == AF_INET ? ntohs(((const struct sockaddr_in *)&l->addr)->sin_port)
-                                                 : ntohs(((const struct sockaddr_in6 *)&l->addr)->sin6_port);
-    if (port < 1024)
-        return false;
-    char a[64];
-    sockaddr_format(&l->addr, a, sizeof a);
-    const char *kind = l->mode == LM_QUIC ? "quic" : l->mode == LM_TPROXY ? "tproxy" : "transparent";
-    snprintf(out, outlen, "listener %s (%s %s): the firewall sends connections to port %u, which any local user may "
-             "bind while titer is not running and so receive them; a port below 1024 is needed (such as %s 299), "
-             "refused from the next release", l->name[0] ? l->name : a, kind, a, port, l->mode == LM_QUIC ? "udp" : "tcp");
-    return true;
-}
-
 bool listener_v4_split(const listener_cfg *l, listener_cfg *v4)
 {
 #if defined(__OpenBSD__) || defined(__FreeBSD__)

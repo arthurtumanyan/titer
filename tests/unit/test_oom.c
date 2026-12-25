@@ -421,6 +421,15 @@ static void config_oom(void)
 
 int main(void)
 {
+    /* where the compiler emulates thread-local storage (OpenBSD), a thread's copy of a _Thread_local is allocated
+     * by the runtime at its first use, through the wrapped malloc, and a failure there aborts: the variables of the
+     * rules are used once before any failure is injected (a real program has them from its first rule set) */
+    {
+        char err[512];
+        ruleset *rs = rules_parse(TEXT, "warm", err, sizeof err);
+        CHECK(rs != NULL);
+        if (rs) rules_free(rs);
+    }
     answers_oom();
     sbuf_oom();
     account_oom();

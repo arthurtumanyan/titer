@@ -26,7 +26,7 @@ U=_titer
 [ "$(sysctl -n net.inet6.ip6.forwarding)" = 0 ] || { echo "test_system_apply.sh: net.inet6.ip6.forwarding is not 0"; exit 2; }
 live() { pfctl -a titer -sr 2>/dev/null | sha256; }
 LIVE0=$(live)
-rm -rf $D; mkdir -p $D/run; chmod 755 $D; chown $U $D/run
+rm -rf $D $D-system; mkdir -p $D/run; chmod 755 $D; chown $U $D/run
 grep -v '^[[:space:]]*load[[:space:]]' /etc/pf.conf > $D/pf.main0
 # TCP to the server's port 443 leaves without a state of its own (no state): a connection forwarded before the
 # apply is then told from titer's by the mark of the anchor's rules alone, not by a missing outbound state
@@ -51,7 +51,7 @@ cleanup() {
 	restore_pf
 	for i in pair52 pair54 pair56 pair58 pair51 pair53 pair55 pair57 pair59 lo51 lo52 lo53 lo57 lo58; do ifconfig $i destroy 2>/dev/null; done
 	if [ "$(live)" = "$LIVE0" ]; then echo "ok   the live anchor titer is unchanged"; else echo "FAIL the live anchor titer changed"; fi
-	rm -rf $D
+	rm -rf $D $D-system
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
@@ -137,7 +137,7 @@ wait_for() { i=0; until eval "$1" || [ $i -ge $(($2 * 10)) ]; do i=$((i+1)); sle
 wait_for 'route -T51 exec nc -z -w 1 10.97.2.2 80 2>/dev/null' 10 || { echo "test_system_apply.sh: the server does not answer"; exit 2; }
 
 cat > $D/titer.conf <<C
-listen 10.97.1.1:18080 transparent name=lan
+listen 10.97.1.1:299 transparent name=lan
 firewall yes
 firewall_interfaces pair51
 firewall_ports 80 443
@@ -148,13 +148,13 @@ pid_file $D/run/titer.pid
 access_log $D/run/access.log
 error_log stderr
 C
-sed 's/^listen 10.97.1.1:18080/listen 0.0.0.0:18080/' $D/titer.conf > $D/any.conf
+sed 's/^listen 10.97.1.1:299/listen 0.0.0.0:299/' $D/titer.conf > $D/any.conf
 out=$("$T" -t -c $D/any.conf 2>&1)
 ck "a transparent listener on any address is refused with firewall yes (divert-to reaches the bound address only)" \
 	"$(printf '%s' "$out" | grep -q "on any address: pf's divert-to" && echo 1)"
 out=$("$T" system show -c $D/titer.conf 2>&1)
 ck "show prints the anchor's rules as pfctl input (divert-to the listener's address)" \
-	"$(printf '%s' "$out" | grep -q "^pfctl -a $A -f -" && printf '%s' "$out" | grep -q "on { pair51 } inet proto tcp from any to ! <titer_local> port { 80, 443 } ! tagged titer_self scrub (max-mss 65535) divert-to 10.97.1.1 port 18080" && echo 1)"
+	"$(printf '%s' "$out" | grep -q "^pfctl -a $A -f -" && printf '%s' "$out" | grep -q "on { pair51 } inet proto tcp from any to ! <titer_local> port { 80, 443 } ! tagged titer_self scrub (max-mss 65535) divert-to 10.97.1.1 port 299" && echo 1)"
 
 out=$(apply 2>&1); rc=$?
 ck "no anchor \"$A\" in pf's rules: the apply refuses with the line to add" "$([ $rc != 0 ] && printf '%s' "$out" | grep -q "^    anchor \"$A\"\$" && echo 1)"
@@ -167,7 +167,7 @@ ck "a connection to a redirected port forwarded before the apply" "$(pfctl -ss |
 out=$(apply 2>&1); rc=$?
 echo "$out" | sed 's/^/     /'
 ck "the apply loads the anchor (divert-to titer's listener on pair51, not for a packet to an address of the machine)" \
-	"$([ $rc = 0 ] && rules | grep -q "pass in quick on pair51 inet proto tcp from any to ! <titer_local> port = 80 flags S/SA scrub (max-mss 65535) ! tagged titer_self divert-to 10.97.1.1 port 18080" && rules | grep -q "^match in on pair51 from any to (pair51) tag titer_self" && ! rules | grep -q "(self)" && echo 1)"
+	"$([ $rc = 0 ] && rules | grep -q "pass in quick on pair51 inet proto tcp from any to ! <titer_local> port = 80 flags S/SA scrub (max-mss 65535) ! tagged titer_self divert-to 10.97.1.1 port 299" && rules | grep -q "^match in on pair51 from any to (pair51) tag titer_self" && ! rules | grep -q "(self)" && echo 1)"
 ck "the apply sets net.inet6.ip6.forwarding (forwarding yes)" "$([ "$(fwd6)" = 1 ] && echo 1)"
 ck "the connection from before the apply is ended (its state)" \
 	"$(printf '%s' "$out" | grep -q "[1-9][0-9]* forwarded connection(s) of the redirected ports ended" && ! pfctl -ss | grep -q '10.97.2.2:443 <- 10.97.1.2' && echo 1)"
@@ -182,7 +182,7 @@ printf '%s\n' "$st" | sed 's/^/     /'
 ck "titer system status lists the anchor, read from pf as loaded, and the sysctl" "$(printf '%s' "$st" | grep -q "pf anchor $A: loaded, [1-9][0-9]* rule(s) " && printf '%s' "$st" | grep -q "net.inet6.ip6.forwarding" && echo 1)"
 
 $J "$T" -c $D/titer.conf 2>$D/run/error.log &
-wait_for "[ -s $D/run/titer.pid ] && fstat -p \$(cat $D/run/titer.pid) 2>/dev/null | grep -q ':18080'" 5
+wait_for "[ -s $D/run/titer.pid ] && fstat -p \$(cat $D/run/titer.pid) 2>/dev/null | grep -qE ':299( |\$)'" 5
 got=$(get)
 ck "the client's request reaches the server through titer ($got)" "$([ "$got" = "hello-from-s 10.97.2.1" ] && echo 1)"
 wait_for "grep -q ' 10.97.2.2:80 ' $D/run/access.log" 3
@@ -296,6 +296,30 @@ wait_for "! kill -0 \$(cat $D/run/titer.pid 2>/dev/null) 2>/dev/null" 5
 $J "$T" system undo -c $D/titer.conf
 ck "undo takes everything back: the anchor empty, net.inet6.ip6.forwarding as before titer" "$([ -z "$(rules)" ] && [ "$(fwd6)" = 0 ] && [ "$(sysctl -n net.inet.ip.forwarding)" = 1 ] && echo 1)"
 ck "the journal is empty after the undo" "$([ -z "$($J "$T" system status 2>/dev/null | grep -E 'pf-anchor|sysctl')" ] && echo 1)"
+# the journal's lock is a regular file of root's with one link: another name of it, put where only
+# root may write, is refused before anything is changed; the journal's directory is made with mode 0711 whatever the
+# umask: the unit's umask would leave 0710, which titer's user cannot enter
+JD=$D/jd
+jj() { env TITER_JOURNAL=$JD/changes.json "$T" system "$@"; }
+mkdir -p $JD; chmod 755 $JD; : > $D/lock2; ln $D/lock2 $JD/changes.json.lock
+out=$(jj apply -c $D/titer.conf 2>&1); rc=$?
+ck "a lock with two names: apply refused, nothing applied, no journal" "$([ $rc != 0 ] && printf '%s' "$out" | grep -q "changes.json.lock: not a regular file of root's with one link" && [ -z "$(rules)" ] && [ ! -e $JD/changes.json ] && echo 1)"
+out=$(jj undo 2>&1); rc=$?
+ck "... undo refused too" "$([ $rc != 0 ] && printf '%s' "$out" | grep -q "not a regular file of root's with one link" && echo 1)"
+rm -f $JD/changes.json.lock $D/lock2
+jj apply -c $D/titer.conf >/dev/null 2>&1; rc=$?
+ck "the lock made again, one link (root's, a regular file): apply goes on, the anchor loaded" "$([ $rc = 0 ] && [ -n "$(rules)" ] && [ "$(stat -f '%u %l' $JD/changes.json.lock)" = '0 1' ] && echo 1)"
+jj undo --stop -c $D/titer.conf >/dev/null 2>&1; rm -rf $JD
+ck "... taken back (the anchor empty)" "$([ -z "$(rules)" ] && echo 1)"
+(umask 027; jj apply -c $D/titer.conf >/dev/null 2>&1)
+ck "umask 027, first apply: the journal's directory made 0 711, the journal 0644" "$([ "$(stat -f '%u %Lp' $JD)" = '0 711' ] && [ "$(stat -f '%Lp' $JD/changes.json)" = 644 ] && echo 1)"
+jj undo --stop -c $D/titer.conf >/dev/null 2>&1; rm -rf $JD
+(umask 027; jj undo >/dev/null 2>&1)
+ck "umask 027, undo before any apply (the lock makes the directory): 0 711" "$([ "$(stat -f '%u %Lp' $JD)" = '0 711' ] && echo 1)"
+(umask 027; jj apply -c $D/titer.conf >/dev/null 2>&1)
+ck "... and 0 711 after the apply that follows" "$([ "$(stat -f '%u %Lp' $JD)" = '0 711' ] && [ -n "$(rules)" ] && echo 1)"
+jj undo --stop -c $D/titer.conf >/dev/null 2>&1; rm -rf $JD
+ck "... taken back, the anchor empty" "$([ -z "$(rules)" ] && echo 1)"
 mkdir -p $D/run/sys; chown $U $D/run/sys
 out=$(env TITER_JOURNAL=$D/run/sys/changes.json "$T" system status 2>&1)
 ck "a journal directory that titer's user may write is refused" "$(printf '%s' "$out" | grep -q "not a directory of root's" && echo 1)"

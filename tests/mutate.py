@@ -106,6 +106,12 @@ SECOND = {"src/proxy.c": "integ-faults", "src/admin.c": "integ-sources"}
 
 
 SAN = "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+# OpenBSD's clang has no AddressSanitizer and ships only the minimal runtime of UndefinedBehaviorSanitizer, which
+# links only without execute-only text (in CFLAGS: every link rule takes them; unused when only compiling):
+# the mutants there are judged under UBSan alone
+if sys.platform.startswith("openbsd"):
+    SAN = ("-g -O1 -fno-omit-frame-pointer -fsanitize=undefined -fsanitize-minimal-runtime -fno-sanitize-recover=all "
+           "-Wl,--no-execute-only -Wno-unused-command-line-argument")
 BASE = None                 # a tree with every object already built (see build_base)
 # where the bases and the mutants' trees go: on disk, not /tmp (often a tmpfs in memory: a tree built with every
 # feature is about 1 GB)

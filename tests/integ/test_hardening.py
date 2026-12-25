@@ -20,10 +20,27 @@ UDP and TCP queries answered after it, no capability kept); with socket activati
 opens its own sockets next to the ones from systemd, and a UDP or TCP socket from systemd at a dns
 or quic listener's address is refused with the reason.
 
+FreeBSD (as root): the users of the test exist in a jail of their own (netlab.user_jail: a child of the router's jail with
+the host's system, /tmp and a copy of /etc whose passwd, group and password databases are the test's), in which every
+titer of the test runs; the host's /etc is not touched. Capability mode (Capsicum, titer.conf(5) seccomp) is read from
+procstat(1), the no-new-privileges flag from procctl(2), the sandbox helper's file rules (landlock) from titer's log
+and by what a reload may read; what only Linux has (capabilities, a seccomp filter, Landlock ENOSYS, abstract
+sockets, ptrace of single threads) is skipped by name.
+
+OpenBSD (as root): there are no jails and no user namespaces: the test's users "titer" and "other" and the groups
+"titer" and "extra" (titer in both) are made on the host for the run, with ids that are free there (netlab.standin_users:
+useradd(8) and groupadd(8); a name or id that is taken ends the run with exit status 77), and removed at its exit, or
+by the next lab after a run that was killed. The ids of a process are read from ps(1) (uid, ruid, svuid, gid, rgid,
+svgid, supgid), pledge(2) (titer.conf(5) seccomp) from the pledge column of ps(1): the promises of every thread, none
+with seccomp no, the promise error with seccomp log; unveil(2) (titer.conf(5) landlock) from titer's log and by what a
+reload may read (a path outside the unveiled ones does not exist for it). Binary upgrades run under titer-supervise,
+as on FreeBSD. What only Linux has (capabilities, a seccomp filter, Landlock ENOSYS, abstract sockets, dual-stack
+sockets, ptrace of single threads) is skipped by name.
+
 usage: tests/integ/test_hardening.py [path/to/titer]     (exit 77 = skipped)
 proves: F-USER F-USER-CAPS F-USER-RELOAD F-SECCOMP-RUN F-LANDLOCK F-LANDLOCK-UPGRADE F-SD-NOTIFY F-SD-WATCHDOG F-SD-SOCKET F-SD-SOCKET-CHECK
 """
-import atexit, ctypes, json, os, re, select, shutil, signal, socket, subprocess, sys, tempfile, time
+import atexit, ctypes, types, json, os, pwd, re, select, shutil, signal, socket, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
@@ -65,19 +82,40 @@ def skip(name, why):
     print(f"skip {name}: {why}", flush=True)
 
 
-# the test's own users, in this mount namespace only
-for name, text in (("passwd", "root:x:0:0::/root:/bin/sh\ntiter:x:1000:1000::/:/bin/false\n"
-                              "other:x:1001:1001::/:/bin/false\nunmapped:x:4000000:4000000::/:/bin/false\n"),
-                   ("group", "root:x:0:\ntiter:x:1000:\nextra:x:1001:titer\n")):
-    path = os.path.join(work, name)
-    open(path, "w").write(text)
-    os.chmod(path, 0o644)
-    netlab.sh("mount", "--bind", path, f"/etc/{name}")
+FREEBSD = netlab.FREEBSD
+OPENBSD = netlab.OPENBSD
+BSD = FREEBSD or OPENBSD
+JX = []          # FreeBSD: the prefix (jexec) that runs a command in the jail with the test's users
+TUID, XUID = 1000, 1001      # the ids of the user titer (and its group) and of the user other (and the group extra)
+if OPENBSD:
+    # the test's own users, on the host for this run (free ids: the host's own users keep theirs); removed at the exit
+    TUID = netlab.standin_ids(2)
+    XUID = TUID + 1
+    netlab.standin_users([("titer", TUID, TUID), ("other", XUID, XUID)],
+                         [("titer", TUID, []), ("extra", XUID, ["titer"])])
+elif FREEBSD:
+    # the test's own users, in a jail of their own: the host's /etc stays as it is
+    JX = netlab.user_jail([("titer", 1000, 1000), ("other", 1001, 1001), ("unmapped", 4000000, 4000000)],
+                          [("titer", 1000, []), ("extra", 1001, ["titer"])], work)
+    atexit.register(netlab.user_jail_end)      # runs before the removal of work, and ends what is left in the jail
+else:
+    # the test's own users, in this mount namespace only
+    for name, text in (("passwd", "root:x:0:0::/root:/bin/sh\ntiter:x:1000:1000::/:/bin/false\n"
+                                  "other:x:1001:1001::/:/bin/false\nunmapped:x:4000000:4000000::/:/bin/false\n"),
+                       ("group", "root:x:0:\ntiter:x:1000:\nextra:x:1001:titer\n")):
+        path = os.path.join(work, name)
+        open(path, "w").write(text)
+        os.chmod(path, 0o644)
+        netlab.sh("mount", "--bind", path, f"/etc/{name}")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
-netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+netlab.sh(netlab.OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
           "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=origin.test")
 lab = netlab.Lab("", routing=True)
+if OPENBSD and "quic" in FEATURES:
+    # the reply sockets of a quic listener's flows come from titer-opener, the root daemon rc.d starts; it serves root
+    # and the user titer, for the UDP ports of the quic listeners of this test
+    netlab.opener(lab, TITER, work, (4433, 4435, 9444, 9445), user="titer")
 srv = lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "server.py"), cert, key,
                 os.path.join(work, "server.log"), stdout=subprocess.PIPE, text=True)
 assert srv.stdout.readline().strip() == "ready"
@@ -116,9 +154,10 @@ CTL = os.path.join(work, "ctl.sock")
 
 def err_text():
     try:
-        return open(ERR).read()
+        text = open(ERR).read()
     except FileNotFoundError:
         return ""
+    return "".join(l for l in text.splitlines(True) if not netlab.host_warning(l))    # what the host's limits cause
 
 
 def wait_for(fn, want, timeout=3.0):
@@ -130,8 +169,27 @@ def wait_for(fn, want, timeout=3.0):
     return v
 
 
+def no_new_privs(pid):
+    """FreeBSD: whether the process has the no-new-privileges flag (procctl(2) PROC_NO_NEW_PRIVS_STATUS)"""
+    x = ctypes.c_int(0)
+    if ctypes.CDLL(None, use_errno=True).procctl(0, ctypes.c_int64(pid), 20, ctypes.byref(x)) != 0:
+        raise OSError(ctypes.get_errno(), f"procctl PROC_NO_NEW_PRIVS_STATUS {pid}: {os.strerror(ctypes.get_errno())}")
+    return int(x.value == 1)
+
+
 def status(p):
-    """Uid, Gid, Groups and the capability sets of process p, from /proc."""
+    """Uid, Gid, Groups and the capability sets of process p, from /proc. FreeBSD (procstat -s, procctl): Uid and Gid
+    (real, effective, saved), Groups, Capmode (capability mode, Capsicum) and NoNewPrivs; there is no CapEff and no
+    other capability set. OpenBSD (ps -o): Uid and Gid (real, effective, saved), Groups (the effective group first) and
+    Pledge, the promises of pledge(2), empty without one."""
+    if FREEBSD:
+        f = netlab.procstat("-s", p.pid, check=True).stdout.splitlines()[-1].split()
+        ids = f[-9:-3]                                      # EUID RUID SVUID EGID RGID SVGID
+        return {"Uid": [ids[1], ids[0], ids[2]], "Gid": [ids[4], ids[3], ids[5]], "Groups": f[-1].split(","),
+                "Capmode": int("C" in f[-2]), "NoNewPrivs": no_new_privs(p.pid)}
+    if OPENBSD:
+        f = netlab.sh("ps", "-o", "ruid=,uid=,svuid=,rgid=,gid=,svgid=,supgid=,pledge=", "-p", str(p.pid)).stdout.split()
+        return {"Uid": f[0:3], "Gid": f[3:6], "Groups": f[6].split(","), "Pledge": set(f[7].split(",")) if len(f) > 7 else set()}
     out = {}
     for line in open(f"/proc/{p.pid}/status"):
         k, _, v = line.partition(":")
@@ -140,7 +198,14 @@ def status(p):
     return out
 
 
-def run_titer(conf, rules, *pre):
+def listens(port):
+    """Whether a socket listens on port (TCP) in the router's network"""
+    if BSD:
+        return netlab.listening(None, port)
+    return netlab.sh("ss", "-Hltn", "src", f"10.1.0.1:{port}", check=False).stdout.strip() != ""
+
+
+def run_titer(conf, rules, *pre, jail=True, sup=False):
     """Starts titer with this configuration; returns the process once its last listener is up,
     or (None, exit status) when it stopped."""
     open(RULES, "w").write(rules)
@@ -151,17 +216,37 @@ def run_titer(conf, rules, *pre):
     env = os.environ
     if "user " in conf and not pre:                # LeakSanitizer cannot stop a process that switched its
         env = dict(env, ASAN_OPTIONS=env.get("ASAN_OPTIONS", "") + ":detect_leaks=0")   # uid (not dumpable)
-    p = lab.start(None, *pre, TITER, "-c", CONF, stderr=open(ERR, "a"), env=env)
+    if sup:                  # FreeBSD and OpenBSD: under titer-supervise, which starts the new titer of a binary upgrade
+        p = netlab.Supervised(lab.start(None, *(JX if jail else []), *pre, *netlab.supervisor(TITER, work), "-c", CONF,
+                                        stderr=open(ERR, "a"), env=env))
+    else:
+        p = lab.start(None, *(JX if jail else []), *pre, TITER, "-c", CONF, stderr=open(ERR, "a"), env=env)
     end = time.monotonic() + 5
-    while p.poll() is None and time.monotonic() < end and \
-            netlab.sh("ss", "-Hltn", "src", "10.1.0.1:9500", check=False).stdout.strip() == "":
+    while p.poll() is None and time.monotonic() < end and not listens(9500):
         time.sleep(0.02)
     if p.poll() is not None:
         return None, p.returncode
     return p, None
 
 
+def ended(p, timeout=5):
+    """OpenBSD: a titer that fails at the user switch has opened its listeners already (run_titer returns it by then):
+    its exit status once it ends by itself within timeout, else None"""
+    try:
+        return p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def stop(p):
+    if isinstance(p, netlab.Supervised):             # titer-supervise ends its titers and itself (exit status 0)
+        p.sup.terminate()
+        try:
+            return p.sup.wait(10)
+        except subprocess.TimeoutExpired:
+            p.sup.kill()
+            p.sup.wait()
+            return -999
     p.terminate()
     try:
         return p.wait(5)
@@ -172,32 +257,37 @@ def stop(p):
 
 
 CAP_NET_ADMIN, CAP_NET_RAW = 1 << 12, 1 << 13
+IDS = 3 if BSD else 4        # real, effective, saved (and, on Linux, file-system) ids
+UID1000 = str(TUID)
 BASE = "listen 10.1.0.1:9500 reverse name=r\n"
 
 # ---- configuration errors: before anything starts ------------------------------------------------
 open(CONF, "w").write(BASE + "user nosuch\n")
-r = subprocess.run([TITER, "-t", "-c", CONF], capture_output=True, text=True, timeout=10)
+r = subprocess.run(JX + [TITER, "-t", "-c", CONF], capture_output=True, text=True, timeout=10)
 check("titer -t: a user that does not exist is a configuration error",
       r.returncode == 1 and r.stderr == "titer: user nosuch does not exist\n", (r.returncode, r.stderr))
-r = subprocess.run([TITER, "-c", CONF], capture_output=True, text=True, timeout=10)
+r = subprocess.run(JX + [TITER, "-c", CONF], capture_output=True, text=True, timeout=10)
 check("... and stops the start before anything listens", r.returncode == 1 and
       r.stderr == "titer: user nosuch does not exist\n", (r.returncode, r.stderr))
 open(CONF, "w").write(BASE + "user titer\n")
-r = subprocess.run([TITER, "-t", "-c", CONF], capture_output=True, text=True, timeout=10)
+r = subprocess.run(JX + [TITER, "-t", "-c", CONF], capture_output=True, text=True, timeout=10)
 check("titer -t: an existing user is accepted", r.returncode == 0, (r.returncode, r.stderr))
 # root without 'user' trusts only root's files; a file of the service's user is refused with how to check it as
 # that user (the packaged unit runs as titer and has no 'user' line)
 page = os.path.join(work, "deny.html")
 open(page, "w").write("<p>denied</p>\n")
-os.chown(page, 1000, 1000)
+os.chown(page, TUID, TUID)
 os.chmod(page, 0o644)
 open(CONF, "w").write(BASE + f"deny_page {page}\n")
-r = subprocess.run([TITER, "-t", "-c", CONF], capture_output=True, text=True, timeout=10)
-check("titer -t as root without 'user': a deny_page of user titer is refused, naming 'runuser -u titer -- titer -t'",
+r = subprocess.run(JX + [TITER, "-t", "-c", CONF], capture_output=True, text=True, timeout=10)
+# how the system's own tools run a command as that user
+RUN_AS = ("su -m titer -c 'titer -t'" if FREEBSD else "su -s /bin/sh titer -c 'titer -t'" if OPENBSD
+          else "runuser -u titer -- titer -t")
+check(f"titer -t as root without 'user': a deny_page of user titer is refused, naming '{RUN_AS}'",
       r.returncode == 1 and "owned by another user than root or titer's (titer runs as root without 'user' here; a "
-      "configuration for a service that runs as titer is checked as it: runuser -u titer -- titer -t, or with "
+      f"configuration for a service that runs as titer is checked as it: {RUN_AS}, or with "
       "'user titer')" in r.stderr, (r.returncode, r.stderr))
-r = subprocess.run(netlab.as_user(1000) + [TITER, "-t", "-c", CONF],
+r = subprocess.run(JX + netlab.as_user(TUID) + [TITER, "-t", "-c", CONF],
                    capture_output=True, text=True, timeout=10)
 check("... checked as titer, as the hint says, it is accepted", r.returncode == 0, (r.returncode, r.stderr))
 os.unlink(page)
@@ -207,61 +297,111 @@ if MORE:
     TITER = os.path.join(work, "titer-bin")
     os.chmod(TITER, 0o755)
     open(CONF, "w").write(BASE + "user other\n")
-    r = subprocess.run(netlab.as_user(1000) + [TITER, "-t", "-c", CONF],
+    r = subprocess.run(JX + netlab.as_user(TUID) + [TITER, "-t", "-c", CONF],
                        capture_output=True, text=True, timeout=10)
     check("titer running as a user other than root cannot switch to another user",
-          r.returncode == 1 and r.stderr == "titer: user other: titer runs as uid 1000 and can switch to another "
+          r.returncode == 1 and r.stderr == f"titer: user other: titer runs as uid {TUID} and can switch to another "
           "user only as root\n", (r.returncode, r.stderr))
 
     # a step of the switch that fails stops the start, with the step and the reason (here: ids the
     # user namespace does not map)
-    for conf, why in ((f"admin_socket {CTL}\n", "cannot hand the admin socket over"), ("", "cannot set its groups")):
-        p, rc = run_titer(BASE + "user unmapped\n" + conf, f"listener r -> upstream {A}\n")
+    if BSD:
+        # no user namespace: every id is mappable and initgroups, setresgid and setresuid cannot fail for root. The
+        # step that can: the admin socket handed to the user by name, only in a directory that no other user may change
+        HANDD = os.path.join(work, "handdir")
+        os.makedirs(HANDD, exist_ok=True)
+        os.chown(HANDD, XUID, XUID)
+        os.chmod(HANDD, 0o755)
+        hs = os.path.join(HANDD, "ctl.sock")
+        p, rc = run_titer(BASE + f"user titer\nadmin_socket {hs}\n", f"listener r -> upstream {A}\n")
         if p:
+            rc = ended(p) if OPENBSD else rc
             stop(p)
-        check(f"a failed switch stops the start: {why}",
-              rc == 1 and err_text() == f"titer: user unmapped: {why}: Invalid argument\n", (rc, err_text()))
+        check("a failed switch stops the start: cannot hand the admin socket over (a directory another user may change)",
+              rc == 1 and err_text() == f"titer: user titer: cannot hand the admin socket over: users other than root "
+              f"may change the directory of {hs}; put the socket in a directory of root's (/var/run) or of titer alone "
+              "(/var/run/titer of rc.d)\n", (rc, err_text()))
+        skip("a failed switch stops the start: cannot set its groups",
+             "initgroups, setresgid and setresuid cannot fail for root on " + ("FreeBSD" if FREEBSD else "OpenBSD") +
+             ": there is no user namespace that leaves ids unmapped")
+    else:
+        for conf, why in ((f"admin_socket {CTL}\n", "cannot hand the admin socket over"), ("", "cannot set its groups")):
+            p, rc = run_titer(BASE + "user unmapped\n" + conf, f"listener r -> upstream {A}\n")
+            if p:
+                stop(p)
+            check(f"a failed switch stops the start: {why}",
+                  rc == 1 and err_text() == f"titer: user unmapped: {why}: Invalid argument\n", (rc, err_text()))
 
     # ---- root -> titer: uids, groups, no capabilities ---------------------------------------------
     p, rc = run_titer(BASE + "listen 10.1.0.1:443 reverse name=low\nuser titer\n"
                       f"admin_socket {CTL}\n", f"listener r -> upstream {A}\nlistener low -> upstream {A}\n")
     if p:
         st = status(p)
-        check("user titer: real, effective, saved and file-system uid and gid are 1000 (no way back to root)",
-              st["Uid"] == ["1000"] * 4 and st["Gid"] == ["1000"] * 4, st)
-        check("... its supplementary groups come from /etc/group (1000 and 1001), root's are gone",
-              sorted(st["Groups"]) == ["1000", "1001"], st)
-        check("... and with no tproxy keep_client_ip, mark or dev it keeps no capability",
-              st["CapEff"] == st["CapPrm"] == st["CapAmb"] == 0, st)
-        check("... its bounding set is empty and no_new_privs is set: no program it starts gains a capability",
-              st["CapBnd"] == 0 and st["NoNewPrivs"] == 1, st)
+        check("user titer: real, effective, saved" + ("" if BSD else " and file-system") + f" uid and gid are {TUID} "
+              "(no way back to root)", st["Uid"] == [UID1000] * IDS and st["Gid"] == [UID1000] * IDS, st)
+        check(f"... its supplementary groups come from /etc/group ({TUID} and {XUID}), root's are gone",
+              sorted(set(st["Groups"])) == sorted([str(TUID), str(XUID)]), st)
+        if FREEBSD:
+            check("... no program it starts gains privileges from a set-user-ID bit: the no-new-privileges flag "
+                  "(procctl) is set", st["NoNewPrivs"] == 1, st)
+            skip("... and with no tproxy keep_client_ip, mark or dev it keeps no capability",
+                 "FreeBSD has no capabilities (capability sets, a bounding set): root's privileges are all or none")
+        elif OPENBSD:
+            check("... no program it starts gains privileges from a set-user-ID bit: pledge(2) holds no promise exec "
+                  "(or proc), titer starts no program", st["Pledge"] >= {"stdio", "inet"} and
+                  not st["Pledge"] & {"exec", "proc"}, st)
+            skip("... and with no tproxy keep_client_ip, mark or dev it keeps no capability",
+                 "OpenBSD has no capabilities (capability sets, a bounding set): root's privileges are all or none")
+        else:
+            check("... and with no tproxy keep_client_ip, mark or dev it keeps no capability",
+                  st["CapEff"] == st["CapPrm"] == st["CapAmb"] == 0, st)
+            check("... its bounding set is empty and no_new_privs is set: no program it starts gains a capability",
+                  st["CapBnd"] == 0 and st["NoNewPrivs"] == 1, st)
         check("the start is logged with the user and ids",
-              "titer[info]: running as user titer (uid 1000, gid 1000)\n" in err_text(), err_text()[-300:])
+              f"titer[info]: running as user titer (uid {TUID}, gid {TUID})\n" in err_text(), err_text()[-300:])
         check("connections are served after the switch, also on a port below 1024 opened before it",
               who(9500) == A and who(443) == A)
         o = os.stat(CTL)
         check("the admin socket is handed over to the user (owner 1000:1000, mode 0600)",
-              (o.st_uid, o.st_gid, o.st_mode & 0o777) == (1000, 1000, 0o600), (o.st_uid, o.st_gid, oct(o.st_mode)))
+              (o.st_uid, o.st_gid, o.st_mode & 0o777) == (TUID, TUID, 0o600), (o.st_uid, o.st_gid, oct(o.st_mode)))
         ctl = os.path.join(work, "titerctl")
         if not os.path.exists(ctl):
             os.symlink(TITER, ctl)
-        r = subprocess.run(netlab.as_user(1000) + [ctl, "-s", CTL, "stats", "0"],
+        r = subprocess.run(JX + netlab.as_user(TUID) + [ctl, "-s", CTL, "stats", "0"],
                            capture_output=True, text=True, timeout=10)
         check("titerctl as the user may use the admin socket", r.returncode == 0, (r.returncode, r.stderr))
-        r = subprocess.run([ctl, "-s", CTL, "stats", "0"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(JX + [ctl, "-s", CTL, "stats", "0"], capture_output=True, text=True, timeout=10)
         check("... and root too", r.returncode == 0, (r.returncode, r.stderr))
-        r = subprocess.run(netlab.as_user(1001) + [ctl, "-s", CTL, "stats", "0"],
+        r = subprocess.run(JX + netlab.as_user(XUID) + [ctl, "-s", CTL, "stats", "0"],
                            capture_output=True, text=True, timeout=10)
         check("... another user may not", r.returncode != 0, (r.returncode, r.stderr))
 
-        # reloads run as the user: a mark rule needs CAP_NET_ADMIN, which titer gave up
+        # reloads run as the user: a mark rule needs CAP_NET_ADMIN, which titer gave up (FreeBSD: the mark is the
+        # connection's FIB, SO_SETFIB, which every user may set: the rule is accepted and used)
         open(RULES, "w").write(f"listener r -> upstream {A} mark 2\n")
-        got = wait_for(lambda: "rules not reloaded" in err_text(), True)
-        check("a reload that brings a mark rule is refused: the user has no CAP_NET_ADMIN",
-              got and re.search(r"rules not reloaded \(.*\), the previous rules stay in use: " +
-                                re.escape(RULES) + r":1: 'mark' needs CAP_NET_ADMIN, which titer does not have",
-                                err_text()), err_text()[-400:])
-        check("... the rules in use stay", who(9500) == A)
+        if FREEBSD:
+            got = wait_for(lambda: "rules reloaded" in err_text(), True)
+            check("a reload that brings a mark rule is accepted: the user needs no privilege for a FIB (SO_SETFIB)",
+                  got and "rules not reloaded" not in err_text(), err_text()[-400:])
+            check("... and connections are served by it", who(9500) == A)
+            open(RULES, "w").write(f"listener r -> upstream {A}\n")
+            wait_for(lambda: err_text().count("rules reloaded") >= 2, True)
+        elif OPENBSD:
+            # a mark is the connection's routing table (SO_RTABLE): the promise wroute of pledge(2), which titer keeps
+            # only when the rules it starts with use a mark, is not there to set it
+            got = wait_for(lambda: "rules not reloaded" in err_text(), True)
+            check("a reload that brings a mark rule is refused: pledge(2) holds no promise wroute for a table",
+                  got and re.search(r"rules not reloaded \(.*\), the previous rules stay in use: " + re.escape(RULES) +
+                                    r":1: 'mark' needs the pledge promise \"wroute\", which titer keeps only when the "
+                                    r"rules it starts with use a mark", err_text()), err_text()[-400:])
+            check("... the rules in use stay", who(9500) == A)
+        else:
+            got = wait_for(lambda: "rules not reloaded" in err_text(), True)
+            check("a reload that brings a mark rule is refused: the user has no CAP_NET_ADMIN",
+                  got and re.search(r"rules not reloaded \(.*\), the previous rules stay in use: " +
+                                    re.escape(RULES) + r":1: 'mark' needs CAP_NET_ADMIN, which titer does not have",
+                                    err_text()), err_text()[-400:])
+            check("... the rules in use stay", who(9500) == A)
         n0 = err_text().count("rules not reloaded")
         open(RULES, "w").write(f"listener r -> upstream {A}\n")
         os.chmod(RULES, 0o600)                    # root's file now: the user cannot read it
@@ -285,13 +425,100 @@ if MORE:
         check("titer starts with user titer", False, (rc, err_text()))
 
     # ---- the capabilities a configuration needs are kept, and only those ---------------------------
-    for name, conf, rules, want in (
+    if FREEBSD:
+        # no capabilities to keep: a mark (FIB) and a dev (the FIB of the interface) need no privilege, and what
+        # needs root's (the client's address, IP_BINDANY) is refused together with 'user'
+        for name, conf, rules in (
+                ("a rule with a mark", BASE + "user titer\n", f"listener r -> upstream {A} mark 2\n"),
+                ("a rule with a dev", BASE + "user nobody\n", f"listener r -> upstream {A} dev s0\n")) + ((
+                ("a quic listener", BASE + "listen 0.0.0.0:4433 quic\nuser titer\n", f"listener r -> upstream {A}\n"),)
+                if "quic" in FEATURES else ()):
+            # dev: the route of the interface's FIB is asked of the kernel, which a jail that shares the router's
+            # network stack without being a vnet of its own refuses: user nobody, on the host
+            dev = " dev " in rules
+            p, rc = run_titer(conf, rules, jail=not dev)
+            if not p:
+                check(f"{name}: titer starts", False, (rc, err_text()))
+                continue
+            st = status(p)
+            uid = str(pwd.getpwnam("nobody").pw_uid) if dev else UID1000
+            check(f"{name}: titer runs as user {'nobody' if dev else 'titer'}, in capability mode, and serves",
+                  st["Uid"] == [uid] * IDS and st["Gid"] == [str(pwd.getpwnam("nobody").pw_gid) if dev else UID1000] * IDS
+                  and st["Capmode"] == 1 and who(9500) == A, (st, err_text()[-300:]))
+            if "mark" in rules:
+                open(RULES, "w").write(f"listener r -> upstream {A} mark 2\n# another file\n")
+                check("... and a reload with a mark rule is accepted (no capability to lose)",
+                      wait_for(lambda: "rules reloaded" in err_text(), True) and "rules not reloaded" not in err_text()
+                      and who(9500) == A, err_text()[-300:])
+            stop(p)
+        for name, conf in (("a tproxy listener", BASE + "listen 0.0.0.0:9443 tproxy keep_client_ip\nuser titer\n"),
+                           ("a quic listener", BASE + "listen 0.0.0.0:4433 quic keep_client_ip\nuser titer\n")):
+            if "quic" in name and "quic" not in FEATURES:
+                continue
+            p, rc = run_titer(conf, f"listener r -> upstream {A}\n")
+            if p:
+                stop(p)
+            check(f"{name} with keep_client_ip and user titer: refused, only root may bind the client's address "
+                  "(IP_BINDANY)", rc == 1 and err_text().endswith(
+                      "titer: user titer: keep_client_ip binds to the client's address (IP_BINDANY), which only root may "
+                      "do here: leave 'user' out (capability mode restricts titer as root too)\n"), (rc, err_text()))
+    if OPENBSD:
+        # no capabilities to keep: what titer keeps for a rule is a promise of pledge(2), kept only when the rules it
+        # starts with need it: wroute (the routing table of a mark, SO_RTABLE), and route with it for a dev (the route to
+        # the destination, read from the routing table); what needs root's (the client's address, SO_BINDANY) is
+        # refused together with 'user'
+        DEV = netlab.IF["s0"]
+        # a mark of another routing domain than the process's own may be set by root only (the kernel's rule for a
+        # process outside the routing domain 0, which a lab's router is): the mark of a user titer here is the table of
+        # the router's own domain, which names no other path and is set with the same call and promise
+        MARK = netlab.router_rdomain()
+        for name, conf, rules, has, hasnt in (
+                ("a rule with no mark and no dev", BASE + "user titer\n", f"listener r -> upstream {A}\n",
+                 set(), {"wroute", "route"}),
+                ("a rule with a mark", BASE + "user titer\n", f"listener r -> upstream {A} mark {MARK}\n", {"wroute"},
+                 {"route"}),
+                ("a rule with a dev", BASE + "user titer\n", f"listener r -> upstream {A} dev {DEV}\n",
+                 {"wroute", "route"}, set())) + ((
+                ("a quic listener", BASE + "listen 0.0.0.0:4433 quic\nuser titer\n", f"listener r -> upstream {A}\n",
+                 {"recvfd"}, {"wroute", "route"}),) if "quic" in FEATURES else ()):
+            p, rc = run_titer(conf, rules)
+            if not p:
+                check(f"{name}: titer starts", False, (rc, err_text()))
+                continue
+            st = status(p)
+            check(f"{name}: titer runs as user titer under pledge(2), keeping " + (", ".join(sorted(has)) or "no promise "
+                  "beyond the common ones") + (", and not " + " or ".join(sorted(hasnt)) if hasnt else ""),
+                  st["Uid"] == [UID1000] * IDS and st["Gid"] == [UID1000] * IDS and has <= st["Pledge"] and
+                  not hasnt & st["Pledge"] and st["Pledge"] >= {"stdio", "rpath", "inet"}, st)
+            check(f"{name}: connections are served", who(9500) == A, err_text()[-300:])
+            if "mark" in rules:
+                open(RULES, "w").write(f"listener r -> upstream {A} mark {MARK}\n# another file\n")
+                check("... and a reload with a mark rule is accepted (the promise is there)",
+                      wait_for(lambda: "rules reloaded" in err_text(), True) and "rules not reloaded" not in err_text()
+                      and who(9500) == A, err_text()[-300:])
+            stop(p)
+        for name, conf, want in (
+                ("a tproxy listener", BASE + "listen 0.0.0.0:9443 tproxy keep_client_ip\nuser titer\n",
+                 "titer: user titer: keep_client_ip binds to the client's address (SO_BINDANY), which only root may do "
+                 "here: leave 'user' out (pledge and unveil restrict titer as root too)\n"),
+                ("a quic listener", BASE + "listen 0.0.0.0:4433 quic keep_client_ip\nuser titer\n",
+                 "titer: keep_client_ip on a quic listener: not on OpenBSD (pf sends no UDP answer to the client's "
+                 "address back to titer)\n")):
+            if "quic" in name and "quic" not in FEATURES:
+                continue
+            p, rc = run_titer(conf, f"listener r -> upstream {A}\n")
+            if p:
+                stop(p)
+            check(f"{name} with keep_client_ip and user titer: refused" + (", only root may bind the client's address "
+                  "(SO_BINDANY)" if "tproxy" in name else " (OpenBSD has no way back for a UDP answer from the client's "
+                  "address)"), rc == 1 and err_text().endswith(want), (rc, err_text()))
+    for name, conf, rules, want in (() if BSD else (
             ("a rule with a mark", BASE + "user titer\n", f"listener r -> upstream {A} mark 2\n", CAP_NET_ADMIN),
             ("a rule with a dev", BASE + "user titer\n", f"listener r -> upstream {A} dev s0\n", CAP_NET_RAW),
             ("a tproxy listener with keep_client_ip", BASE + "listen 0.0.0.0:9443 tproxy keep_client_ip\nuser titer\n",
              f"listener r -> upstream {A}\n", CAP_NET_ADMIN)) + ((
             ("a quic listener", BASE + "listen 0.0.0.0:4433 quic\nuser titer\n", f"listener r -> upstream {A}\n",
-             CAP_NET_ADMIN),) if "quic" in FEATURES else ()):
+             CAP_NET_ADMIN),) if "quic" in FEATURES else ())):
         p, rc = run_titer(conf, rules)
         if not p:
             check(f"{name}: titer starts", False, (rc, err_text()))
@@ -299,7 +526,7 @@ if MORE:
         st = status(p)
         check(f"{name}: titer keeps only {'CAP_NET_ADMIN' if want == CAP_NET_ADMIN else 'CAP_NET_RAW'}, "
               "effective, permitted and ambient (a binary upgrade keeps it)",
-              st["CapEff"] == st["CapPrm"] == st["CapAmb"] == st["CapInh"] == want and st["Uid"] == ["1000"] * 4, st)
+              st["CapEff"] == st["CapPrm"] == st["CapAmb"] == st["CapInh"] == want and st["Uid"] == [UID1000] * IDS, st)
         check(f"{name}: the bounding set holds that capability only", st["CapBnd"] == want, st)
         check(f"{name}: connections are served", who(9500) == A)
         if want == CAP_NET_ADMIN and "mark" in rules:
@@ -313,24 +540,24 @@ if MORE:
 
     # ---- keep_client_ip on a quic listener: accepted, CAP_NET_ADMIN kept (the flow sockets bind the
     # client's address with IP_TRANSPARENT) ------------------------------------------------------------
-    if "quic" in FEATURES:
+    if "quic" in FEATURES and not BSD:
         p, rc = run_titer(BASE + "listen 0.0.0.0:4434 quic keep_client_ip\nuser titer\n", f"listener r -> upstream {A}\n")
         if p:
             st = status(p)
             check("a quic listener with keep_client_ip: titer starts and keeps CAP_NET_ADMIN, effective, permitted "
                   "and ambient", st["CapEff"] == st["CapPrm"] == st["CapAmb"] == CAP_NET_ADMIN and
-                  st["Uid"] == ["1000"] * 4, st)
+                  st["Uid"] == [UID1000] * IDS, st)
             stop(p)
         else:
             check("a quic listener with keep_client_ip: titer starts", False, (rc, err_text()))
 
     # ---- already that user: nothing to switch ------------------------------------------------------
     p, rc = run_titer(BASE + "user titer\n", f"listener r -> upstream {A}\n",
-                      "setpriv", "--reuid=1000", "--regid=1000", "--clear-groups")
+                      *netlab.as_user(TUID))
     if p:
         check("titer started as the user itself runs as it, and says so (no switch)",
-              status(p)["Uid"] == ["1000"] * 4 and who(9500) == A and
-              "titer[info]: running as user titer (uid 1000, gid 1000), started as that user: nothing to switch\n"
+              status(p)["Uid"] == [UID1000] * IDS and who(9500) == A and
+              f"titer[info]: running as user titer (uid {TUID}, gid {TUID}), started as that user: nothing to switch\n"
               in err_text(), err_text()[-300:])
         stop(p)
     else:
@@ -341,7 +568,7 @@ if MORE:
     os.makedirs(piddir, exist_ok=True)
     os.chmod(piddir, 0o777)
     pid_conf = BASE + f"user titer\npid_file {piddir}/titer.pid\n"
-    want = (f"titer[warn]: pid_file {piddir}/titer.pid: its directory {piddir} is owned by uid 0, not by uid 1000 "
+    want = (f"titer[warn]: pid_file {piddir}/titer.pid: its directory {piddir} is owned by uid 0, not by uid {TUID} "
             "that titer runs as")
     p, rc = run_titer(pid_conf, f"listener r -> upstream {A}\n")
     if p:
@@ -355,7 +582,7 @@ if MORE:
         stop(p)
     else:
         check("titer starts with a pid_file in a directory of root's", False, (rc, err_text()))
-    os.chown(piddir, 1000, 1000)
+    os.chown(piddir, TUID, TUID)
     p, rc = run_titer(pid_conf, f"listener r -> upstream {A}\n")
     if p:
         check("... in a directory the user owns: no warning", os.path.exists(f"{piddir}/titer.pid") and
@@ -369,7 +596,7 @@ if MORE:
     # as root is its user's, so that the user reopens it after a rotation -----
     LINKS = os.path.join(work, "links")                 # a directory of titer's user, as the packages make
     os.makedirs(LINKS, exist_ok=True)
-    os.chown(LINKS, 1000, 1000)
+    os.chown(LINKS, TUID, TUID)
     os.chmod(LINKS, 0o750)
     ROOTD = os.path.join(work, "rootdir")               # root's
     os.makedirs(ROOTD, exist_ok=True)
@@ -385,13 +612,12 @@ if MORE:
         st = os.stat(ROOTF)
         return open(ROOTF).read() == "root:secret\n" and (st.st_uid, st.st_gid, st.st_mode & 0o7777) == (0, 0, 0o600)
 
-    def plant(name, target, uid=1000):
+    def plant(name, target, uid=TUID):
         """A link at LINKS/name made by uid (titer's user: after a compromise, or any process of it)."""
         path = os.path.join(LINKS, name)
         if os.path.lexists(path):
             os.unlink(path)
-        subprocess.run(["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "ln", "-s", target, path],
-                       check=True)
+        subprocess.run(JX + netlab.as_user(uid) + ["ln", "-s", target, path], check=True)
         return path
 
     NOFOLLOW = " is a link titer does not follow as uid 0 (only links of root's in directories only root may change)"
@@ -434,15 +660,15 @@ if MORE:
     os.unlink(hard)
     OTHERD = os.path.join(work, "otherdir")
     os.makedirs(OTHERD, exist_ok=True)
-    os.chown(OTHERD, 1001, 1001)
+    os.chown(OTHERD, XUID, XUID)
     olog = os.path.join(OTHERD, "a.log")
     open(olog, "w").close()
-    os.chown(olog, 1001, 1001)
+    os.chown(olog, XUID, XUID)
     p, rc = run_titer(BASE + f"user titer\naccess_log {olog}\n", f"listener r -> upstream {A}\n")
     if p:
         stop(p)
     check("access_log: a file of another user's: refused (titer writes only to files of root's or its user's)",
-          rc == 1 and f"titer: access_log {olog}: a file of uid 1001 with 1 name(s)" in err_text(),
+          rc == 1 and f"titer: access_log {olog}: a file of uid {XUID} with 1 name(s)" in err_text(),
           (rc, err_text()[-300:]))
     # a link root made in a directory of root's is followed (/var/run -> /run, /dev/stdout)
     RLD = os.path.join(work, "rootlinks")
@@ -469,7 +695,7 @@ if MORE:
     if p:
         owners = [(os.stat(x).st_uid, os.stat(x).st_mode & 0o777) for x in (MADE, os.path.dirname(mlog), mlog)]
         check("access_log in directories that do not exist: titer makes them and the file as root, for its user "
-              "(owner 1000; modes 0750, 0750, 0640 less the umask)", [o for o, _ in owners] == [1000] * 3 and
+              "(owner 1000; modes 0750, 0750, 0640 less the umask)", [o for o, _ in owners] == [TUID] * 3 and
               owners[2][1] & ~0o640 == 0 and owners[0][1] & ~0o750 == 0, owners)
         wait_for(lambda: "started " in err_text(), True)     # the SIGHUP handler is in place
         os.rename(mlog, mlog + ".1")                       # logrotate
@@ -478,7 +704,7 @@ if MORE:
         check("... after a rotation SIGHUP makes the file again, as the user, and it is written",
               got and "access_log" not in err_text() and who(9500) == A and
               wait_for(lambda: os.path.exists(mlog) and A in open(mlog).read(), True) and
-              os.stat(mlog).st_uid == 1000, err_text()[-400:])
+              os.stat(mlog).st_uid == TUID, err_text()[-400:])
         stop(p)
     else:
         check("titer starts with an access_log in directories that do not exist", False, (rc, err_text()[-300:]))
@@ -493,7 +719,7 @@ if MORE:
         p.send_signal(signal.SIGHUP)
         got = wait_for(lambda: "reloaded (SIGHUP)" in err_text(), True)
         check("an access_log file of root's (mode 0640) reopened as the user at SIGHUP: the reason is the file's "
-              "mode, without the landlock hint", got and f"access_log {rlog}: no access for uid 1000 by the mode "
+              "mode, without the landlock hint", got and f"access_log {rlog}: no access for uid {TUID} by the mode "
               f"of {rlog} (owner uid 0, mode 0640)" in err_text() and "landlock: outside" not in err_text(),
               err_text()[-400:])
         stop(p)
@@ -553,7 +779,10 @@ int bind(int fd, const struct sockaddr *a, socklen_t l)
         mark = os.path.join(work, "swapped")
         if os.path.exists(mark):
             os.unlink(mark)
-        sock = os.path.join(LINKS, "ctl.sock")
+        # FreeBSD and OpenBSD hand a socket over by name only in a directory that no other user may change (in one the user may
+        # write it binds the socket as the user, and nothing is left to swap): root's directory, where the library, in
+        # titer's own process as root, makes the swap
+        sock = os.path.join(ROOTD if BSD else LINKS, "ctl.sock")
         for x in (sock, sock + ".moved"):
             if os.path.lexists(x):
                 os.unlink(x)
@@ -563,6 +792,7 @@ int bind(int fd, const struct sockaddr *a, socklen_t l)
                           "env", *[f"{k}={env[k]}" for k in ("LD_PRELOAD", "SWAP_TARGET", "SWAP_MARK",
                                                               "ASAN_OPTIONS")])
         if p:
+            rc = ended(p) if OPENBSD else rc
             stop(p)
         if not os.path.exists(mark):
             skip("admin socket swapped for a link", "the bind wrapper did not run (a static titer?)")
@@ -570,6 +800,9 @@ int bind(int fd, const struct sockaddr *a, socklen_t l)
             check("admin_socket replaced by a link before the switch: the start is refused, the file of root's it "
                   "names keeps its owner", rc == 1 and f"cannot hand the admin socket over: {sock} is not the "
                   "socket titer made" in err_text() and root_file_same(), (rc, err_text()[-300:]))
+        for x in (sock, sock + ".moved"):
+            if os.path.lexists(x):
+                os.unlink(x)
 else:
     skip("switching to another user", "no newuidmap or /etc/subuid range for a second user")
 
@@ -640,10 +873,17 @@ if DNS and MORE:
         got = (wait_for(lambda: dns_ask("udp"), "10.1.0.1"), dns_ask("tcp"))
         st = status(p)
         check("user titer with a dns listener on port 53 (sockets opened before the switch): UDP and TCP queries "
-              "are answered after it", got == ("10.1.0.1", "10.1.0.1") and st["Uid"] == ["1000"] * 4,
+              "are answered after it", got == ("10.1.0.1", "10.1.0.1") and st["Uid"] == [UID1000] * IDS,
               (got, st, err_text()[-300:]))
-        check("... and no capability is kept (no CAP_NET_BIND_SERVICE)",
-              st["CapEff"] == st["CapPrm"] == st["CapAmb"] == st["CapInh"] == 0, st)
+        if FREEBSD:
+            check("... and it holds no privilege to bind a port below 1024 (not root: the sockets were opened before)",
+                  st["Uid"] == [UID1000] * IDS and st["NoNewPrivs"] == 1, st)
+        elif OPENBSD:
+            check("... and it holds no privilege to bind a port below 1024 (not root: the sockets were opened before; "
+                  "pledge(2) is in place)", st["Uid"] == [UID1000] * IDS and "inet" in st["Pledge"], st)
+        else:
+            check("... and no capability is kept (no CAP_NET_BIND_SERVICE)",
+                  st["CapEff"] == st["CapPrm"] == st["CapAmb"] == st["CapInh"] == 0, st)
         check("... SIGTERM: exit 0", stop(p) == 0, err_text()[-300:])
     else:
         check("titer starts with user titer and a dns listener on port 53", False, (rc, err_text()))
@@ -652,8 +892,26 @@ elif DNS:
 
 
 # ---- seccomp: the system call filter ----------------------------------------------------------------
+def bsd_lwps(pid):
+    """FreeBSD: the thread ids of process pid"""
+    return [int(x) for x in netlab.sh("ps", "-H", "-p", str(pid), "-o", "lwp=", check=False).stdout.split()]
+
+
 def threads_status(pid):
-    """Seccomp, Seccomp_filters and NoNewPrivs of every thread of pid."""
+    """Linux: Seccomp, Seccomp_filters and NoNewPrivs of every thread of pid. FreeBSD: capability mode ("C", or "-") and
+    the no-new-privileges flag (procctl) of the process, which hold for every thread of it. OpenBSD: the pledge column
+    of ps -H for every thread: "P" when they all hold the promises titer keeps and neither exec nor proc, "-" when none
+    holds a pledge (the promises themselves otherwise)."""
+    if OPENBSD:
+        rows = [l.split(None, 1) for l in netlab.sh("ps", "-H", "-p", str(pid), "-o", "tid=,pledge=",
+                                                    check=False).stdout.splitlines()]
+        sets = {frozenset(r[1].split(",")) if len(r) > 1 else frozenset() for r in rows}
+        one = next(iter(sets)) if len(sets) == 1 else None
+        return {"P" if one and one >= PLEDGE_BASE and not one & {"exec", "proc"} else "-" if one == frozenset() else
+                tuple(sorted(map(sorted, sets)))}, len(rows)
+    if FREEBSD:
+        return {("C" if status(types.SimpleNamespace(pid=pid))["Capmode"] else "-", str(no_new_privs(pid)))}, \
+            len(bsd_lwps(pid))
     out = set()
     for t in os.listdir(f"/proc/{pid}/task"):
         st = dict(line.split(":", 1) for line in open(f"/proc/{pid}/task/{t}/status") if ":" in line)
@@ -661,14 +919,25 @@ def threads_status(pid):
     return out, len(os.listdir(f"/proc/{pid}/task"))
 
 
-SC_FILTER = ("2", "1", "1")
+PLEDGE_BASE = frozenset(("stdio", "rpath", "wpath", "cpath", "inet", "dns", "unix"))
+SC_FILTER, SC_NONE = (("C", "1"), ("-", "1")) if FREEBSD else ("P", "-") if OPENBSD else (("2", "1", "1"), ("0", "0", "1"))
 p, rc = run_titer(BASE, f"listener r -> upstream {A}\n")
 if p:
     st, n = threads_status(p.pid)
-    check(f"seccomp (default yes): all {n} threads run under one filter, with no new privileges",
-          st == {SC_FILTER} and n >= 4, st)
-    check("... the filter is logged", re.search(r"titer\[info\]: seccomp: system call filter in place "
-                                                r"\(seccomp yes, \d+ instructions\)\n", err_text()), err_text()[-300:])
+    check(f"seccomp (default yes): all {n} threads run " + ("in capability mode (Capsicum), with no new privileges"
+          if FREEBSD else "under the pledge(2) promises of titer, with no exec and no proc" if OPENBSD else
+          "under one filter, with no new privileges"), st == {SC_FILTER} and n >= 4, st)
+    check("... the filter is logged", re.search(
+        r"titer\[info\]: seccomp: capability mode \(Capsicum\); paths and connects through the sandbox helper, pid \d+\n"
+        if FREEBSD else r'titer\[info\]: seccomp: system calls restricted by pledge\("stdio rpath wpath cpath inet dns '
+        r'unix( sendfd recvfd)?"\)\n' if OPENBSD else
+        r"titer\[info\]: seccomp: system call filter in place \(seccomp yes, \d+ instructions\)\n",
+        err_text()), err_text()[-300:])
+    if OPENBSD:
+        logged = re.search(r'restricted by pledge\("([^"]*)"\)', err_text())
+        check("... and they are the promises the kernel holds for the process (ps -o pledge), none of them error",
+              logged and set(logged.group(1).split()) == status(p)["Pledge"] and "error" not in status(p)["Pledge"],
+              (logged and logged.group(1), status(p)["Pledge"]))
     check("... connections are served", who(9500) == A)
     check("... SIGTERM: exit 0, nothing refused", stop(p) == 0 and "not allowed" not in err_text(), err_text()[-300:])
 else:
@@ -679,8 +948,15 @@ else:
 # quic threads too), but SIGSYS reaches every thread: blocked, a refused call kills titer without the
 # line that names it
 def sig_masks(pid):
-    """SigBlk of every thread of pid: {tid: mask}."""
+    """SigBlk of every thread of pid: {tid: mask}. FreeBSD: the first word of the blocked signals (ps -H); OpenBSD: its
+    sigmask (ps -H), the main thread first."""
     out = {}
+    if BSD:
+        for line in netlab.sh("ps", "-H", "-p", str(pid), "-o", "lwp=" if FREEBSD else "tid=",
+                              "-o", "blocked=" if FREEBSD else "sigmask=", check=False).stdout.splitlines():
+            t, v = line.split()
+            out[int(t)] = int(v, 16)
+        return out
     for t in os.listdir(f"/proc/{pid}/task"):
         for line in open(f"/proc/{pid}/task/{t}/status"):
             if line.startswith("SigBlk:"):
@@ -697,7 +973,13 @@ STOPS = sig_bit(signal.SIGTERM) | sig_bit(signal.SIGINT) | sig_bit(signal.SIGHUP
 
 def masks_right(pid):
     m = sig_masks(pid)
-    return all(not v & sig_bit(signal.SIGSYS) and (t == pid or v & STOPS == STOPS) for t, v in m.items())
+    if OPENBSD:
+        # ps -H lists the threads in no order that names the main one: the only thread that takes the stop signals
+        return len(m) > 1 and sum(1 for v in m.values() if v & STOPS != STOPS) == 1
+    main = int(netlab.sh("ps", "-p", str(pid), "-o", "lwp=").stdout) if FREEBSD else pid   # ps names the first thread
+    # the BSDs raise no SIGSYS for a refused call (FreeBSD's capability mode: ECAPMODE; OpenBSD's pledge: SIGABRT, which
+    # a mask does not hold back): no thread's SIGSYS matters there
+    return all((BSD or not v & sig_bit(signal.SIGSYS)) and (t == main or v & STOPS == STOPS) for t, v in m.items())
 
 
 QUIC_LISTEN = "listen 10.1.0.1:4435 quic\n" if "quic" in FEATURES else ""
@@ -707,30 +989,39 @@ if p:
     ok = wait_for(lambda: masks_right(p.pid), True)
     m = sig_masks(p.pid)
     check(f"signals: the {len(m) - 1} other threads (workers, admin" + (", dns" if DNS else "") +
-          (", quic" if QUIC_LISTEN else "") + ") block SIGTERM, SIGINT, SIGHUP and SIGUSR2, no thread blocks SIGSYS",
+          (", quic" if QUIC_LISTEN else "") + ") block SIGTERM, SIGINT, SIGHUP and SIGUSR2" +
+          ("" if BSD else ", no thread blocks SIGSYS"),
           ok and len(m) >= 5 + bool(DNS) + bool(QUIC_LISTEN), {t: hex(v) for t, v in m.items()})
     check("... SIGTERM: exit 0", stop(p) == 0, err_text()[-300:])
 else:
     check("titer starts with dns and quic listeners", False, (rc, err_text()))
-for mode, want in (("log", {SC_FILTER}), ("no", {("0", "0", "1")})):
-    # landlock sets no-new-privileges as well: off here, so that seccomp no shows titer's own
+for mode, want in (("log", {SC_FILTER if not FREEBSD else SC_NONE}), ("no", {SC_NONE})):
+    # landlock sets no-new-privileges as well: off here, so that seccomp no shows titer's own (FreeBSD: titer sets
+    # it with or without the sandbox; seccomp log does not enter capability mode)
     p, rc = run_titer(BASE + f"seccomp {mode}\n" + ("landlock no\n" if mode == "no" else ""),
                       f"listener r -> upstream {A}\n")
     if p:
         st, n = threads_status(p.pid)
-        check(f"seccomp {mode}: " + ("a filter on every thread" if mode == "log" else
+        check(f"seccomp {mode}: " + (("no capability mode, no-new-privileges set" if FREEBSD else
+                                      "pledge(2) with the promise error on every thread" if OPENBSD else
+                                      "a filter on every thread")
+                                     if mode == "log" else
+                                     "landlock no: no pledge on any thread" if OPENBSD else
                                      "landlock no: no filter, but no-new-privileges on every thread all the same"),
-              st == want and who(9500) == A, st)
+              st == want and who(9500) == A and (not OPENBSD or mode != "log" or "error" in status(p)["Pledge"]), st)
         check("... SIGTERM: exit 0", stop(p) == 0, err_text()[-300:])
     else:
         check(f"titer starts with seccomp {mode}", False, (rc, err_text()))
 if MORE:
-    p, rc = run_titer(BASE + "user titer\n", f"listener r -> upstream {A} mark 2\n")
+    p, rc = run_titer(BASE + "user titer\n", f"listener r -> upstream {A} mark {netlab.router_rdomain() if OPENBSD else 2}\n")
     if p:
         st, _ = threads_status(p.pid)
-        check("user titer with a mark rule: the filter comes after the switch, CAP_NET_ADMIN is still there",
-              st == {SC_FILTER} and status(p)["CapEff"] == CAP_NET_ADMIN and status(p)["Uid"] == ["1000"] * 4
-              and who(9500) == A, (st, status(p)))
+        check("user titer with a mark rule: " + ("capability mode comes after the switch, a mark needs no capability"
+              if FREEBSD else "pledge(2) comes after the switch and keeps the promise wroute for the mark" if OPENBSD
+              else "the filter comes after the switch, CAP_NET_ADMIN is still there"),
+              st == {SC_FILTER} and (FREEBSD or (OPENBSD and "wroute" in status(p)["Pledge"]) or
+                                     status(p)["CapEff"] == CAP_NET_ADMIN) and
+              status(p)["Uid"] == [UID1000] * IDS and who(9500) == A, (st, status(p)))
         stop(p)
     else:
         check("titer starts with user titer and the filter", False, (rc, err_text()))
@@ -757,7 +1048,8 @@ int main(int argc, char **argv)
 }
 '''.replace("#include <string.h>", "#include <stdio.h>\n#include <string.h>"))
 HELPER = os.path.join(work, "refused")
-cc = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-o", HELPER, HELPER_SRC], capture_output=True, text=True)
+cc = None if BSD else subprocess.run([os.environ.get("CC", "cc"), "-O1", "-o", HELPER, HELPER_SRC],
+                                         capture_output=True, text=True)
 SCBIN = os.path.join(work, "titer-sc")
 PIDF = os.path.join(work, "titer.pid")
 UPCONF = BASE + f"pid_file {PIDF}\nadmin_socket {CTL}\n"
@@ -777,16 +1069,54 @@ def pid_after(old, timeout=10.0):
     return None
 
 
-if cc.returncode != 0:
-    skip("seccomp across a binary upgrade", f"no C compiler for the helper ({cc.stderr.strip()[:80]})")
-elif "upgrade" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split():
-    skip("seccomp across a binary upgrade", "this titer was built without upgrade")
-else:
-    def install(src):
-        """src in the binary's place, as a package update does (a running binary is not written)."""
-        shutil.copy(src, SCBIN + ".new")
-        os.replace(SCBIN + ".new", SCBIN)
 
+def install(src):
+    """src in the binary's place, as a package update does (a running binary is not written)."""
+    shutil.copy(src, SCBIN + ".new")
+    os.replace(SCBIN + ".new", SCBIN)
+
+
+if "upgrade" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split():
+    skip("seccomp across a binary upgrade", "this titer was built without upgrade")
+elif BSD:
+    # the upgrade is made through titer-supervise, whose launcher starts the new titer outside capability mode (a process
+    # in it may start no program): the new titer enters capability mode itself, as at a start. What a program in the
+    # titer's place would inherit (the Linux check) does not arise. OpenBSD: the supervisor starts the new titer as it
+    # did the first one, and the new titer pledges itself (a pledge is not inherited through exec either).
+    install(TITER)
+    real, TITER = TITER, SCBIN
+    p, rc = run_titer(UPCONF, f"listener r -> upstream {A}\n", sup=True)
+    if p:
+        p.send_signal(signal.SIGUSR2)
+        new = pid_after(p.pid)
+        got = new and wait_for(lambda: p.poll() is not None, True, 10)
+        st, _ = threads_status(new) if new else (set(), 0)
+        check("binary upgrade: the new titer, started " + ("outside capability mode by titer-supervise, is in capability "
+              "mode with no new privileges (one process of its own), and serves" if FREEBSD else "by titer-supervise, "
+              "is under the pledge(2) promises of titer, with no exec and no proc (one process of its own), and serves"),
+              got and st == {SC_FILTER} and who(9500) == A, (new, st, err_text()[-400:]))
+        check("... it " + ("enters capability mode" if FREEBSD else "pledges") + " itself: the log names it once for each "
+              "titer", err_text().count("seccomp: capability mode (Capsicum)" if FREEBSD else
+                                        "seccomp: system calls restricted by pledge") == 2, err_text()[-400:])
+        if new:
+            os.kill(new, signal.SIGTERM)
+            check("... SIGTERM: the new titer stops within 10 s", wait_for(lambda: netlab.alive(new), False, 10) is False)
+            if netlab.alive(new):
+                os.kill(new, signal.SIGKILL)
+        stop(p)
+    else:
+        check("titer starts for an upgrade", False, (rc, err_text()))
+    skip("seccomp yes: a program started by an upgrade runs under the filter and is stopped by the refused call",
+         ("the new titer is started by titer-supervise's launcher outside capability mode, not by exec of the old one: "
+          "no program inherits the mode (the check above shows the new titer entering it)") if FREEBSD else
+         "the new titer is started by titer-supervise, not by exec of the old one: no program inherits the pledge "
+         "(the check above shows the new titer pledging itself)")
+    skip("seccomp no: a program started by an upgrade makes the same call and ends normally",
+         "the same: nothing is inherited by the new titer")
+    TITER = real
+elif cc.returncode != 0:
+    skip("seccomp across a binary upgrade", f"no C compiler for the helper ({cc.stderr.strip()[:80]})")
+else:
     install(TITER)
     real = TITER
     TITER = SCBIN
@@ -842,7 +1172,11 @@ os.chmod(OUT_RULES, 0o644)
 ALOG = os.path.join(work, "log", "access.log")
 os.makedirs(os.path.dirname(ALOG), exist_ok=True)
 os.chmod(os.path.dirname(ALOG), 0o777)
-LL_LINE = re.compile(r"titer\[info\]: landlock: file system access restricted to (\d+) directories "
+LL_LINE = re.compile(r"titer\[info\]: landlock: file system access restricted to (\d+) paths "
+                     r"\(capability mode, the sandbox helper\)\n" if FREEBSD else
+                     r"titer\[info\]: landlock: file system access restricted to (\d+) paths \(unveil\)\n" if OPENBSD
+                     else
+                     r"titer\[info\]: landlock: file system access restricted to (\d+) directories "
                      r"\(Landlock ABI (\d+)\)\n")
 
 
@@ -862,8 +1196,10 @@ for mode in ("yes", "no"):
         continue
     m = LL_LINE.search(err_text())
     if mode == "yes":
-        check("landlock (default yes): the rules are logged with the kernel's ABI",
-              m and int(m.group(1)) >= 5 and int(m.group(2)) >= 1, err_text()[-300:])
+        check("landlock (default yes): the rules are logged with " + ("the sandbox helper's paths" if FREEBSD else
+                                                                      "the unveiled paths" if OPENBSD else
+                                                                      "the kernel's ABI"),
+              m and int(m.group(1)) >= 5 and (BSD or int(m.group(2)) >= 1), err_text()[-300:])
         os.rename(ALOG, ALOG + ".1")                # logrotate: the old file moves, SIGHUP opens a new one
         t.send_signal(signal.SIGHUP)
         wait_for(lambda: os.path.exists(ALOG), True, 5)
@@ -871,16 +1207,42 @@ for mode in ("yes", "no"):
               who(9500) == A and wait_for(lambda: os.path.exists(ALOG) and A in open(ALOG).read(), True, 5),
               err_text()[-300:])
         msg = reload_with(f"rules {OUT_RULES}\n")   # last: from now on every reload is refused
-        check("... a rules file in a directory new since the start is refused (EACCES), with the reason",
-              "not reloaded (SIGHUP), the configuration and rules in use stay: " in msg and
-              f"{OUT_RULES}: Permission denied (titer.conf(5) landlock: outside the file system rules; a "
-              "directory new since the start needs a restart)" in msg, msg)
+        if OPENBSD:
+            # unveil(2) answers ENOENT for a path outside its paths: the file does not exist for titer (titer.conf(5)
+            # landlock adds the hint for a link, whose target is what lies outside: checked below)
+            check("... a rules file in a directory new since the start is refused (unveil: the path is not there), "
+                  "with the reason", "not reloaded (SIGHUP), the configuration and rules in use stay: " in msg and
+                  f"{OUT_RULES}: No such file or directory" in msg, msg)
+        else:
+            check("... a rules file in a directory new since the start is refused (EACCES), with the reason",
+                  "not reloaded (SIGHUP), the configuration and rules in use stay: " in msg and
+                  f"{OUT_RULES}: Permission denied (titer.conf(5) landlock: outside the file system rules; a "
+                  "directory new since the start needs a restart)" in msg, msg)
         check("... the rules in use stay and serve", who(9500) == A)
     else:
-        check("landlock no: no rules", not m and "landlock" not in err_text(), err_text()[-300:])
+        check("landlock no: no rules", not m and ("every path allowed (landlock no)" in err_text() if FREEBSD else
+                                                  "landlock" not in err_text()), err_text()[-300:])
         msg = reload_with(f"rules {OUT_RULES}\n")
         check("... the same rules file is read: reloaded", "configuration and rules reloaded (SIGHUP)" in msg, msg)
     check("... SIGTERM: exit 0", stop(t) == 0, err_text()[-300:])
+
+if OPENBSD:
+    # a link inside the unveiled paths to a file outside them: the target does not exist for titer, and the message says
+    # where the reason is
+    t, rc = run_titer(BASE + "landlock yes\n", f"listener r -> upstream {A}\n")
+    if t:
+        LINK = os.path.join(work, "more.rules.link")
+        os.symlink(OUT_RULES, LINK)
+        msg = reload_with(f"rules {LINK}\n")
+        check("landlock yes: a rules file that is a link to a path outside the unveiled ones is refused, with the reason "
+              "and the hint that the file system rules hide the target",
+              "not reloaded (SIGHUP), the configuration and rules in use stay: " in msg and
+              f"{LINK}: No such file or directory (titer.conf(5) landlock: outside the file system rules; a "
+              "directory new since the start needs a restart)" in msg, msg)
+        check("... the rules in use stay and serve", who(9500) == A)
+        check("... SIGTERM: exit 0", stop(t) == 0, err_text()[-300:])
+    else:
+        check("titer starts with landlock yes", False, (rc, err_text()))
 
 # a kernel without Landlock: a seccomp filter of the test's answers its first call with ENOSYS
 NOLL_SRC = os.path.join(work, "noll.c")
@@ -909,11 +1271,21 @@ int main(int argc, char **argv)
 """)
 NOLL = os.path.join(work, "noll")
 NOLL_PERM = os.path.join(work, "noll-perm")      # the same with EPERM: a service manager's filter (SystemCallFilter=)
-cc2 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-DERRNO=ENOSYS", "-o", NOLL, NOLL_SRC], capture_output=True,
-                     text=True)
-cc3 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-DERRNO=EPERM", "-o", NOLL_PERM, NOLL_SRC],
-                     capture_output=True, text=True)
-if cc2.returncode != 0:
+cc2 = None if BSD else subprocess.run([os.environ.get("CC", "cc"), "-O1", "-DERRNO=ENOSYS", "-o", NOLL, NOLL_SRC],
+                                          capture_output=True, text=True)
+cc3 = None if BSD else subprocess.run([os.environ.get("CC", "cc"), "-O1", "-DERRNO=EPERM", "-o", NOLL_PERM, NOLL_SRC],
+                                          capture_output=True, text=True)
+if OPENBSD:
+    skip("a kernel without Landlock (ENOSYS)", "unveil(2) and pledge(2) are in every OpenBSD kernel and there is no system "
+         "call filter to hide them with: no titer runs on an OpenBSD kernel that lacks the sandbox the check imitates")
+    skip("Landlock's calls refused by a filter (EPERM)", "OpenBSD has no service-manager system call filter, and the "
+         "sandbox is not asked of the kernel by a call that a filter could refuse")
+elif FREEBSD:
+    skip("a kernel without Landlock (ENOSYS)", "Capsicum is in the kernel (GENERIC has it) and there is no system call "
+         "filter to hide it with: no titer runs on a FreeBSD kernel that lacks the sandbox the check imitates")
+    skip("Landlock's calls refused by a filter (EPERM)", "FreeBSD has no service-manager system call filter, and the "
+         "sandbox is not asked of the kernel by a call that a filter could refuse")
+elif cc2.returncode != 0:
     skip("a kernel without Landlock", f"no C compiler for the helper ({cc2.stderr.strip()[:80]})")
 else:
     t, rc = run_titer(BASE, f"listener r -> upstream {A}\n", NOLL)
@@ -968,11 +1340,58 @@ int main(int argc, char **argv)
 }
 """.replace("SECRET", SECRET))
 READER = os.path.join(work, "reader")
-cc3 = subprocess.run([os.environ.get("CC", "cc"), "-O1", "-o", READER, READER_SRC], capture_output=True, text=True)
-if cc3.returncode != 0:
-    skip("landlock across a binary upgrade", f"no C compiler for the helper ({cc3.stderr.strip()[:80]})")
-elif "upgrade" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split():
+cc3 = None if BSD else subprocess.run([os.environ.get("CC", "cc"), "-O1", "-o", READER, READER_SRC],
+                                          capture_output=True, text=True)
+if "upgrade" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.split():
     skip("landlock across a binary upgrade", "this titer was built without upgrade")
+elif BSD:
+    real, TITER = TITER, SCBIN
+    install(real)
+    t, rc = run_titer(UPCONF + f"access_log {ALOG}\n", f"listener r -> upstream {A}\n", sup=True)
+    if t:
+        t.send_signal(signal.SIGUSR2)
+        new = pid_after(t.pid)
+        gone = new and wait_for(lambda: t.poll() is not None, True, 10)
+        after = err_text().split("upgrade: starting")[-1]
+        check("binary upgrade: the new titer makes the rules of its own " + ("sandbox helper" if FREEBSD else "unveil") +
+              " (a line for each titer) and serves",
+              gone and len(LL_LINE.findall(err_text())) == 2 and who(9500) == A, (new, err_text()[-400:]))
+        if new:
+            os.kill(new, signal.SIGTERM)
+            check("... SIGTERM: the new titer stops within 10 s", wait_for(lambda: netlab.alive(new), False, 10) is False)
+            if netlab.alive(new):
+                os.kill(new, signal.SIGKILL)
+        stop(t)
+    else:
+        check("titer starts for an upgrade", False, (rc, err_text()))
+    # a new configuration whose admin socket is outside the old rules: the new titer makes its own rules (nothing is
+    # inherited, as on Linux where it stops with the reason)
+    t, rc = run_titer(UPCONF, f"listener r -> upstream {A}\n", sup=True)
+    if t:
+        text = open(CONF).read().replace(f"admin_socket {CTL}", f"admin_socket {OUT}/ctl.sock")
+        open(CONF, "w").write(text)
+        t.send_signal(signal.SIGUSR2)
+        new = pid_after(t.pid)
+        gone = new and wait_for(lambda: t.poll() is not None, True, 10)
+        check("binary upgrade to an admin_socket outside the old rules: the new titer, with no rules inherited, makes "
+              "the socket and serves, the old one ends", gone and os.path.exists(f"{OUT}/ctl.sock") and who(9500) == A,
+              (new, err_text()[-400:]))
+        if new:
+            os.kill(new, signal.SIGTERM)
+            wait_for(lambda: netlab.alive(new), False, 10)
+            if netlab.alive(new):
+                os.kill(new, signal.SIGKILL)
+        stop(t)
+    else:
+        check("titer starts for an upgrade", False, (rc, err_text()))
+    skip("landlock yes/no across an upgrade: a program started by an upgrade reads a file outside the rules or not",
+         "no program inherits the sandbox through the upgrade: the supervisor starts the new titer outside capability "
+         "mode (the rules of landlock are the sandbox helper's, made by each titer for itself)" if FREEBSD else
+         "no program inherits the sandbox through the upgrade: the supervisor starts the new titer, which unveils for "
+         "itself (the unveiled paths are not inherited through exec)")
+    TITER = real
+elif cc3.returncode != 0:
+    skip("landlock across a binary upgrade", f"no C compiler for the helper ({cc3.stderr.strip()[:80]})")
 else:
     real = TITER
     TITER = SCBIN
@@ -1076,6 +1495,19 @@ def listening(addr, port, kind=socket.SOCK_STREAM, listen=True, opts=()):
     return s
 
 
+SD_EXEC = r"""
+import os, sys
+pid, n, high = sys.argv[1], sys.argv[2], [int(x) for x in sys.argv[3].split(",") if x]
+for i, h in enumerate(high):                  # the sockets as descriptors 3 and up
+    os.dup2(h, 3 + i)
+for h in high:
+    os.close(h)
+if n != "-":
+    os.environ.update(LISTEN_PID=str(os.getpid()) if pid == "$$" else pid, LISTEN_FDS=n, LISTEN_FDNAMES="x")
+os.execvp(sys.argv[4], sys.argv[4:])
+"""
+
+
 def run_sd(conf, rules, socks=(), env=None, pid="$$", fds=None):
     """Starts titer as systemd would: the sockets as descriptors 3 and up, LISTEN_PID (its pid
     unless pid is given) and LISTEN_FDS; returns the process (it may have stopped already)."""
@@ -1091,7 +1523,12 @@ def run_sd(conf, rules, socks=(), env=None, pid="$$", fds=None):
               if socks or fds is not None else "") + f'exec "$@" {redir}'
     while select.select([nsock], [], [], 0)[0]:     # nothing left from an earlier titer
         nsock.recv(4096)
-    p = lab.start(None, "bash", "-c", script, "bash", TITER, "-c", CONF, stderr=open(ERR, "a"), pass_fds=high,
+    if BSD:        # the shell of the BSDs takes no descriptor number above 9 in a redirection: a launcher of its own
+        launch = [*JX, sys.executable, "-I", "-c", SD_EXEC, pid, "-" if not (socks or fds is not None) else
+                  str(len(socks) if fds is None else fds), ",".join(map(str, high)), TITER, "-c", CONF]
+    else:
+        launch = ["bash", "-c", script, "bash", TITER, "-c", CONF]
+    p = lab.start(None, *launch, stderr=open(ERR, "a"), pass_fds=high,
                   env={**os.environ, "NOTIFY_SOCKET": NOTIFY, **(env or {})})
     for h in high:
         os.close(h)
@@ -1108,8 +1545,34 @@ def local_who(port, addr="10.1.0.1"):
         return f"{type(e).__name__}: {e}"
 
 
+def bound_sockets():
+    """The listening TCP sockets of the router's network that are bound to 10.1.0.1, one per line, as "10.1.0.1:PORT "
+    (ss's own text on Linux; netstat on FreeBSD and OpenBSD)"""
+    if BSD:
+        out = netlab.sh("netstat", "-an", "-p", "tcp").stdout
+        return "".join(f"{l.split()[3].rsplit('.', 1)[0]}:{l.split()[3].rsplit('.', 1)[1]} \n"
+                       for l in out.splitlines() if l.startswith("tcp") and "LISTEN" in l and
+                       l.split()[3].startswith("10.1.0.1."))
+    return netlab.sh("ss", "-Hltn", "src", "10.1.0.1", check=False).stdout
+
+
 def socket_copies(pid, k):
     """How many descriptors of process pid are the socket k."""
+    if OPENBSD:                                   # fstat -p: USER CMD PID FD internet stream tcp 0xPCB LOCAL [rtable N]
+        a, port = k.getsockname()
+        n = 0
+        for l in netlab.sh("fstat", "-p", str(pid)).stdout.splitlines()[1:]:
+            f = l.split()
+            n += len(f) >= 9 and f[3].rstrip("*").isdigit() and f[4:7] == ["internet", "stream", "tcp"] and \
+                f[8] == f"{a}:{port}" and f[9:10] in ([], ["rtable"])    # a listening socket: no peer after its address
+        return n
+    if FREEBSD:                                   # procstat -f: PID COMM FD T V FLAGS REF OFFSET PRO NAME
+        a, port = k.getsockname()
+        n = 0
+        for l in netlab.procstat("-f", pid, check=True).stdout.splitlines():
+            f = l.split()
+            n += len(f) > 11 and f[3] == "s" and f[8] == "TCP" and f[11] == f"{a}:{port}"      # NAME: QUEUES LOCAL FOREIGN
+        return n
     want = f"socket:[{os.fstat(k.fileno()).st_ino}]"
     n = 0
     for fd in os.listdir(f"/proc/{pid}/fd"):
@@ -1125,8 +1588,23 @@ libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_
 PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT, WALL = 17, 0x4206, 0x4207, 0x40000000
 
 
+PT_ATTACH, PT_DETACH = 10, 11            # FreeBSD
+PTRACE_ERRNO = [0]
+
+
 def freeze_threads(pid):
-    """Stops every thread of pid but the main one (ptrace); returns them, or None if ptrace fails."""
+    """Stops every thread of pid but the main one (ptrace); returns them, or None if ptrace fails. FreeBSD: titer turns
+    tracing of itself off (procctl(2) PROC_TRACE_CTL, which a root in a jail cannot pass over), so the attach to it fails:
+    PTRACE_ERRNO holds why; an attach that succeeds is undone and counts as no refusal."""
+    if FREEBSD:
+        libc.ptrace.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        if libc.ptrace(PT_ATTACH, pid, None, 0) == 0:
+            os.waitpid(pid, os.WUNTRACED)
+            libc.ptrace(PT_DETACH, pid, None, 0)
+            PTRACE_ERRNO[0] = 0
+        else:
+            PTRACE_ERRNO[0] = ctypes.get_errno()
+        return None
     tids = [int(t) for t in os.listdir(f"/proc/{pid}/task") if int(t) != pid]
     for t in tids:
         if libc.ptrace(PTRACE_SEIZE, t, None, None) != 0 or libc.ptrace(PTRACE_INTERRUPT, t, None, None) != 0:
@@ -1149,8 +1627,18 @@ check("... and connections are served as soon as it came", local_who(9500) == A)
 got = notes(1.0)
 check("WATCHDOG_USEC=400000: WATCHDOG=1 about every 200 ms (3 to 7 in 1 s), nothing else",
       3 <= len(got) <= 7 and set(got) == {"WATCHDOG=1"}, got)
-tids = freeze_threads(p.pid)
-if tids is None:
+tids = None if OPENBSD else freeze_threads(p.pid)
+if OPENBSD:
+    skip("the watchdog stops while a worker is stuck", "OpenBSD stops a whole process, not one thread of it (ptrace(2) "
+         "PT_ATTACH, SIGSTOP): the main thread, which sends the pings, would stop too, and the check would pass whether "
+         "or not the workers' progress counts")
+elif tids is None and FREEBSD:
+    import errno
+    check("a thread of titer cannot be stopped from outside: ptrace of it is refused (tracing turned off, "
+          "PROC_TRACE_CTL)", PTRACE_ERRNO[0] == errno.EPERM, PTRACE_ERRNO)
+    skip("the watchdog stops while a worker is stuck", "no worker can be stopped from outside: the check before shows "
+         "titer refusing every ptrace attach (FreeBSD has no other way to stop one thread of a process)")
+elif tids is None:
     skip("the watchdog stops while a worker is stuck", f"ptrace: {os.strerror(ctypes.get_errno())}")
 else:
     notes(0.3)                                  # a ping answered just before the freeze
@@ -1172,13 +1660,22 @@ for name, env in (("WATCHDOG_PID of another process", dict(WATCHDOG_USEC="400000
     stop(p)
 
 ABSTRACT = f"titer-test-{os.getpid()}"
-asock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-asock.bind("\0" + ABSTRACT)
-p = run_sd(BASE, R, env=dict(NOTIFY_SOCKET="@" + ABSTRACT))
-r = select.select([asock], [], [], 5)[0]
-check("an abstract NOTIFY_SOCKET (@name) gets READY=1", r and asock.recv(4096) == b"READY=1")
-stop(p)
-asock.close()
+if BSD:
+    # no abstract unix sockets: a name that starts with @ is no address, and titer says so
+    p = run_sd(BASE, R, env=dict(NOTIFY_SOCKET="@" + ABSTRACT))
+    check("a NOTIFY_SOCKET @name is no socket on " + ("FreeBSD" if FREEBSD else "OpenBSD") + " (no abstract unix "
+          "sockets): logged, and titer runs without notifications", wait_for(lambda: local_who(9500), A) == A and
+          f"titer[warn]: NOTIFY_SOCKET @{ABSTRACT}: " in err_text() and
+          "systemd gets no notifications\n" in err_text(), err_text()[-300:])
+    stop(p)
+else:
+    asock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    asock.bind("\0" + ABSTRACT)
+    p = run_sd(BASE, R, env=dict(NOTIFY_SOCKET="@" + ABSTRACT))
+    r = select.select([asock], [], [], 5)[0]
+    check("an abstract NOTIFY_SOCKET (@name) gets READY=1", r and asock.recv(4096) == b"READY=1")
+    stop(p)
+    asock.close()
 
 p = run_sd(BASE, R, env=dict(NOTIFY_SOCKET=os.path.join(work, "nosuch.sock")))
 check("an unreachable NOTIFY_SOCKET is logged and titer runs without notifications",
@@ -1186,8 +1683,9 @@ check("an unreachable NOTIFY_SOCKET is logged and titer runs without notificatio
       "or directory; systemd gets no notifications\n" in err_text(), err_text()[-300:])
 stop(p)
 
+SUN_PATH = 104 if OPENBSD else 108            # the size of sun_path of struct sockaddr_un
 for name, path in (("a relative NOTIFY_SOCKET", "notify.sock"),
-                   ("a NOTIFY_SOCKET of 108 bytes (no room for the 0 of a path)", "/" + "x" * 107)):
+                   (f"a NOTIFY_SOCKET of {SUN_PATH} bytes (no room for the 0 of a path)", "/" + "x" * (SUN_PATH - 1))):
     p = run_sd(BASE, R, env=dict(NOTIFY_SOCKET=path))
     check(f"{name} is logged as no socket path, and titer runs", wait_for(lambda: local_who(9500), A) == A and
           f"titer[warn]: NOTIFY_SOCKET {path}: not a socket path; systemd gets no notifications\n" in err_text() and
@@ -1200,7 +1698,7 @@ note("READY=1")
 ctl = os.path.join(work, "titerctl")
 if not os.path.exists(ctl):
     os.symlink(TITER, ctl)
-subprocess.run([ctl, "-s", CTL, "drain"], capture_output=True, timeout=10)
+subprocess.run(JX + [ctl, "-s", CTL, "drain"], capture_output=True, timeout=10)
 check("titerctl drain: STOPPING=1, and titer exits with status 0 (Restart=always starts it again)",
       note("STOPPING=1") is not None and p.wait(5) == 0, err_text()[-300:])
 
@@ -1209,7 +1707,7 @@ if MORE:
                                                   ASAN_OPTIONS=os.environ.get("ASAN_OPTIONS", "") + ":detect_leaks=0"))
     ok = note("READY=1") == []
     check("user titer: READY=1 and WATCHDOG=1 reach a socket only root may use (connected before the switch)",
-          ok and "WATCHDOG=1" in notes(0.5) and status(p)["Uid"] == ["1000"] * 4, err_text()[-300:])
+          ok and "WATCHDOG=1" in notes(0.5) and status(p)["Uid"] == [UID1000] * IDS, err_text()[-300:])
     stop(p)
 
 # ---- socket activation -----------------------------------------------------------------------------
@@ -1222,9 +1720,15 @@ check("socket activation: titer starts with the socket for one listener and open
       ok and local_who(9500) == A and local_who(9501) == A, err_text()[-300:])
 check("... the handed over socket is logged",
       "titer[info]: listen 10.1.0.1:9500: the socket from systemd\n" in err_text(), err_text()[-300:])
-ss = netlab.sh("ss", "-Hltn", "src", "10.1.0.1", check=False).stdout
-check("... both workers share it (one listening socket on 9500), the other listener has one per worker",
-      ss.count("10.1.0.1:9500 ") == 1 and ss.count("10.1.0.1:9501 ") == 2, ss)
+ss = bound_sockets()
+if OPENBSD:
+    # SO_REUSEPORT does not spread connections over sockets of a port there: every listener has one socket, which every
+    # worker waits on (copies of its descriptor)
+    check("... both workers share it (one listening socket on 9500), the other listener's one socket is shared too "
+          "(no SO_REUSEPORT split)", ss.count("10.1.0.1:9500 ") == 1 and ss.count("10.1.0.1:9501 ") == 1, ss)
+else:
+    check("... both workers share it (one listening socket on 9500), the other listener has one per worker",
+          ss.count("10.1.0.1:9500 ") == 1 and ss.count("10.1.0.1:9501 ") == 2, ss)
 check("... titer holds one copy per worker and has closed the one it got", socket_copies(p.pid, s1) == 2,
       socket_copies(p.pid, s1))
 answers = [local_who(9500) for _ in range(20)]
@@ -1238,7 +1742,7 @@ note("READY=1")
 held = socket.create_connection(("10.1.0.1", 9500), timeout=10)
 held.sendall(b"x")
 check("drain with a socket from systemd: an open connection keeps titer running", held.makefile().readline().strip() == A)
-subprocess.run([ctl, "-s", CTL, "drain"], capture_output=True, timeout=10)
+subprocess.run(JX + [ctl, "-s", CTL, "drain"], capture_output=True, timeout=10)
 note("STOPPING=1")
 queued = socket.create_connection(("10.1.0.1", 9500), timeout=10)
 queued.sendall(b"x")
@@ -1260,11 +1764,19 @@ stop(p)
 u = listening("10.1.0.1", 9500, socket.SOCK_DGRAM, listen=False)
 t = listening("10.1.0.1", 9502, listen=False)
 s9 = listening("10.1.0.1", 9599)
-d6 = listening("::", 9503, opts=[(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)])
+try:
+    d6 = listening("::", 9503, opts=[(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)])
+except OSError as e:
+    if not OPENBSD:
+        raise
+    d6 = None                                    # OpenBSD: every IPv6 socket is IPv6-only, none can be dual-stack
+    D6_WHY = f"OpenBSD has no dual-stack socket: IPV6_V6ONLY 0 is refused ({e.strerror})"
 o6 = listening("::", 9504, opts=[(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)])
 tp0 = listening("0.0.0.0", 9443)
 IP_TRANSPARENT = 19
-tp1 = listening("0.0.0.0", 9444, opts=[(socket.SOL_IP, IP_TRANSPARENT, 1)])
+# FreeBSD and OpenBSD have no transparent sockets (pf's rdr-to and divert-to deliver to a plain one): the socket for a
+# tproxy listener is plain
+tp1 = listening("0.0.0.0", 9444, opts=[] if BSD else [(socket.SOL_IP, IP_TRANSPARENT, 1)])
 other4 = listening("10.2.0.10", 9500)            # the port of a listener, another address
 other6 = listening("fd01::1", 9506)
 port6 = listening("::", 9505, opts=[(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)])
@@ -1288,21 +1800,28 @@ for name, conf, socks, want, extra in (
          {}),
         ("an IPv6-only socket for *:PORT", BASE + "listen *:9504 reverse\n", [o6],
          "socket [::]:9504 from systemd: it is IPv6-only, the listener is for IPv4 and IPv6 (BindIPv6Only=both)", {}),
-        ("an IPv4 and IPv6 socket for [::]:PORT", BASE + "listen [::]:9503 reverse\n", [d6],
-         "socket [::]:9503 from systemd: it is for IPv4 and IPv6, the listener is IPv6-only "
-         "(BindIPv6Only=ipv6-only)", {}),
-        ("a socket that is not transparent for a tproxy listener", BASE + "listen 0.0.0.0:9443 tproxy\n", [tp0],
-         "socket 0.0.0.0:9443 from systemd: a tproxy listener needs a transparent socket (Transparent=yes)", {}),
+        *(() if d6 is None else (
+         ("an IPv4 and IPv6 socket for [::]:PORT", BASE + "listen [::]:9503 reverse\n", [d6],
+          "socket [::]:9503 from systemd: it is for IPv4 and IPv6, the listener is IPv6-only "
+          "(BindIPv6Only=ipv6-only)", {}),)),
+        *(() if BSD else (
+         ("a socket that is not transparent for a tproxy listener", BASE + "listen 0.0.0.0:9443 tproxy\n", [tp0],
+          "socket 0.0.0.0:9443 from systemd: a tproxy listener needs a transparent socket (Transparent=yes)", {}),)),
         ("LISTEN_FDS that is not a number", BASE, [s1], "LISTEN_FDS=x2 from systemd is not a number of sockets",
          dict(fds="x2"))):
     p = run_sd(conf, R, socks, **extra)
     rc = p.wait(10)
     check(f"socket activation refuses {name}", rc == 1 and err_text().endswith(f"\ntiter: {want}\n" if len(socks) > 1
           else f"titer: {want}\n") and err_text().count("\n") == len(socks), (rc, err_text()))
+if d6 is None:
+    skip("socket activation refuses an IPv4 and IPv6 socket for [::]:PORT", D6_WHY)
+    skip("socket activation takes a dual-stack socket for *:PORT", D6_WHY)
 for name, conf, socks, port, addr in (
-        ("a dual-stack socket for *:PORT", BASE + "listen *:9503 reverse name=d\n", [d6], 9503, "10.1.0.1"),
+        *(() if d6 is None else (
+         ("a dual-stack socket for *:PORT", BASE + "listen *:9503 reverse name=d\n", [d6], 9503, "10.1.0.1"),)),
         ("an IPv6-only socket for [::]:PORT", BASE + "listen [::]:9504 reverse name=d\n", [o6], 9504, "fd01::1"),
-        ("a transparent socket for a tproxy listener", BASE + "listen 0.0.0.0:9444 tproxy\n", [tp1], None, None)) + ((
+        ("a " + ("plain" if BSD else "transparent") + " socket for a tproxy listener",
+         BASE + "listen 0.0.0.0:9444 tproxy\n", [tp1], None, None)) + ((
         ("a socket for a tproxy listener with a quic listener (UDP) on the same address before it",
          BASE + "listen 0.0.0.0:9444 quic\nlisten 0.0.0.0:9444 tproxy\n", [tp1], None, None),)
         if "quic" in FEATURES else ()):
@@ -1323,7 +1842,8 @@ check("sockets for another process (LISTEN_PID) are ignored: titer opens its own
       note("READY=1") == [] and local_who(9500) == A and "from systemd" not in err_text(), err_text()[-300:])
 stop(p)
 for k in (u, t, s9, d6, o6, tp0, tp1, other4, other6, port6, ux):
-    k.close()
+    if k:
+        k.close()
 
 # ---- socket activation with dns and quic listeners: they open their own sockets ---------------------
 if DNS:

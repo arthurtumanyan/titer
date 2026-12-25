@@ -36,8 +36,9 @@
  * the lines of its standard input the same way (LEVEL err or warning) and exits at its end: the rc script's own
  * messages. Linked only against libc. On OpenBSD it
  * runs under pledge(2) "stdio proc exec recvfd" and unveil(2) of TITER_BIN alone (execute); titer's own sandbox is not
- * changed (the pledge leaves titer's promises unset: execpromises NULL). It reads no file and no configuration.
- *
+ * changed (the pledge leaves titer's promises unset: execpromises NULL). It reads no configuration.
+ */
+/*
  * On FreeBSD the supervisor runs in capability mode (capsicum(4)) after its set-up. Capability mode is kept across
  * execve(2) and by every child, so a titer started by a process in it could neither load its libraries nor read its
  * configuration: the titers are started by a launcher, a process made with pdfork(2) before cap_enter(2), which stays
@@ -142,8 +143,11 @@ static void forget(kid *k)
     k->pd = -1;
 }
 
+/* a signal to a titer that runs: never to one whose end was taken (its pid may belong to another process now) */
 static void kid_signal(kid *k, int sig)
 {
+    if (k->ended || k->pid <= 0)
+        return;
 #ifdef __FreeBSD__
     pdkill(k->pd, sig);
 #else
@@ -444,7 +448,7 @@ static _Noreturn void run_titer(int sup, char *vars, size_t vars_len)
     size_t ne = 0;
     while (environ[ne])
         ne++;
-    char **env = calloc(ne + 8, sizeof *env);
+    char **env = calloc(ne + 9, sizeof *env);
     char *supv = malloc(32), *fds = malloc((size_t)n_got * 12 + 16), *rdy = malloc(32);
     if (!env || !supv || !fds || !rdy)
         _exit(127);
@@ -875,7 +879,8 @@ static bool from_titer(kid *k)
             close(fds[i]);
         if (serving && buf[0] == 'U')
             answer(k->ctl, 'X', &(int){ EMSGSIZE }, sizeof(int));
-        drop_got();
+        if (serving)                    /* another titer's message leaves the descriptors of the one serving */
+            drop_got();
         return true;
     }
     switch (buf[0]) {
@@ -1101,6 +1106,10 @@ int main(int argc, char **argv)
             if (k->role == NEXT) {          /* the titer that asked reads it and says 'K' */
                 k->ended = true;
                 k->st = st;
+                if (k->ctl >= 0) {          /* nothing more is read from it: a late message acts on no pid */
+                    close(k->ctl);
+                    k->ctl = -1;
+                }
                 continue;
             }
             if (k->role == OLD) {
@@ -1181,7 +1190,7 @@ int main(int argc, char **argv)
         kid *pk[MAX_KIDS];
         nfds_t np = 0;
         for (int i = 0; i < MAX_KIDS; i++)
-            if (kids[i].pid && kids[i].ctl >= 0 && kids[i].role == CUR) {
+            if (kids[i].pid && kids[i].ctl >= 0) {  /* every titer's socket, also of one starting or draining */
                 pf[np].fd = kids[i].ctl;
                 pf[np].events = POLLIN;
                 pk[np++] = &kids[i];

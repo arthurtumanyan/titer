@@ -101,7 +101,7 @@ A single machine without DHCP: `resolvectl dns eth0 192.168.1.1` (systemd-resolv
 
 From a client: a refused name, a name sent to titer (its address), the same over TCP, and the HTTPS record of a name sent to titer, which is empty; the connection the client then makes reaches the site through the sni listener:
 
-```sh lab client
+```sh lab client os=linux
 dig +short @192.168.1.1 www.tiktok.com
 dig +short @192.168.1.1 AAAA www.tiktok.com
 dig +short @192.168.1.1 www.example.com
@@ -115,6 +115,25 @@ curl -sS -o /dev/null -w '%{http_code}\n' --resolve www.example.com:443:192.168.
 192.168.1.1
 192.168.1.1
 0
+200
+```
+
+On OpenBSD and FreeBSD, wc(1) pads its count to eight places:
+
+```sh lab client os=openbsd,freebsd
+dig +short @192.168.1.1 www.tiktok.com
+dig +short @192.168.1.1 AAAA www.tiktok.com
+dig +short @192.168.1.1 www.example.com
+dig +short +tcp @192.168.1.1 www.example.com
+dig +short @192.168.1.1 HTTPS www.example.com | wc -l
+curl -sS -o /dev/null -w '%{http_code}\n' --resolve www.example.com:443:192.168.1.1 https://www.example.com/
+```
+```
+0.0.0.0
+::
+192.168.1.1
+192.168.1.1
+       0
 200
 ```
 
@@ -198,7 +217,7 @@ sum(rate(titer_dns_queries_total{answer="blocked"}[5m])) / sum(rate(titer_dns_qu
 
 Firefox's canary check, run by Firefox itself (ESR 153; the lab drives it through its remote protocol, tests/integ/marionette.py, and calls the check of its module DoHHeuristics) on a client whose DNS server is titer: `disable_doh`. The access log has the query and its NXDOMAIN:
 
-```sh lab client needs=firefox
+```sh lab client needs=firefox os=linux
 r=$(mktemp)
 echo 'nameserver 192.168.1.1' > "$r"
 unshare -m sh -c "mount --bind $r /etc/resolv.conf && exec firefox-remote chrome '
@@ -209,7 +228,21 @@ unshare -m sh -c "mount --bind $r /etc/resolv.conf && exec firefox-remote chrome
 "disable_doh"
 ```
 
-```sh lab router
+On OpenBSD, without a mount namespace, the client's /etc/resolv.conf itself names titer while Firefox runs, and is put back after:
+
+```sh lab client needs=firefox os=openbsd
+cp /etc/resolv.conf /tmp/resolv.conf.before
+trap 'cat /tmp/resolv.conf.before > /etc/resolv.conf; rm -f /tmp/resolv.conf.before' EXIT
+echo 'nameserver 192.168.1.1' > /etc/resolv.conf
+firefox-remote chrome '
+  const m = ChromeUtils.importESModule("moz-src:///toolkit/components/doh/DoHHeuristics.sys.mjs");
+  resolve(await m.globalCanary());'
+```
+```
+"disable_doh"
+```
+
+```sh lab router needs=firefox
 grep ' use-application-dns.net A ' /var/log/titer/access.log | awk '{ print $2, $4, $5, $7, $8, $9 }' | sort -u
 ```
 ```

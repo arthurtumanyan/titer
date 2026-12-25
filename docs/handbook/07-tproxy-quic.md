@@ -30,7 +30,7 @@ The same mechanism takes UDP: browsers reach many sites over QUIC (HTTP/3, UDP p
 
 titer.conf: TCP by TPROXY with the client's address kept, QUIC by TPROXY, and a rule for QUIC alone. As root on the router:
 
-```sh lab router
+```sh lab router os=linux
 mkdir -p /etc/titer /var/log/titer
 cat > /etc/titer/rules.conf <<'EOF'
 # The first matching rule decides. Test a rule with:  titer -c /etc/titer/titer.conf --match "host NAME"
@@ -78,6 +78,80 @@ system changes recorded in /var/lib/titer-system/changes.json (undone by titerct
    5. nftables table inet titer (titer /etc/titer/titer.conf, this boot)
 ```
 
+On OpenBSD the same with pf: both listeners on the LAN's address (divert-to reaches only a socket bound to the address its rule names), `keep_client_ip` on the tproxy listener only (titer refuses it on a quic listener there: pf sends no UDP answer to the client's address back to titer), and no drop-in: titer here runs as root, which makes the sockets of the clients' addresses itself (as `_titer` it needs titer-opener, above); rcctl(8) starts the service:
+
+```sh lab router os=openbsd
+mkdir -p /etc/titer /var/log/titer
+cat > /etc/titer/rules.conf <<'EOF'
+# The first matching rule decides. Test a rule with:  titer -c /etc/titer/titer.conf --match "host NAME"
+host .tiktok.com,.tiktokcdn.com    -> deny
+# video over QUIC goes back to TCP, where ratelimit applies
+proto quic host .googlevideo.com   -> deny
+host .googlevideo.com              -> ratelimit 8mbit per client
+*                                  -> allow
+EOF
+cat > /etc/titer/titer.conf <<'EOF'
+# TCP through divert-to, clients keep their own address; QUIC through divert-to
+listen 192.168.1.1:299 tproxy keep_client_ip name=lan
+listen 192.168.1.1:299 quic name=quic
+firewall yes
+firewall_interfaces em1
+forwarding yes
+rules rules.conf
+default allow
+idle_timeout 5m
+admin_socket /var/run/titer/titer.sock
+admin 127.0.0.1:9180
+admin_users none
+access_log /var/log/titer/access.log
+EOF
+titer -t -c /etc/titer/titer.conf | grep valid
+rcctl restart titer
+titerctl changes | grep -o 'pf anchor titer: loaded'
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 2 listener(s), 4 rule(s) from 1 file(s)
+pf anchor titer: loaded
+```
+
+On FreeBSD the same with pf and ipfw: both listeners on any address, `keep_client_ip` on the tproxy and the quic listeners (titer as root, which `keep_client_ip` needs there: IP_BINDANY is root's; ipfw is loaded beside pf, accepting by default), and no drop-in; service(8) starts the service:
+
+```sh lab router os=freebsd
+mkdir -p /usr/local/etc/titer /var/log/titer
+cat > /usr/local/etc/titer/rules.conf <<'EOF'
+# The first matching rule decides. Test a rule with:  titer -c /usr/local/etc/titer/titer.conf --match "host NAME"
+host .tiktok.com,.tiktokcdn.com    -> deny
+# video over QUIC goes back to TCP, where ratelimit applies
+proto quic host .googlevideo.com   -> deny
+host .googlevideo.com              -> ratelimit 8mbit per client
+*                                  -> allow
+EOF
+cat > /usr/local/etc/titer/titer.conf <<'EOF'
+# TCP and QUIC through pf rdr-to; clients keep their own address
+listen 0.0.0.0:299 tproxy keep_client_ip name=lan
+listen [::]:299 tproxy keep_client_ip name=lan6
+listen 0.0.0.0:299 quic keep_client_ip name=quic
+listen [::]:299 quic keep_client_ip name=quic6
+firewall yes
+firewall_interfaces em1
+forwarding yes
+rules rules.conf
+default allow
+idle_timeout 5m
+admin_socket /var/run/titer/titer.sock
+admin 127.0.0.1:9180
+admin_users none
+access_log /var/log/titer/access.log
+EOF
+titer -t -c /usr/local/etc/titer/titer.conf | grep valid
+service titer restart
+titerctl changes | grep -o 'pf anchor titer: loaded'
+```
+```
+titer: configuration /usr/local/etc/titer/titer.conf is valid: 4 listener(s), 4 rule(s) from 1 file(s)
+pf anchor titer: loaded
+```
+
 Forwarding was on already on this router, so it is not in the journal; on a machine where `forwarding yes` turns it on, the journal starts with `sysctl net.ipv4.ip_forward 0 -> 1` and the same for IPv6, and `titerctl undo` turns it off again.
 
 With `firewall yes` the service loads the firewall and the policy routing before titer starts and removes them when it stops, not when it restarts, as in chapter 6 (`titer system apply` and `titer system undo --stop`, as root). While titer is down TPROXY finds no socket and would let the packets through to the servers; the chain `forward` of the table rejects them instead (TCP with a reset, UDP to `firewall_quic_ports` with an ICMP port unreachable, which sends browsers back to TCP). The chain `tproxy_prerouting` of the table `inet titer` marks the servers' answers to titer's own connections first (`socket transparent 1`: a socket titer holds with the client's address), then hands the clients' TCP to `firewall_ports` and UDP to `firewall_quic_ports` to titer, each with the mark 0x7469; the policy rule `fwmark 0x7469 lookup 29801` and the local default route of table 29801 deliver what carries the mark to the local sockets. The capability is the unit's (`tproxy.conf`); the firewall needs none of titer's.
@@ -87,6 +161,7 @@ With `firewall yes` the service loads the firewall and the policy routing before
 | `eth1` | the router's interface towards the clients | |
 | `:299` | titer's TCP port (tcp/299) and QUIC port (udp/299): below 1024, so that no other local user can bind them and take the redirected traffic while titer is down; `titer -t` warns about a port of 1024 or above, which the next release refuses | |
 | `firewall_mark 0x7469`, `firewall_table 29801` | the defaults; another mark and table when the router uses these otherwise. A table with routes of another program, or a rule of the mark of another program, makes the start fail rather than take it over | |
+| FreeBSD and OpenBSD: `firewall_mark`, `firewall_table` | no packet mark and no routing table take part (pf delivers to the listener itself: rdr-to on FreeBSD, divert-to on OpenBSD); the capture rules of the tproxy and quic listeners carry the pf tag `titer_mark_0x7469` (the mark in hexadecimal), by which they are told apart in `pfctl -sr` (the packets end at titer's socket, so no later rule sees the tag); `firewall_table` is read and not used there: a pf `rtable` on those rules would route into that table the replies of the taken connections (FreeBSD) or the kernel's refusals while titer is not running (OpenBSD), away from the clients | |
 | `firewall_quic_ports 443` | the UDP ports taken (the default); `all` takes every UDP port of the clients to unicast destinations (a flow that is not QUIC is decided as `proto udp`, so that a VPN on UDP is seen and judged by the rules; chapter 6 "Nothing past titer" with `firewall_forward deny` and `firewall_bypass`) | |
 | `keep_client_ip` | connect from the client's address (the server sees it); left out, the server sees the router's | on both listeners |
 | `8mbit per client` | the bandwidth of video once it is on TCP (`ratelimit` does not apply to UDP) | |
@@ -171,7 +246,9 @@ curl -sS https://ifconfig.me/ip
 
 HTTP/3: Chrome forced onto QUIC for a site (as a browser that learned HTTP/3 from the site does by itself) gets the page over UDP through the quic listener; the server answers with the name, its address and port, and the client address it sees (the lab's HTTP/3 server speaks only QUIC):
 
-```sh lab client needs=chrome,py:aioquic
+<!-- lab openbsd: Chromium 154 of OpenBSD 8.0 ends every QUIC connection before it sends (its net-log: QUIC_SESSION_POOL_JOB_CONNECT net_error -2, ERR_FAILED), while the aioquic client reaches the same HTTP/3 server from the same client; measured 23 December 2026 -->
+
+```sh lab client needs=chrome,py:aioquic os=linux,freebsd
 google-chrome --headless=new --enable-quic --origin-to-force-quic-on=www.example.com:443 \
     --dump-dom https://www.example.com/ 2> /dev/null | grep -o 'www.example.com [0-9.]* 443 [0-9.]*'
 ```
@@ -181,7 +258,9 @@ www.example.com 10.0.0.11 443 192.168.1.20
 
 The refused name over QUIC: titer drops its datagrams, Chrome gets no answer:
 
-```sh lab client needs=chrome,py:aioquic
+<!-- lab openbsd: Chromium 154 of OpenBSD 8.0 ends every QUIC connection before it sends (its net-log: QUIC_SESSION_POOL_JOB_CONNECT net_error -2, ERR_FAILED), while the aioquic client reaches the same HTTP/3 server from the same client; measured 23 December 2026 -->
+
+```sh lab client needs=chrome,py:aioquic os=linux,freebsd
 timeout 20 google-chrome --headless=new --enable-quic --origin-to-force-quic-on=www.tiktok.com:443 \
     --dump-dom https://www.tiktok.com/ 2>&1 | grep -o 'ERR_[A-Z_]*' | sort -u
 ```
@@ -191,7 +270,9 @@ ERR_QUIC_PROTOCOL_ERROR
 
 On the router: the QUIC flow of the allowed site is still open (it ends after `idle_timeout`), the refused one is logged at once:
 
-```sh lab router needs=py:aioquic
+<!-- lab openbsd: the flows of the two Chrome checks above, which do not run there: Chromium 154 of OpenBSD 8.0 ends every QUIC connection before it sends (its net-log: QUIC_SESSION_POOL_JOB_CONNECT net_error -2, ERR_FAILED), while the aioquic client reaches the same HTTP/3 server from the same client; measured 23 December 2026 -->
+
+```sh lab router needs=py:aioquic os=linux,freebsd
 titerctl conns | grep -o 'www.example.com .*proto=quic' | awk '{ print $1, $2, $NF }'
 grep -o 'www.tiktok.com quic rule=1 denied' /var/log/titer/access.log | sort -u
 ```
@@ -202,7 +283,7 @@ www.tiktok.com quic rule=1 denied
 
 Stopping titer takes the firewall and the policy routing away, so that the clients' traffic is forwarded directly; the next start puts them back:
 
-```sh lab router
+```sh lab router os=linux
 systemctl stop titer
 ip -4 rule | grep -c 0x7469 || true
 ip -4 route show table 29801 | grep -c local || true
@@ -213,6 +294,36 @@ ip -4 rule | grep -c 0x7469
 0
 0
 1
+```
+
+On OpenBSD the stop empties the anchor, the start loads its divert-to rules again (TCP to ports 80 and 443, UDP to 443):
+
+```sh lab router os=openbsd
+rcctl stop titer
+pfctl -a titer -s rules | grep -c divert-to || true
+rcctl start titer
+pfctl -a titer -s rules | grep -c divert-to
+```
+```
+0
+3
+```
+
+On FreeBSD `service titer stop` empties the anchor and takes the ipfw rules of `keep_client_ip` away, `service titer start` loads them again (pfctl lists six rdr-to rules: TCP to ports 80 and 443 and UDP to 443, each for IPv4 and IPv6):
+
+```sh lab router os=freebsd
+service titer stop
+pfctl -a titer -s rules | grep -c rdr-to || true
+ipfw -S list | grep -c 'set 30' || true
+service titer start
+pfctl -a titer -s rules | grep -c rdr-to
+ipfw -S list | grep -c 'set 30'
+```
+```
+0
+0
+6
+9
 ```
 
 **Datagrams without an Initial.** A flow already in progress may be classified as UDP without a host name. With an all-port listener named quic, the following rule after the QUIC refusals and before any allow also refuses non-QUIC UDP on port 443. Other UDP ports remain subject to the following rules.
@@ -258,7 +369,7 @@ One thread serves all quic listeners. A binary upgrade hands the listener socket
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `titer -t` or the start log: `warning: listener quic (quic 0.0.0.0:4433): the firewall sends connections to port 4433, which any local user may bind while titer is not running` | a listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above: while titer is down (stopped by hand, crashed, a start that failed with the rules loaded) any local user can bind that port and receive the LAN's redirected connections | a port below 1024 for the listener (`listen 0.0.0.0:299 transparent`, `listen 0.0.0.0:299 quic`), then `systemctl restart titer` (the apply before the start loads the redirect to the new port); deprecated in 1.0.0-63, refused from the next release |
+| `titer -t` or the start refuses: `listener quic (quic 0.0.0.0:4433): the firewall sends connections to port 4433, which any local user may bind while titer is not running and so receive them: a port below 1024 is needed (such as udp 299)` | a listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above: while titer is down (stopped by hand, crashed, a start that failed with the rules loaded) any local user can bind that port and receive the LAN's redirected connections | a port below 1024 for the listener (`listen 0.0.0.0:299 transparent`, `listen 0.0.0.0:299 quic`), then `systemctl restart titer` (the apply before the start loads the redirect to the new port); a warning in 1.0.0-63, refused since |
 | titer does not start: "tproxy needs CAP_NET_ADMIN" | the `tproxy.conf` drop-in is missing, or `daemon-reload` was not run | the drop-in; `systemctl show titer -p AmbientCapabilities` |
 | the service does not start: `... exists already, made by another program` | the mark or the table is used by another program; titer takes nothing over | another `firewall_mark` or `firewall_table`; `ip rule show`; `ip route show table 29801` |
 | the service does not start: nft refuses the `tproxy` or `socket` rule | the kernel lacks nft_tproxy or nft_socket | `modprobe nft_tproxy nft_socket`; a kernel with them |
@@ -274,7 +385,7 @@ One thread serves all quic listeners. A binary upgrade hands the listener socket
 
 As root on the router; stopping titer removes the firewall rules and the policy routing, `titerctl undo` puts forwarding back as it was:
 
-```sh lab router
+```sh lab router os=linux
 systemctl disable --now titer
 titerctl undo
 rm -f /etc/systemd/system/titer.service.d/tproxy.conf
@@ -283,4 +394,28 @@ titerctl changes
 ```
 ```
 no system changes recorded (/var/lib/titer-system/changes.json)
+```
+
+On OpenBSD, with rcctl(8); the journal is /var/db/titer-system/changes.json there:
+
+```sh lab router os=openbsd
+rcctl stop titer
+rcctl disable titer
+titerctl undo
+titerctl changes
+```
+```
+no system changes recorded (/var/db/titer-system/changes.json)
+```
+
+On FreeBSD, with service(8) and sysrc(8); the journal is /var/db/titer-system/changes.json there:
+
+```sh lab router os=freebsd
+service titer stop
+sysrc titer_enable=NO
+titerctl undo
+titerctl changes
+```
+```
+no system changes recorded (/var/db/titer-system/changes.json)
 ```

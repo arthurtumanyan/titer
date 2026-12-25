@@ -192,7 +192,7 @@ IDs: F-QUIC-RELAY, F-CTL-QUIC. More: handbook chapter 7.
 
 ```titer-conf
 listen 0.0.0.0:299 transparent name=lan
-listen 127.0.0.1:8444 transparent name=local
+listen 127.0.0.1:298 transparent name=local
 firewall yes
 firewall_interfaces eth1
 forwarding ipv4
@@ -641,6 +641,17 @@ ok   +u3 with a refused titer.conf: titer.service not restarted, its process kep
 ```
 
 IDs: F-PACKAGES, F-PKG-UNITRESTART. More: docs/INSTALL.md, the handbook's chapter 16 "A changed unit".
+
+A package upgrade takes back the firewall an earlier release loaded for a listener on a port of 1024 or above, which the current release refuses (packaging/test-lowport-upgrade.sh, Debian 13 and Fedora 45, a real upgrade from the package of an earlier tree, titer killed with the redirect to :8443 loaded):
+
+```
+    | titer system: the firewall of /etc/titer/titer.conf sent connections to a port of 1024 or above that no running titer holds (tcp IPv4 the interface's address port 8443): taken back
+ok   the upgrade reports the firewall of port 8443 taken back
+ok   no redirect to :8443 remains in the ruleset
+ok   the redirect to :299 stays
+```
+
+IDs: F-PKG-LOWPORT-UPGRADE. More: the handbook's chapter 15 "What the service changes on the machine".
 
 ### The configuration set
 

@@ -99,8 +99,8 @@ ip -n sv route add default via 10.78.0.1
 sysctl -qw net.ipv4.ip_forward=1
 mkdir -p /etc/titer /etc/systemd/system/titer.service.d
 cat > /etc/titer/titer.conf << 'C'
-listen *:8443 transparent name=lan
-listen 0.0.0.0:4433 quic name=quic
+listen *:299 transparent name=lan
+listen 0.0.0.0:299 quic name=quic
 admin 127.0.0.1:9681
 admin_users none
 access_log /var/log/titer/access.log

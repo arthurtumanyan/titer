@@ -83,8 +83,9 @@ int main(void)
     /* failures keep the file in use */
     CHECK(!access_log_reopen(notdir, err, sizeof err));  /* a parent is a regular file */
     CHECK(strstr(err, "access.log") != NULL);
-    CHECK(!access_log_reopen("/proc/titer-test-none/x.log", err, sizeof err));   /* cannot be created */
-    CHECK(strstr(err, "/proc/titer-test-none") != NULL);
+    /* cannot be created: a parent that is no directory, also for root (a path below /proc is created as root on a system without procfs) */
+    CHECK(!access_log_reopen("/dev/null/titer-test-none/x.log", err, sizeof err));
+    CHECK(strstr(err, "/dev/null/titer-test-none") != NULL);
     CHECK(!access_log_reopen(dir, err, sizeof err));     /* a directory */
     CHECK(strstr(err, dir) != NULL && strstr(err, "Is a directory") != NULL);
     CHECK_EQ(open_fds(), base);

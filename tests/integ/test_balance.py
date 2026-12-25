@@ -96,7 +96,10 @@ def h(c):
         pass
     c.close()
 while True:
-    c, _ = s.accept()
+    try:
+        c, _ = s.accept()
+    except ConnectionAbortedError:  # a health check reset while queued (FreeBSD, OpenBSD): the port goes on
+        continue
     threading.Thread(target=h, args=(c,), daemon=True).start()
 """
 dyn = {}
@@ -189,6 +192,12 @@ def err_text():
         return ""
 
 
+def updown(addr="10.2.0.2:8010"):
+    """titer's lines about the up and down state of addr (with the reason of a down): the detail of a check that
+    fails because a health check took the upstream out"""
+    return [ln for ln in err_text().splitlines() if f"upstream {addr} is " in ln][-6:]
+
+
 def wait_err(text, timeout=5):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -249,7 +258,11 @@ def relay_cost(n):
 
 
 def csw(pid):
-    """voluntary context switches of titer's threads (FreeBSD procstat -r; 0 elsewhere)"""
+    """voluntary context switches of titer's threads (FreeBSD procstat -r, OpenBSD ps -H: the process's own line counts
+    its first thread only; 0 on Linux)"""
+    if netlab.OPENBSD:
+        out = netlab.sh("ps", "-H", "-o", "tid=,nvcsw=", "-p", str(pid)).stdout.split()
+        return sum(int(v) for v in out[1::2])
     if not netlab.FREEBSD:
         return 0
     m = re.search(r"voluntary context switches\s+(\d+)", netlab.sh("procstat", "-r", str(pid)).stdout)
@@ -281,6 +294,27 @@ C7 = "10.2.0.3:8007"
 # 1. active TCP health checks
 # ===================================================================================
 dyn_start(8010)
+# a connection reset while it waits in the server's queue: on the BSDs the server's accept(2) fails with ECONNABORTED
+# for it (Linux drops it from the queue), as titer's health checks, which close with a reset, often are; the server
+# stopped (SIGSTOP) so that the reset comes before its accept, then a connection after it is still answered
+RESET_QUEUED = r"""
+import socket, struct
+c = socket.create_connection(("10.2.0.2", 8010), 3)
+c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+c.close()
+"""
+ASK = r"""
+import socket
+c = socket.create_connection(("10.2.0.2", 8010), 3)
+c.settimeout(3)
+print(c.recv(100).decode().strip())
+"""
+dyn[8010].send_signal(signal.SIGSTOP)
+lab.server.run(sys.executable, "-I", "-c", RESET_QUEUED)
+dyn[8010].send_signal(signal.SIGCONT)
+r = lab.server.run(sys.executable, "-I", "-c", ASK, check=False, timeout=10)
+check("the test's server on 8010 answers after a connection reset while queued (ECONNABORTED at accept on the BSDs)",
+      dyn[8010].poll() is None and r.stdout.strip() == "10.2.0.2:8010", (dyn[8010].poll(), r.stdout, r.stderr))
 t1 = start_titer(
     "listen 10.1.0.1:9450 reverse name=rr\nlisten 10.1.0.1:9451 reverse name=wt\n"
     "listen 10.1.0.1:9452 reverse name=hash proxy_protocol\nlisten 10.1.0.1:9453 reverse name=lc\n"
@@ -353,7 +387,7 @@ HASHN = 30
 first = [who(9452, pp=pp(i))["who"] for i in range(HASHN)]
 again = [who(9452, pp=pp(i))["who"] for i in range(HASHN)]
 check("lb hash: each of 30 clients (IPv4 and IPv6, from PROXY headers) keeps its upstream",
-      first == again and None not in first, list(zip(first, again)))
+      first == again and None not in first, (list(zip(first, again)), updown()))
 spread = {u: first.count(u) for u in (A, B, "10.2.0.2:8010")}
 check("lb hash: the clients are spread over all three upstreams (each at least 4 of 30)",
       min(spread.values()) >= 4, spread)
@@ -365,7 +399,8 @@ got = names(whos(9464, 4))
 check("IPv6 upstreams in a list: both answer in turn", got == ["[fd02::2]:8007", "[fd02::3]:8007"] * 2, got)
 
 got = names(whos(9456, 4))
-check("rr with a server that is up: both upstreams answer", got.count("10.2.0.2:8010") == 2 and got.count(B) == 2, got)
+check("rr with a server that is up: both upstreams answer", got.count("10.2.0.2:8010") == 2 and got.count(B) == 2,
+      (got, updown()))
 
 # ---- health checks ---------------------------------------------------------------------
 check("health check: a refusing upstream is reported down without any traffic",
@@ -391,7 +426,7 @@ def downs():
 EXPECTED_DOWN = {"10.2.0.2:8099", "10.2.0.2:8009", "10.9.9.9:2", "[fd02::2]:8006", "[fd02::3]:8006",
                  "10.2.0.2:8098", "10.2.0.2:8097"}
 check("only those upstreams are down: single upstreams and lists with via have no up/down state, "
-      "IPv6 upstreams that are up stay up", downs() <= EXPECTED_DOWN, downs() - EXPECTED_DOWN)
+      "IPv6 upstreams that are up stay up", downs() <= EXPECTED_DOWN, (downs() - EXPECTED_DOWN, updown()))
 
 dyn_stop(8010)
 check("health check: a server that stops is reported down",
@@ -543,14 +578,16 @@ check(f"ratelimit 4MB: one download measures 4 MiB/s +-5% (after the first MiB):
 # measured on 24 CPUs, in 1.9 s: titer 0.014-0.041 s (plain and ASan, Linux 7.0; 0.009-0.013 s on the
 # kernel before); a timer loop that polls until its due millisecond has passed 0.116-0.122 s; the
 # throttled side left in the epoll set 1.9 s. 4% lies between the first two.
-if not netlab.FREEBSD:
+if netlab.LINUX:
     check(f"a throttled connection costs almost no CPU (< 4% of its time): {used:.4f} s in {wall:.1f} s",
           used < 0.04 * wall, (used, wall))
 else:
     # FreeBSD (a VM of 2 CPUs): the kernel's own work for the bytes through a process costs 2.5-4% of the time
     # already (a paced relay in Python: 0.047-0.078 s system time in 2.0 s), so the bound is that relay measured
     # here, with the same pace, doubled; a timer loop that polls its millisecond wakes about 1000 times a second,
-    # titer about 110 times (procstat -r voluntary context switches)
+    # titer about 110 times (procstat -r voluntary context switches). OpenBSD the same: its CPU times are sampled
+    # by the statistics clock (a tick charged to the thread that runs), so a fixed share of 4% (0.078 s, 8 ticks)
+    # failed with 0.090 s in 1 of 10 runs on the 8-CPU VM; the relay is measured by the same clock (getrusage)
     base = relay_cost(8 * MiB)
     woke = csw(t1.pid) - csw0
     check(f"a throttled connection costs almost no CPU (at most twice a paced relay's {base.get('cpu', 0):.4f} s, "

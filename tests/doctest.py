@@ -24,6 +24,9 @@ info string:
                      the same, skipped (and counted as skipped) where PROG is not installed
                      (systemd-analyze on Alpine) or cannot run (systemd-analyze in a package build root
                      whose build user cannot create /run/systemd: a minimal valid unit is verified first).
+  ```sh doctest needs=python-MODULE
+                     the same, skipped (and counted as skipped) where the python module MODULE is not installed
+                     (needs=python-yaml: PyYAML, py3-yaml on OpenBSD, python3-yaml on Debian).
   ```titer-check     lines "FACTS => N" (or "=> default", or "=> forwarded" for a dns listener of the
                      latest titer-conf block, which the check's configuration has too): with the latest titer-rules
                      block, `titer --match FACTS` must report rule N of that block.
@@ -35,15 +38,17 @@ info string:
                      and so is a client_address key file; `user` names the user running the test.
                      Network rule sources in titer-conf blocks are replaced by the latest
                      titer-rules block, so examples never reach out to the network.
-On FreeBSD, as root, the run goes on in a vnet jail of its own whose net.fibs covers the examples' marks; an example
-of a form FreeBSD refuses by design passes there only as that refusal with the rest valid (FREEBSD_REFUSALS).
+On FreeBSD, as root, the run goes on in a vnet jail of its own whose net.fibs covers the examples' marks. An example
+of a form FreeBSD or OpenBSD refuses (a transparent listener on loopback with `firewall yes`; on OpenBSD also one on
+any address with it, and a mark that names a routing table the system does not have) passes there only as that
+refusal with the rest valid (BSD_REFUSALS).
 usage: tests/doctest.py [--needs-only] [path/to/titer]
   --needs-only       only the blocks with needs=FEATURE (for a build with more features, whose -V and -t
                      output differ from the documented default build's); the other titer-rules and titer-conf
                      blocks are not run but still give the rules and listeners of the checks after them
 proves: F-EXAMPLES F-MON-FILES
 """
-import glob, os, pwd, re, shutil, subprocess, sys, tempfile
+import glob, importlib.util, os, pwd, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 needs_only = "--needs-only" in sys.argv[1:]
@@ -54,6 +59,7 @@ files = [os.path.join(root, "README.md")] + sorted(glob.glob(os.path.join(root, 
 block_re = re.compile(r"^```([^\n]*)\n(.*?)^```\s*$", re.M | re.S)
 passed = failed = skipped = 0
 freebsd = sys.platform.startswith("freebsd")
+platform = "freebsd" if freebsd else "openbsd" if sys.platform.startswith("openbsd") else "other"
 
 
 def fibs_needed():
@@ -170,32 +176,73 @@ def run(cmd, cwd, env=None):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, timeout=120)
 
 
-# FreeBSD: what titer refuses there by design (titer.conf(5), "FreeBSD"), as the refusal of `titer -t` and the
-# lines it concerns. An example of the Linux form passes on FreeBSD only when titer refuses it with exactly that
-# reason and the example without those lines is valid; any other error fails it as on Linux.
-FREEBSD_REFUSALS = [
-    (r"^titer: \S+: firewall: the transparent listener \S+ is on a loopback address",
-     lambda c: re.sub(r"^listen\s+(?:127\.\S+|\[::1\]\S*)\s+(?:transparent|tproxy|quic)\b.*\n", "", c, flags=re.M)),
+# FreeBSD and OpenBSD: what titer refuses there by design or for a system without it (titer.conf(5), "FreeBSD",
+# "OpenBSD"), as the refusal of `titer -t` and the edit of the files that takes the refusal's lines out. An example of
+# the Linux form passes there only when titer refuses it with exactly that reason and the example without those lines
+# is valid; any other error fails it as on Linux. Each entry: the platforms, the refusal, the edit of a file (given
+# the match of the refusal).
+def _no_loopback_listener(c, m):
+    return re.sub(r"^listen\s+(?:127\.\S+|\[::1\]\S*)\s+(?:transparent|tproxy|quic)\b.*\n", "", c, flags=re.M)
+
+
+def _lan_address(c, m):
+    """the listener m names (by name, or by its any address when it has none) given an address of a LAN"""
+    n = m.group(1)
+    any_addr = r"(?:0\.0\.0\.0|\[::\])"
+    if n in ("0.0.0.0", "[::]"):
+        pat = r"^(listen\s+)(" + re.escape(n) + r")(?=[:\s])"
+    else:
+        pat = r"^(listen\s+)" + any_addr + r"(?=:\d+\b[^\n]*\bname=" + re.escape(n) + r"\b)"
+    return re.sub(pat, lambda x: x.group(1) + ("[2001:db8::1]" if "[" in x.group(0) else "192.0.2.1"), c, flags=re.M)
+
+
+def _no_mark(c, m):
+    """the rules of c without the marks that name routing table N (a rule left without anything after -> is allow)"""
+    n = int(m.group(1))
+    out = []
+    for ln in c.splitlines(True):
+        if "->" in ln:
+            ln = re.sub(r"\s+mark\s+(0x[0-9a-fA-F]+|[0-9]+)\b",
+                        lambda x: "" if int(x.group(1), 0) == n else x.group(0), ln)
+            if re.search(r"->\s*$", ln):
+                ln = ln.rstrip("\n") + " allow\n"
+        out.append(ln)
+    return "".join(out)
+
+
+BSD_REFUSALS = [
+    (("freebsd", "openbsd"), r"^titer: \S+: firewall: the transparent listener \S+ is on a loopback address",
+     _no_loopback_listener),
+    (("openbsd",), r"^titer: \S+: firewall yes with the listener (\S+) on any address: pf's divert-to", _lan_address),
+    (("openbsd",), r"^titer: \S+: mark (\d+): on OpenBSD mark is the routing table of the connection, and this system "
+     r"has no table \d+", _no_mark),
 ]
+BSD_NAME = {"freebsd": "FreeBSD", "openbsd": "OpenBSD"}
 
 
-def freebsd_refused(d, where, r):
-    """the result of the example in d once every FreeBSD refusal titer gave is taken out (see FREEBSD_REFUSALS)"""
-    conf = os.path.join(d, "titer.conf")
-    for _ in FREEBSD_REFUSALS:
+def bsd_refused(d, where, r):
+    """the result of the example in d once every refusal of this system titer gave is taken out (see BSD_REFUSALS)"""
+    files = [os.path.join(d, f) for f in ("titer.conf", "rules.conf") if os.path.exists(os.path.join(d, f))]
+    mine = [(pat, cut) for plats, pat, cut in BSD_REFUSALS if platform in plats]
+    for _ in range(16):                     # one refusal at a time, as titer names the first it finds
         out = r.stdout + r.stderr
-        hit = next(((pat, cut) for pat, cut in FREEBSD_REFUSALS if re.search(pat, out, re.M)), None)
+        hit = next(((re.search(pat, out, re.M), cut) for pat, cut in mine if re.search(pat, out, re.M)), None)
         if r.returncode == 0 or not hit:
             return r
-        text = open(conf).read()
-        rest = hit[1](text)
-        if rest == text:                    # the refusal names nothing of the example: an error as on Linux
+        changed = False
+        for f in files:
+            text = open(f).read()
+            rest = hit[1](text, hit[0])
+            if rest != text:
+                open(f, "w").write(rest)
+                changed = True
+        if not changed:                     # the refusal names nothing of the example: an error as on Linux
             return r
-        open(conf, "w").write(rest)
-        print(f"freebsd {where}: refused as titer.conf(5) states for FreeBSD ({out.strip().splitlines()[0]}); "
-              "checked without those lines")
-        r = run([titer, "-t", "-c", conf], d)
+        print(f"{platform} {where}: refused as titer.conf(5) states for {BSD_NAME[platform]} "
+              f"({out.strip().splitlines()[0]}); checked without those lines")
+        r = run([titer, "-t", "-c", os.path.join(d, "titer.conf")], d)
     return r
+
 
 gmake_dir = None
 if freebsd and shutil.which("gmake"):
@@ -281,11 +328,15 @@ for path in files:
                 r = run([titer, "-t", "-c", os.path.join(d, "titer.conf")], d)
             elif info == "sh doctest" or info.startswith("sh doctest needs="):
                 need = info.partition("needs=")[2]
-                if need and not shutil.which(need):
+                if need.startswith("python-") and importlib.util.find_spec(need[7:]) is None:
+                    skipped += 1
+                    print(f"skip {where}: the python module {need[7:]} is not installed")
+                    continue
+                if need and not need.startswith("python-") and not shutil.which(need):
                     skipped += 1
                     print(f"skip {where}: {need} is not installed")
                     continue
-                if need and not can_run(need):
+                if need and not need.startswith("python-") and not can_run(need):
                     skipped += 1
                     print(f"skip {where}: {need} is installed but cannot run here")
                     continue
@@ -303,8 +354,8 @@ for path in files:
                         continue
             else:
                 continue
-            if freebsd and r.returncode != 0 and info in ("titer-conf", "titer-conf-part", "titer-rules"):
-                r = freebsd_refused(d, where, r)
+            if platform != "other" and r.returncode != 0 and info in ("titer-conf", "titer-conf-part", "titer-rules"):
+                r = bsd_refused(d, where, r)
         if r.returncode == 0:
             passed += 1
         else:

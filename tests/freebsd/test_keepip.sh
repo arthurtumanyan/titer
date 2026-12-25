@@ -40,7 +40,7 @@ out=$($T -t -c $D/q.conf 2>&1); rc=$?
 ck "titer -t accepts quic keep_client_ip as root ($rc)" "$([ $rc = 0 ] && echo 1)"
 out=$(timeout 10 $T -c $D/tpu.conf 2>&1); rc=$?
 ck "the start refuses it with user and ends ($rc)" "$([ $rc != 0 ] && [ $rc != 124 ] && printf '%s' "$out" | grep -q "$why" && echo 1)"
-printf 'listen 0.0.0.0:18081 tproxy keep_client_ip\nlisten [::]:18081 tproxy keep_client_ip\nlisten 0.0.0.0:18443 quic keep_client_ip\nfirewall yes\nfirewall_interfaces lo0\n' > $D/fw.conf
+printf 'listen 0.0.0.0:299 tproxy keep_client_ip\nlisten [::]:299 tproxy keep_client_ip\nlisten 0.0.0.0:299 quic keep_client_ip\nfirewall yes\nfirewall_interfaces lo0\n' > $D/fw.conf
 out=$($T system show -c $D/fw.conf 2>&1)
 rules=$(printf '%s\n' "$out" | sed -n "/^ipfw -q \/dev\/stdin <<'EOF'$/,/^EOF$/p" | sed '1d;$d')
 ck "titer system show prints titer's ipfw rules: TCP of both families, UDP of IPv4 (the quic listener), no UDP of IPv6" \

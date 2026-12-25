@@ -127,6 +127,8 @@ titer_root_start() {
 }
 
 rc_reload() {
+	# the check first: a refused configuration leaves the loaded firewall to the running titer
+	titer_runas 300 /dev/null ${titer} -t ${daemon_flags} || return 1
 	titer_system apply -c ${_titer_conf} || return 1
 	pkill -${rc_reload_signal} -T "${daemon_rtable}" -U "${_titer_users}" -xf "${pexp}"
 }
@@ -142,9 +144,11 @@ rc_pre() {
 	# the directory of titer-opener's socket (rc.d titeropener), root's: titer unveils the socket's name in it at its
 	# start, and reaches an opener that starts later only when the directory was there
 	install -d -o root -g _titer -m 750 /var/run/titer-opener &&
+	# the apply before the check: a configuration whose firewall is refused (a listener port of 1024 or above) has
+	# the firewall of an earlier apply taken back by the apply, which fails
+	titer_system apply --start -c ${_titer_conf} &&
 	titer_runas 300 /dev/null ${titer} -t ${daemon_flags} &&
-	titer_root_start &&
-	titer_system apply -c ${_titer_conf}
+	titer_root_start
 }
 
 rc_post() {

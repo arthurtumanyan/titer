@@ -639,8 +639,10 @@ while time.monotonic() < end:
             break
 """
 lab.client.run(sys.executable, "-I", "-c", SRVRESET, check=False, timeout=20)
-time.sleep(0.2)
-sr = [l for l in open(os.path.join(work, "access.log")).read().splitlines() if ":8015 " in l]
+end = time.time() + 5                        # bounded: the line is written when titer has closed both sides
+while not (sr := [l for l in open(os.path.join(work, "access.log")).read().splitlines() if ":8015 " in l]) and \
+        time.time() < end:
+    time.sleep(0.02)
 check("a server that ends its side and then resets while the client's data still waits for it: upstream-reset",
       len(sr) == 1 and " upstream-reset " in sr[0], sr)
 r = lab.client.run(sys.executable, "-I", "-c", "import socket\ns=socket.create_connection(('10.2.0.2',8013),timeout=5)\n"
@@ -1010,11 +1012,30 @@ else:
 
 # ---- JSON access log ------------------------------------------------------------
 t = start_titer(BASE, "host no.origin.test -> deny\n", log_format="json")
+jpath = os.path.join(work, "access.json")
+
+
+def json_lines(n, timeout=5):
+    """bounded wait for n lines of the JSON access log: titer writes a connection's line when it has closed both
+    sides, which may come a few milliseconds after curl ends"""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if open(jpath).read().count("\n") >= n:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.02)
+    return False
+
+
 curl("--resolve", "j.origin.test:443:10.2.0.2", "--cacert", cert, "https://j.origin.test/hello")
+json_lines(1)
 curl("--resolve", "no.origin.test:443:10.2.0.2", "--cacert", cert, "https://no.origin.test/hello")
+json_lines(2)
 stop(t)
 try:
-    recs = [json.loads(l) for l in open(os.path.join(work, "access.json"))]
+    recs = [json.loads(l) for l in open(jpath)]
 except (OSError, ValueError) as e:
     recs = [{"error": str(e)}]
 ok = len(recs) == 2

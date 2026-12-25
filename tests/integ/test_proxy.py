@@ -10,7 +10,7 @@ test's own), a name whose first address does not answer, 502 answers, and loops.
 usage: tests/integ/test_proxy.py [path/to/titer]     (exit 77 = skipped)
 proves: F-HTTPPROXY F-ELITE
 """
-import atexit, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, time
+import atexit, hashlib, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
@@ -109,6 +109,20 @@ def err_text():
     return open(ERR).read()
 
 
+def stop_check(name, *runs):
+    """SIGTERM to each (process, its log) of runs; the check names every exit status other than 0 with the last
+    lines of that titer's log (a sanitizer's report ends there)."""
+    for p, _ in runs:
+        p.terminate()
+    bad = []
+    for p, log in runs:
+        rc = p.wait(5)
+        if rc != 0:
+            tail = "".join(open(log).readlines()[-40:]) if os.path.exists(log) else ""
+            bad.append(f"exit {rc}; the last lines of {os.path.basename(log)}:\n{tail}")
+    check(name, not bad, "\n".join(bad))
+
+
 # a client of the test's own in the client namespace: steps "send HEX", "pad N" (N bytes), "sleep S", "rst", "shut"
 # (half-close), "read" (until
 # the end, or 3 s); prints what it read (hex) and the error it ended with
@@ -199,6 +213,54 @@ check("CONNECT to an address (no name to resolve), carrying plain HTTP", rc == 0
       (rc, out, er))
 rc, out, er = curl("-p", "-x", PX, "http://[fd02::2]:80/hello")
 check("CONNECT to an IPv6 address", rc == 0 and out == "hello fd02::2\n", (rc, out, er))
+
+
+# L-RLY-02 (Linux): a plain tunnel is relayed by splice(2): the bytes the client sends wait in a kernel pipe of titer's,
+# never in a buffer of its own. The server of port 8001 never reads, so the client's bytes pile up: the sockets fill
+# and the rest waits in the tunnel's pipe, whose queued bytes (FIONREAD, through /proc/PID/fd) a copying relay
+# (-DTITER_RELAY_COPY: a user-space buffer instead) never shows
+if netlab.LINUX:
+    import fcntl, termios
+    STALL = r"""
+import socket, sys
+s = socket.create_connection(("10.1.0.1", 3910), timeout=5)
+s.sendall(b"CONNECT 10.2.0.2:8001 HTTP/1.1\r\n" + bytes.fromhex(sys.argv[1]) + b"\r\n")
+buf = b""
+while b"\r\n\r\n" not in buf:
+    buf += s.recv(4096)
+print(buf.split(b"\r\n")[0].decode(), flush=True)
+s.settimeout(None)
+s.sendall(b"b" * (32 << 20))                     # more than the sockets hold: this blocks
+"""
+
+    def pipe_bytes(pid):
+        """the bytes queued in the pipes pid holds (the sum of FIONREAD of each, opened through /proc/PID/fd)"""
+        total = 0
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                if not os.readlink(f"/proc/{pid}/fd/{fd}").startswith("pipe:"):
+                    continue
+                f = os.open(f"/proc/{pid}/fd/{fd}", os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                total += struct.unpack("i", fcntl.ioctl(f, termios.FIONREAD, b"\0\0\0\0"))[0]
+            finally:
+                os.close(f)
+        return total
+
+    before = pipe_bytes(t.pid)
+    cl = lab.start(lab.client, sys.executable, "-I", "-c", STALL, AUTH.hex(), stdout=subprocess.PIPE, text=True)
+    head = cl.stdout.readline().strip()
+    queued, end = 0, time.monotonic() + 10
+    while queued < 4096 and time.monotonic() < end:
+        queued = max(queued, pipe_bytes(t.pid))
+        time.sleep(0.05)
+    cl.kill()
+    cl.wait()
+    check(f"a plain tunnel is relayed by splice(2): {queued} bytes of the stalled upload wait in titer's pipes "
+          f"(none before: {before})", head == "HTTP/1.1 200 Connection established" and before == 0 and queued >= 4096,
+          (head, before, queued))
 n_b = len([r for r in server_log() if r.get("sni") == "b.origin.test"])
 n_d = len(access(r" b\.origin\.test tls rule=1 denied "))
 ch = client_hello("b.origin.test")
@@ -370,9 +432,7 @@ check("a request for titer itself: refused as a loop (502), logged", code("-x", 
 check("an origin-form request to the proxy port (not a proxy request): 400",
       curl("-i", "http://10.1.0.1:3910/")[1].startswith("HTTP/1.1 400 "))
 
-t.terminate()
-rc_t = t.wait(5)
-check("SIGTERM: exit 0", rc_t == 0, (rc_t, err_text()[-600:]))
+stop_check("SIGTERM: exit 0", (t, ERR))
 
 # ---- run 2: no logins (a private address); a request that grows past hello_max when rewritten ----
 open(os.path.join(work, "t2.conf"), "w").write(
@@ -386,9 +446,7 @@ head = b"GET http://a.origin.test/ HTTP/1.1\r\n" + pad + b"\r\n"
 got, err = raw(("send", head), ("read", 3))
 check(f"a request that fits ({len(head)} bytes) but not after the rewrite (Host and Connection added): 431",
       len(head) <= 16704 and got.startswith(b"HTTP/1.1 431 "), (len(head), got[:40]))
-t.terminate()
-rc_t = t.wait(5)
-check("SIGTERM: exit 0", rc_t == 0, (rc_t, err_text()[-600:]))
+stop_check("SIGTERM: exit 0", (t, ERR))
 
 # ---- run 3: titer's own Via; two titers chained (A on 10.1.0.1:3910, B on 10.2.0.1:3129) --------------
 # A sends a.origin.test and loop.origin.test through B; B sends loop.origin.test back through A.
@@ -476,9 +534,7 @@ if "via" in FEATURES and "admin" in FEATURES:
     la, lb = open(ACCESS).read().splitlines()[la0:], open(ACC_B).read().splitlines()[lb0:]
     check("through a via proxy too, 0.0.0.0 is no destination: A refuses it (no-destination), B sees nothing",
           len(la) == 1 and " no-destination " in la[0] and not lb, (rc, la, lb))
-    ta.terminate()
-    tb.terminate()
-    check("SIGTERM: both exit 0", ta.wait(5) == 0 and tb.wait(5) == 0)
+    stop_check("SIGTERM: both exit 0", (ta, ERR), (tb, ERR_B))
 
 # ---- run 4: 'elite' listeners. The server is the proxy judge: its log holds every field name it got
 # and the address the connection came from. A (10.1.0.1) has an elite proxy and socks listener and a
@@ -548,9 +604,7 @@ if all(f in FEATURES for f in ("via", "headers", "socks")):
     check(f"a loop A(elite) -> B -> A: the CONNECT to B still names A in Via, A refuses it (508, loop), the client "
           f"gets 508 (got {out!r})",
           rc == 0 and out == "508" and len(loops) == 1 and "508" in open(ERR_B).read() and not server_log()[n0:], (rc, er, open(ERR_B).read()[-300:]))
-    te.terminate()
-    tb.terminate()
-    check("elite run: SIGTERM, both exit 0", te.wait(5) == 0 and tb.wait(5) == 0)
+    stop_check("elite run: SIGTERM, both exit 0", (te, ERR_E), (tb, ERR_B))
 # 'dst': rules on the destination address. A name is looked up only when a 'dst' rule is reached; each
 # further address of it is tried only when the same rule decides it.
 # proves: F-RULE-DST
@@ -653,8 +707,7 @@ check("dst: a name whose lookup for the 'dst' rule fails: the connection ends (r
       (rc, out, queries))
 la = access_d(r" a\.origin\.test tls rule=1 ok ")
 check("dst: a rule before the 'dst' rule decides it (rule 1)", la, la)
-td.terminate()
-check("dst: SIGTERM: exit 0", td.wait(5) == 0)
+stop_check("dst: SIGTERM: exit 0", (td, os.path.join(work, "titer-d.err")))
 
 # One request per connection for plain HTTP: a server that answers every request with a
 # keep-alive response and keeps its connection open. Its log holds every chunk it got, per connection.
@@ -802,8 +855,7 @@ for port, elite in ((3917, True), (3918, False)):
           "proxy-authorization" not in low and (not elite or ("x-forwarded-for" not in low and "via:" not in low)) and
           (elite or "x-forwarded-for: 10.9.9.9" in low), low[:600])
 ka.terminate()
-tk.terminate()
-check("keep-alive run: SIGTERM, exit 0", tk.wait(5) == 0)
+stop_check("keep-alive run: SIGTERM, exit 0", (tk, os.path.join(work, "ka.err")))
 
 # ---- access_log_format and log_user: the fields chosen, in order; the login hashed; the port only with
 # the whole address
@@ -844,8 +896,7 @@ for run, extra in (("full", "log_user hash\n"), ("truncate", "client_address tru
         check("client_address truncate: client_ip is the network, no client_port; log_user none: no user field",
               rc1 == rc2 == 0 and len(recs) == 2 and all(r["client_ip"] == "10.1.0.0/24" and "client_port" not in r
                                                          and "user" not in r for r in recs), recs)
-    tf.terminate()
-    check(f"access_log_format run ({run}): SIGTERM, exit 0", tf.wait(5) == 0)
+    stop_check(f"access_log_format run ({run}): SIGTERM, exit 0", (tf, os.path.join(work, f"titer-f-{run}.err")))
 open(os.path.join(work, "bad-f.conf"), "w").write("listen 127.0.0.1:1 transparent\naccess_log_format time nope\n")
 r = subprocess.run([TITER, "-t", "-c", os.path.join(work, "bad-f.conf")], capture_output=True, text=True)
 check("titer -t: an unknown access_log_format field is refused with the list", r.returncode != 0 and

@@ -121,7 +121,7 @@ make                                   # the default feature set (FEATURES=full)
 | `SMALL=1` | the smallest binary (`-Os`, link-time optimization, no unwind tables); the hardening flags stay |
 | `FEATURES=full` (the default) | the default feature set: `ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers upgrade dns quic firewall pages` |
 
-Measured with gcc 13.3.0 on x86_64, stripped, `SMALL=1`: minimal 289,096 bytes, forward 321,864 bytes, full 547,384 bytes (`make sizes` measures them again). The features and what each adds are listed in docs/DEVELOPER.md.
+Measured with gcc 13.3.0 on x86_64, stripped, `SMALL=1`: minimal 313,672 bytes, forward 354,632 bytes, full 596,552 bytes (`make sizes` measures them again). The features and what each adds are listed in docs/DEVELOPER.md.
 
 ## Client side
 

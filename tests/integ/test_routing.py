@@ -213,8 +213,9 @@ KEEPCONF = "listen 0.0.0.0:9443 tproxy name=lan keep_client_ip\nlisten [::]:9443
 IPFW_SET = None
 if netlab.FREEBSD:
     # pf has no divert-reply: titer's ipfw rules (beside pf, set 30) take the server's answers to the client's address
-    # to titer; the rules are those `titer system show` prints for this configuration with firewall yes
-    open(os.path.join(work, "keep.conf"), "w").write(KEEPCONF + "firewall yes\nfirewall_interfaces c0\n")
+    # to titer; the rules are those `titer system show` prints for this configuration with firewall yes (its listener
+    # ports below 1024: the firewall refuses higher ones; the rules do not depend on the port)
+    open(os.path.join(work, "keep.conf"), "w").write(KEEPCONF.replace(":9443 ", ":299 ") + "firewall yes\nfirewall_interfaces c0\n")
     r = netlab.sh(TITER, "system", "show", "-c", os.path.join(work, "keep.conf"), check=False)
     m = re.search(r"^ipfw -q /dev/stdin <<'EOF'\n(.*?)^EOF$", r.stdout, re.S | re.M)
     check("keep_client_ip on FreeBSD: titer system show prints titer's ipfw rules (TCP, IPv4 and IPv6)",

@@ -264,7 +264,7 @@ Forbidden
 
 HTTPS through the same listener: titer decides each `CONNECT` on the name asked for before it answers it. `deny` and `deny close` get 403 instead of a tunnel (a proxy's client always gets an answer), `deny reset` a reset, and `deny alert`, whose answer belongs inside a TLS session, success and then the alert:
 
-```sh lab client
+```sh lab client os=linux
 for h in www.tiktok.com ads.example tracker.example malware.example; do
   curl -sS -o /dev/null -x http://192.168.1.1:3910 https://$h/ 2>&1 |
     sed -e "s/^/$h: /" -e 's/OpenSSL[^:]*: error:[0-9A-F]*:SSL routines:://' -e 's/ *$//' || true
@@ -275,6 +275,36 @@ www.tiktok.com: curl: (56) CONNECT tunnel failed, response 403
 ads.example: curl: (56) Recv failure: Connection reset by peer
 tracker.example: curl: (56) CONNECT tunnel failed, response 403
 malware.example: curl: (35) tlsv1 alert access denied
+```
+
+On OpenBSD, with its curl (8.24, LibreSSL 4.4): a refused `CONNECT` is exit 7, and LibreSSL names the alert in its own words:
+
+```sh lab client os=openbsd
+for h in www.tiktok.com ads.example tracker.example malware.example; do
+  curl -sS -o /dev/null -x http://192.168.1.1:3910 https://$h/ 2>&1 |
+    sed -e "s/^/$h: /" -e 's/OpenSSL[^:]*: error:[0-9A-F]*:SSL routines:://' -e 's/ *$//' || true
+done
+```
+```
+www.tiktok.com: curl: (7) CONNECT tunnel failed, response 403
+ads.example: curl: (56) Recv failure: Connection reset by peer
+tracker.example: curl: (7) CONNECT tunnel failed, response 403
+malware.example: curl: (35) TLS connect error: error:14004419:SSL routines:CONNECT_CR_SRVR_HELLO:tlsv1 alert access denied
+```
+
+On FreeBSD, with its curl (8.24, OpenSSL 3.5): a refused `CONNECT` is exit 7, and OpenSSL names the alert with its error code:
+
+```sh lab client os=freebsd
+for h in www.tiktok.com ads.example tracker.example malware.example; do
+  curl -sS -o /dev/null -x http://192.168.1.1:3910 https://$h/ 2>&1 |
+    sed -e "s/^/$h: /" -e 's/OpenSSL[^:]*: error:[0-9A-F]*:SSL routines:://' -e 's/ *$//' || true
+done
+```
+```
+www.tiktok.com: curl: (7) CONNECT tunnel failed, response 403
+ads.example: curl: (56) Recv failure: Connection reset by peer
+tracker.example: curl: (7) CONNECT tunnel failed, response 403
+malware.example: curl: (35) TLS connect error: error:0A000419:SSL routines::tlsv1 alert access denied
 ```
 
 curl's exit 56 is a failed `CONNECT` (the proxy's answer, or a reset before it), 35 a failed TLS handshake inside the tunnel. A rule that needs what only the tunnel's first bytes tell (`proto`, `alpn`, `ja4`, `ech`, `tls_min`, `tls_max`, `connect_mismatch`) and would allow is decided after the answer, as before: the alert then comes inside the tunnel. "Deny and error answers" below has the answer of every case.

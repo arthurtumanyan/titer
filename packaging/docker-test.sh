@@ -7,7 +7,9 @@
 # start, a request through the proxy, titerctl, reload, an upgrade by SIGUSR2, removal and purge. Then the system
 # changes of firewall yes and their removal with the package (packaging/test-journal.sh, JOURNAL=0 leaves it out),
 # in a container of its own. For the apks, a start that fails after titer system apply (packaging/test-start-failure.sh,
-# STARTFAIL=0 leaves it out). For the debs of Debian 13, the upgrade of a running unit after a change of the unit files
+# STARTFAIL=0 leaves it out). With LOWPORT_OLD=DIR (the packages of a tree before the refusal of a firewall listener on a
+# port of 1024 or above, DIR/debian-13 and DIR/fedora-latest), for the debs of Debian 13 and the rpms of Fedora, the cleanup
+# of such a firewall by an upgrade (packaging/test-lowport-upgrade.sh). For the debs of Debian 13, the upgrade of a running unit after a change of the unit files
 # (packaging/test-unit-restart.sh, UNITRESTART=0 leaves it out).
 # INSTALL=0 leaves out the install test.
 # Then titer and
@@ -155,6 +157,14 @@ FAIL $image: package build"
         start "$image" "$name-jrn"
         bounded "$image: system changes" "$EXEC_T" docker exec "$name-jrn" sh /src/packaging/test-journal.sh 2>&1 | tee -a "$dir/install.log"
         docker rm -f "$name-jrn" > /dev/null
+    fi
+    # the low-port cleanup of the package scripts through a real upgrade from a package before the refusal
+    # (packaging/test-lowport-upgrade.sh, its own container; the debs of Debian 13 and the rpms of Fedora; LOWPORT_OLD:
+    # a directory with the packages of such a tree in a subdirectory per image, as this script lays them out)
+    if [ -n "${LOWPORT_OLD:-}" ] && { [ "$tag" = debian-13 ] || [ "$tag" = fedora-latest ]; }; then
+        echo "=== $image: low-port cleanup at an upgrade"
+        { bounded "$image: low-port cleanup at an upgrade" "$SCRIPT_T" "$ROOT"/packaging/test-lowport-upgrade.sh "$dir" "$LOWPORT_OLD/$tag" ||
+            echo "FAIL test-lowport-upgrade.sh (exit $?)"; } 2>&1 | tee -a "$dir/install.log"
     fi
     # a start that fails after titer system apply leaves the machine as before, under OpenRC (the apks; STARTFAIL=0:
     # not; packaging/test-start-failure.sh, its own container)

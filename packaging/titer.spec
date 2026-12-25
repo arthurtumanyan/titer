@@ -88,6 +88,21 @@ exit 0
 
 %post
 %systemd_post titer.service titer.socket
+# a firewall of an earlier release that sends connections to a listener port of 1024 or above (a warning in
+# 1.0.0-63, refused since): titer system undo --low-port goes over every configuration root's journal records and,
+# under the journal's lock, takes back those whose loaded rules send to such a port that no running titer holds, since
+# any local user could bind it; decided on root-owned facts (the loaded rules, the kernel's sockets, the executables
+# of the processes that hold them), never on names or paths. Exit 0 taken back, 3 nothing to do. A running titer
+# keeps its firewall until its next start, whose apply takes it back
+titer_lowport() {
+    rc=0
+    %{_sbindir}/titer system undo --low-port || rc=$?
+    [ "$rc" = 0 ] || [ "$rc" = 3 ] ||
+        echo "titer: titer system undo --low-port failed; titer system status lists the firewall loaded" >&2
+}
+if [ $1 -gt 1 ]; then
+    titer_lowport
+fi
 
 %preun
 %systemd_preun titer.service titer.socket

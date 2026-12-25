@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,8 @@ static int g_rd = -1;
 static uint64_t g_deadline;
 static bool g_handed;
 static int g_sup = -1;                  /* titer-supervise's socket (TITER_SUPERVISOR): it starts the new binary */
+/* one question to the supervisor and its answer at a time, whichever thread asks */
+static pthread_mutex_t g_sup_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t mono_ms(void)
 {
@@ -92,20 +95,23 @@ static bool sup_send(char tag, const void *d, size_t dn, const int *fds, size_t 
 /* The supervisor's answer to the last message, within ms: its tag and up to n bytes of data; 0 when none came. */
 static char sup_answer(void *d, size_t n, int ms)
 {
-    struct pollfd pf = { .fd = g_sup, .events = POLLIN };
-    char buf[32];
-    if (poll(&pf, 1, ms) != 1)
-        return 0;
-    ssize_t r = recv(g_sup, buf, sizeof buf, 0);
-    if (r < 1)
-        return 0;
-    memcpy(d, buf + 1, (size_t)r - 1 < n ? (size_t)r - 1 : n);
-    return buf[0];
+    for (uint64_t end = mono_ms() + (uint64_t)ms;;) {
+        uint64_t now = mono_ms();
+        struct pollfd pf = { .fd = g_sup, .events = POLLIN };
+        char buf[32];
+        if (now >= end || poll(&pf, 1, (int)(end - now)) != 1)
+            return 0;
+        ssize_t r = recv(g_sup, buf, sizeof buf, 0);
+        if (r < 1)
+            return 0;
+        memcpy(d, buf + 1, (size_t)r - 1 < n ? (size_t)r - 1 : n);
+        return buf[0];
+    }
 }
 
 /* The new titer started by the supervisor with every descriptor (the last: the end of the ready channel) and the
  * variables (NAME=VALUE, NUL-separated in vars); its pid, or -1 with errno. */
-static pid_t sup_start(const int *all, size_t n, const char *vars, size_t vl)
+static pid_t sup_start_locked(const int *all, size_t n, const char *vars, size_t vl)
 {
     for (size_t at = 0; at < n; at += SUP_BATCH)
         if (!sup_send('F', NULL, 0, all + at, n - at < SUP_BATCH ? n - at : SUP_BATCH))
@@ -119,6 +125,15 @@ static pid_t sup_start(const int *all, size_t n, const char *vars, size_t vl)
     errno = t == 'X' ? a.no : ETIMEDOUT;
     return -1;
 }
+static pid_t sup_start(const int *all, size_t n, const char *vars, size_t vl)
+{
+    pthread_mutex_lock(&g_sup_lock);
+    pid_t p = sup_start_locked(all, n, vars, vl);
+    int e = errno;
+    pthread_mutex_unlock(&g_sup_lock);
+    errno = e;
+    return p;
+}
 
 /* The new titer failed: the supervisor stops it (after a second's wait for its end, unless late) and says how it
  * ended; true when it had ended by itself. */
@@ -126,7 +141,10 @@ static bool sup_stop(bool late, int *st)
 {
     char l = late;
     char a[sizeof(int) + 1] = { 0 };
-    if (!sup_send('K', &l, 1, NULL, 0) || sup_answer(a, sizeof a, 5000) != 'S')
+    pthread_mutex_lock(&g_sup_lock);
+    bool ok = sup_send('K', &l, 1, NULL, 0) && sup_answer(a, sizeof a, 5000) == 'S';
+    pthread_mutex_unlock(&g_sup_lock);
+    if (!ok)
         return false;
     memcpy(st, a, sizeof(int));
     return a[sizeof(int)] == 1;

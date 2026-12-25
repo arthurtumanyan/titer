@@ -96,7 +96,7 @@ rules reloaded (a source changed): 4 rule(s), 1 list(s) with 1 name(s)
 
 **What an open connection keeps.** From a client, a large download (32 MB) that takes a few seconds (curl limits itself to 8 MB/s), in the background:
 
-```sh lab client
+```sh lab client os=linux
 rm -f /tmp/big.out
 ( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
     -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
@@ -105,6 +105,19 @@ ss -Htn state established dst 192.168.1.1:3910 | wc -l
 ```
 ```
 1
+```
+
+On OpenBSD and FreeBSD, netstat(1) in place of ss(8) (which only Linux has), and wc(1) pads its count to eight places:
+
+```sh lab client os=openbsd,freebsd
+rm -f /tmp/big.out
+( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
+    -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
+for i in $(seq 50); do netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | grep -q . && break; sleep 0.1; done
+netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | wc -l
+```
+```
+       1
 ```
 
 On the titer machine, meanwhile, www.example.com is denied and titer reloaded; `systemctl reload` returns once the new rules are in use:
@@ -186,10 +199,21 @@ A rule added this way is made permanent in a rules file (or the Redis key of a f
 
 **A setting that needs a new process.** A reload says which settings changed but stay until `titerctl upgrade`:
 
-```sh lab router
+```sh lab router os=linux,openbsd
 echo 'workers 2' >> /etc/titer/titer.conf
 titerctl reload
 sed -i '/^workers 2$/d' /etc/titer/titer.conf
+```
+```
+reloaded; changed but kept until titerctl upgrade: workers
+```
+
+On FreeBSD, sed(1) takes the suffix of -i as a word of its own (empty here):
+
+```sh lab router os=freebsd
+echo 'workers 2' >> /usr/local/etc/titer/titer.conf
+titerctl reload
+sed -i '' '/^workers 2$/d' /usr/local/etc/titer/titer.conf
 ```
 ```
 reloaded; changed but kept until titerctl upgrade: workers

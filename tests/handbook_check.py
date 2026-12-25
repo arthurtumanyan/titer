@@ -205,6 +205,22 @@ def links(rel, text):
     return probs
 
 
+def fences(rel, text):
+    """problems of the fences of one document: the block after a lab block (sh lab router|client|local) is its expected
+    output, compared as written, and opens with a bare fence; an info string there ("```2") makes it a block of its
+    own and nothing is compared"""
+    probs = []
+    blocks = list(BLOCK_RE.finditer(text))
+    for a, b in zip(blocks, blocks[1:]):
+        info = b.group(1).strip()
+        if re.match(r"sh lab (router|client|local)\b", a.group(1).strip()) and info and \
+                not info.startswith("sh lab ") and text[a.end():b.start()].strip() == "":
+            line = text.count("\n", 0, b.start()) + 1
+            probs.append(f"{rel}:{line}: the expected output of a lab block opens with ```{info}, not a bare fence "
+                         "(nothing would be compared)")
+    return probs
+
+
 def structure():
     """problems of the index and the chapters; and the chapters: [(file, number, part, kind)]"""
     probs, chapters = [], []
@@ -328,7 +344,7 @@ def check(items):
     code, the value for a limit (limits())"""
     probs, chapters = structure()
     for f in [INDEX] + chapter_files():
-        probs += links(f, read(f))
+        probs += links(f, read(f)) + fences(f, read(f))
     for f in ["README.md"] + sorted(os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "docs", "*.md"))):
         if f != INDEX:
             probs += [p for p in links(f, read(f)) if "without alt text" in p]

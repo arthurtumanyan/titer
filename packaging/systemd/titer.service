@@ -10,10 +10,12 @@ Wants=titer-system.service
 
 [Service]
 Type=notify
-ExecStartPre=/usr/sbin/titer -t -c /etc/titer/titer.conf
 # the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
 # CHANGES"), made as root ("+") and recorded in /var/lib/titer-system/changes.json; taken back by titer-system.service
-ExecStartPre=+/usr/sbin/titer system apply -c /etc/titer/titer.conf
+ExecStartPre=+/usr/sbin/titer system apply --start -c /etc/titer/titer.conf
+# the check after the apply: the start's apply (--start) takes back a firewall an earlier release loaded that sends
+# connections to a port of 1024 or above, before the check runs
+ExecStartPre=/usr/sbin/titer -t -c /etc/titer/titer.conf
 ExecStart=/usr/sbin/titer -c /etc/titer/titer.conf
 # the unit files this start was made from (FragmentPath and DropInPaths, hashed, with the invocation), in
 # /run/titer-unit: a package upgrade restarts the unit instead of the binary upgrade when the files it installed
@@ -22,6 +24,8 @@ ExecStartPost=-+/bin/sh -c 'umask 022; mkdir -p /run/titer-unit && f=$$(systemct
 # synchronous: systemctl reload returns once titer has applied the configuration and rules, and fails when
 # titer refused them (titerctl reload through admin_socket); without admin_socket (titerctl exit status 3)
 # a SIGHUP is sent, which does not wait
+# the check first: a refused configuration leaves the loaded firewall to the running titer
+ExecReload=/usr/sbin/titer -t -c /etc/titer/titer.conf
 ExecReload=+/usr/sbin/titer system apply -c /etc/titer/titer.conf
 ExecReload=/bin/sh -c '/usr/sbin/titerctl -c /etc/titer/titer.conf reload; r=$$?; [ $$r -eq 3 ] || exit $$r; exec /bin/kill -HUP $$MAINPID'
 # a new binary (or titer.conf) without dropped connections: systemctl kill --kill-whom=main -s SIGUSR2 titer

@@ -73,10 +73,13 @@ start_pre() {
 		eerror "$TITER_CONF needs \"pid_file $pidfile\" for this script"
 		return 1
 	fi
-	check_conf > /dev/null || return 1
+	# a check that fails takes back the firewall of an earlier apply, as a start that fails after the apply does
+	# (start): a configuration refused for a listener port of 1024 or above must not leave its redirect behind for any
+	# local user to take
+	check_conf > /dev/null || { undo_changes; return 1; }
 	# the firewall, policy routing and forwarding of the directives firewall and forwarding, made as root and
 	# recorded in /var/lib/titer-system/changes.json (titer(8) "SYSTEM CHANGES"); taken back by stop_post
-	"$command" system apply -c "$TITER_CONF" || return 1
+	"$command" system apply --start -c "$TITER_CONF" || return 1
 }
 
 # process $1 is a titer: it runs $command (/proc/PID/exe, which root reads of every process; "$command (deleted)"
@@ -162,7 +165,9 @@ upgrade() {
 	ebegin "Starting the new $command"
 	local old i=0
 	old=$(cat "$pidfile")
-	# the firewall of the new version (the table is replaced in one nft transaction, without a gap)
+	# the new binary checks titer.conf first: a refused configuration leaves the loaded firewall to the running titer
+	#; then the firewall of the new version (the table is replaced in one nft transaction, without a gap)
+	check_conf > /dev/null || { eend 1; return 1; }
 	"$command" system apply -c "$TITER_CONF" > /dev/null || { eend 1; return 1; }
 	start-stop-daemon --signal USR2 --pidfile "$pidfile" --exec "$command" || { eend 1; return 1; }
 	# the new process writes its pid into the pid file once it is ready (bounded: 30 s)

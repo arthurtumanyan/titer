@@ -231,6 +231,14 @@ TIMERS and check("no keepalive timer with keepalive off", ss(3911).strip() and "
 # vanish: every packet of those client ports dropped in the client's namespace, of the server port 9002 in
 # the server's (no FIN, no reset, the sockets stay open)
 gone = [ports["px_gone"], ports["tp_gone"], ports["stream_gone"], ports["off_gone"]]
+# what was sent to the idle peers is acknowledged first: a segment still unacknowledged when the cable is pulled is data
+# in flight to a vanished peer, which titer's keepalive ends as it should, and the BSDs delay acknowledgements by up to
+# 200 ms (the clients' last replies would be lost with a cable pulled at once)
+idle = {p for n, p in ports.items() if n != "stream_gone"} | {9002}
+settled = wait_for(lambda: not [x for x in netlab.tcp_sockets() if x["state"] == "ESTAB" and x["sendq"] and
+                                (x["lport"] in idle or x["fport"] in idle)], 5)
+check("before the cable is pulled the data sent to the idle peers is acknowledged", settled,
+      [x for x in netlab.tcp_sockets() if x["sendq"] and (x["lport"] in idle or x["fport"] in idle)])
 netlab.drop_port(lab.client, gone)
 netlab.drop_port(lab.server, 9002)
 t0 = time.monotonic()

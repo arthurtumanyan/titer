@@ -167,6 +167,7 @@ typedef struct conn {
     rhold     h_cu, h_uc;         /* what holds each direction's bytes (rhold) */
     uint32_t  pend_cu, pend_uc;   /* bytes sitting in each */
     bool      eof_c, eof_u, shut_u, shut_c;
+    bool      fin_left;             /* spliced: client bytes the server had not acknowledged when it ended its side */
     uint32_t  ev[2];              /* events currently registered, by side (client, upstream) */
     uint64_t  up, down;
     uint64_t  up_seen, down_seen; /* of up and down, what the worker's totals hold already (bytes_flush) */
@@ -714,10 +715,21 @@ static bool splice_count(int src, rhold *h, uint64_t *count)
 /* The client's bytes a splice towards the upstream has not moved yet: they wait in the receive buffer of the
  * client's socket (the kernel's, not titer's: on Linux they wait in the pipe, pend_cu). A reset of the upstream
  * while they wait is the upstream's reset, as on Linux. */
-static bool splice_waits(const conn *c)
+static bool splice_waits(conn *c)
 {
     int n = 0;
-    return c->h_cu.b && c->h_cu.b->spliced && ioctl(c->cfd, FIONREAD, &n) == 0 && n > 0;
+    if (!c->h_cu.b || !c->h_cu.b->spliced)
+        return false;
+    if (ioctl(c->cfd, FIONREAD, &n) == 0 && n > 0)
+        return true;
+#ifdef FIONWRITE
+    /* FreeBSD drops the upstream's send queue at its reset, and the splice moves what waited in the client's socket
+     * into it, so neither is left to see then: client bytes the server had not acknowledged when it ended its side
+     * (fin_left), and bytes the splice moved since, are the bytes that waited for it */
+    if (c->fin_left && splice_count(c->cfd, &c->h_cu, &c->up))
+        return true;
+#endif
+    return false;
 }
 
 /* The bytes the spliced directions of c moved since the last look, counted; true when there were any
@@ -2801,6 +2813,15 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
         struct pollfd pf = { .fd = src, .events = POLLIN };
         if (poll(&pf, 1, 0) <= 0)
             return 0;
+#ifdef __FreeBSD__
+        /* FreeBSD's poll(2) reports the source readable as soon as its peer's end of stream has arrived, while the
+         * splice still moves the bytes received before it (the splice ends by itself only once they are all
+         * moved); a read then would take bytes between those the kernel is still moving and reorder the stream
+         *. The splice is ended here: setsockopt returns once the kernel's transfer in progress is
+         * done (ENOTCONN: it had ended already), and the source's byte count stays readable after it. */
+        struct splice un = { .sp_fd = -1 };
+        (void)setsockopt(src, SOL_SOCKET, SO_SPLICE, &un, sizeof un);
+#endif
         int rc = splice_ended(src, h, dst, count, moved);
         if (rc)
             return rc;
@@ -2846,9 +2867,12 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
                 return 0;
             free(h->b);
             h->b = NULL;
-            if (errno != EPROTONOSUPPORT && errno != EOPNOTSUPP && errno != EINVAL)
+            if (errno != EPROTONOSUPPORT && errno != EOPNOTSUPP && errno != EINVAL && errno != ENOTCONN)
                 return PUMP_SRC;
-            /* a pair of sockets that cannot be spliced: through the buffer */
+            /* a pair of sockets that cannot be spliced: through the buffer. ENOTCONN: a side no longer connected,
+             * such as a source whose peer closed after titer ended its sending side, while its receive buffer
+             * still holds bytes (FreeBSD refuses that splice): the reads below give those bytes,
+             * the end of stream or the error, and a write to a side that is gone fails as that side's */
         }
 #endif
         uint8_t *buf = hold_buf(w, h);
@@ -3313,6 +3337,13 @@ static void relay_once(worker *w, conn *c)
     if (c->eof_u && !c->pend_uc && !c->ro && !c->shut_c) {
         shutdown(c->cfd, SHUT_WR);
         c->shut_c = true;
+#if defined(RELAY_SPLICE) && defined(FIONWRITE)
+        if (c->h_cu.b && c->h_cu.b->spliced) {  /* what the splice moved so far, and whether the server owes an ack */
+            int q = 0;
+            splice_count(c->cfd, &c->h_cu, &c->up);
+            c->fin_left = ioctl(c->ufd, FIONWRITE, &q) == 0 && q > 0;
+        }
+#endif
     }
     if (c->shut_u && c->shut_c) {
         conn_free(w, c, "ok", false, false);

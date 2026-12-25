@@ -14,7 +14,7 @@
 # - with Docker and the SDK image of packaging/openwrt/sdk.digests present (it is not pulled here): OpenWrt's usign
 #   verifies the signature of feedsign.py, and OpenWrt's apk verifies an index of a package it made, signed by
 #   feedsign.py, with the public key alone, and refuses it with another key; no secret key is given to the container.
-# Exit 77 without python3 or openssl.
+# Exit 77 without python3 or an openssl with `pkeyutl -rawin` (OpenSSL 3; eopenssl35 on OpenBSD).
 # proves: F-OPENWRT-FEED
 command -v python3 > /dev/null 2>&1 && command -v openssl > /dev/null 2>&1 || exit 77
 top=$(cd "$(dirname "$0")/../.." && pwd)
@@ -22,6 +22,17 @@ fs="python3 $top/packaging/feedsign.py"
 tmp=$(mktemp -d "${TITER_TEST_TMP:-/tmp}/titer-feedsign.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
 fail=0
+# the signer needs an openssl that knows `pkeyutl -rawin` (OpenSSL 3, not LibreSSL, the system's openssl on OpenBSD):
+# the system's, else eopenssl35 of the OpenBSD package, put first in PATH under the name openssl; none: skip
+mkdir -p "$tmp/ossl"
+for o in openssl eopenssl35; do
+    command -v "$o" > /dev/null 2>&1 || continue
+    "$o" pkeyutl -help 2>&1 | grep -q -- -rawin || continue
+    [ "$o" = openssl ] || ln -s "$(command -v "$o")" "$tmp/ossl/openssl"
+    found=$o; break
+done
+[ -n "${found:-}" ] || { echo "skip: no openssl with pkeyutl -rawin (OpenSSL 3; on OpenBSD the package eopenssl35)"; exit 77; }
+PATH=$tmp/ossl:$PATH
 ok() { echo "ok   $*"; }
 no() { echo "FAIL $*"; fail=1; }
 
@@ -46,10 +57,10 @@ PY
 # an .ipk as OpenWrt's SDK writes it: a gzip tar of debian-binary, control.tar.gz and data.tar.gz
 mkdir -p "$tmp/ipk/c" "$tmp/feed"
 printf 'Package: demo\nVersion: 1.0-r1\nArchitecture: x86_64\nDescription: demo\n' > "$tmp/ipk/c/control"
-(cd "$tmp/ipk/c" && tar -czf ../control.tar.gz ./control) && echo 2.0 > "$tmp/ipk/debian-binary" && tar -czf "$tmp/ipk/data.tar.gz" -T /dev/null \
+(cd "$tmp/ipk/c" && tar -czf ../control.tar.gz ./control) && echo 2.0 > "$tmp/ipk/debian-binary" && mkdir "$tmp/ipk/d" && (cd "$tmp/ipk/d" && tar -czf ../data.tar.gz .) \
     && (cd "$tmp/ipk" && tar -czf "$tmp/feed/demo_1.0-r1_x86_64.ipk" ./debian-binary ./data.tar.gz ./control.tar.gz)
 $fs ipk-index "$tmp/feed" > "$tmp/Packages"
-sum=$(sha256sum "$tmp/feed/demo_1.0-r1_x86_64.ipk" | cut -d' ' -f1)
+sum=$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$tmp/feed/demo_1.0-r1_x86_64.ipk")
 size=$(($(wc -c < "$tmp/feed/demo_1.0-r1_x86_64.ipk")))
 printf 'Package: demo\nVersion: 1.0-r1\nArchitecture: x86_64\nFilename: demo_1.0-r1_x86_64.ipk\nSize: %s\nSHA256sum: %s\nDescription: demo\n\n' "$size" "$sum" > "$tmp/want"
 cmp -s "$tmp/Packages" "$tmp/want" && ok "ipk-index: Filename, Size and SHA256sum before Description" || no "ipk-index: $(diff "$tmp/want" "$tmp/Packages")"

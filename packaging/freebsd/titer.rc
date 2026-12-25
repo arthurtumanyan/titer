@@ -89,8 +89,10 @@ titer_precmd()
 	# /var/run is emptied at boot (cleanvar): the directory of the admin socket and the pid files, made again here
 	# with its owner and mode set (also on one that exists)
 	install -d -o ${titer_as} -g ${titer_as} -m 750 ${rundir} || return 1
+	# the apply before the check: a configuration whose firewall is refused (a listener port of 1024 or above) has
+	# the firewall of an earlier apply taken back by the apply, which fails
+	titer_logged ${titer_bin} system apply --start -c ${titer_config} || return 1
 	titer_configtest log || return 1
-	titer_logged ${titer_bin} system apply -c ${titer_config} || return 1
 	titer_rootstart
 }
 

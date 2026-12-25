@@ -14,6 +14,18 @@ download reaches the server from the router's address (titer's own connection), 
 (titer_connections_accepted_total) grow, and none of it is rejected. `titer system undo` removes the guard with the
 table. Decided by what the client and the server observed, and by the guard's counters.
 
+On FreeBSD (as root, netlab's vnet jails): the router's own firewall is pf's main ruleset (`pass all`, a state for every
+flow it forwards), its states (pfctl -ss) take the place of connection tracking, the apply ends the states of the
+connections the anchor refuses (pfctl -k id), the anchor's rules count the rejected packets (pfctl -a titer -vsr), and
+the router's port forward is a `rdr pass` rule. UDP flows are made by datagrams (pf has no interface to create
+states): 2000 of them in place of 70000.
+
+On OpenBSD (as root, netlab's routing domains): as on FreeBSD, with the host's own pf as the router's firewall (its main
+ruleset passes with a state; one pf for every routing domain, the states of the router's domain read), the anchor of a
+test build, titer-test (gmake PF_ANCHOR_TEST=titer-test), the listeners on the addresses divert-to names, the
+interfaces under their pair(4) names, and the router's port forward a `pass in quick ... rdr-to` rule of the lab's own
+anchor, evaluated before titer's.
+
 usage: tests/integ/test_fw_bypass.py [path/to/titer]     (exit 77 = skipped)
 proves: F-SYSCHANGE-GUARD
 """
@@ -30,11 +42,19 @@ TITER = os.path.abspath(args[0] if args else os.path.join(ROOT, "titer"))
 if " firewall" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout:
     print("SKIP: titer without the feature firewall")
     sys.exit(77)
-work = tempfile.mkdtemp(prefix="titer-fwb-", dir=os.environ.get("TITER_TEST_TMP") or None)
+# FreeBSD: titer system apply as root trusts titer.conf and the directory of its accepted plans (beside the work
+# directory) only below directories that are root's and not writable by others, which /tmp is not: /var/run
+FB = netlab.FREEBSD
+BSD = not netlab.LINUX
+ANCHOR = netlab.openbsd_test_build(TITER)   # OpenBSD: a test build only (exit 77 otherwise); FreeBSD: titer
+C0 = netlab.IF["c0"]                        # the router's link to the client (OpenBSD: its pair(4) name)
+work = tempfile.mkdtemp(prefix="titer-fwb-", dir=os.environ.get("TITER_TEST_TMP") or ("/var/run" if BSD else None))
 sysroot = work + ".root"
-os.mkdir(sysroot)
-atexit.register(lambda: (subprocess.run(["umount", "-R", sysroot], capture_output=True),
-                         shutil.rmtree(sysroot, ignore_errors=True), shutil.rmtree(work, ignore_errors=True)))
+if not BSD:
+    os.mkdir(sysroot)
+atexit.register(lambda: (subprocess.run(["umount", "-R", sysroot], capture_output=True) if not BSD else None,
+                         shutil.rmtree(sysroot, ignore_errors=True), shutil.rmtree(work, ignore_errors=True),
+                         shutil.rmtree(work + "-system", ignore_errors=True) if BSD else None))
 passed = failed = 0
 
 
@@ -60,8 +80,13 @@ def wait_for(cond, bound, step=0.05):
 
 def ct_dump():
     """this namespace's connection tracking table through ctnetlink (no conntrack binary): a list of
-    (id, protocol, source, destination, destination port, source port) of each entry's original direction"""
+    (id, protocol, source, destination, destination port, source port, direction) of each entry's original direction
+    (direction: "orig"; FreeBSD: the states of pf, "in" for one made by a packet that came in on an interface, "out"
+    for one made by a packet that left, as pf prints them: two states for a flow the router forwards)"""
     import ipaddress, socket, struct
+    if BSD:
+        return [(e["id"], {"tcp": 6, "udp": 17}.get(e["proto"], e["proto"]), e["src"], e["dst"], e["dport"] or 0,
+                 e["sport"] or 0, e["dir"]) for e in netlab.pf_states()]
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)          # NETLINK_NETFILTER
     s.settimeout(5)
 
@@ -93,16 +118,35 @@ def ct_dump():
                 if k[0] in ip and 1 in pr:
                     got.append((cid, pr[1][0], str(ipaddress.ip_address(ip[k[0]])), str(ipaddress.ip_address(ip[k[1]])),
                                 struct.unpack(">H", pr[3])[0] if 3 in pr else 0,
-                                struct.unpack(">H", pr[2])[0] if 2 in pr else 0))
+                                struct.unpack(">H", pr[2])[0] if 2 in pr else 0, "orig"))
                 i += (ln + 3) & ~3
     s.close()
     return got
 
 
+BULK_DST = "10.2.0.3" if BSD else "10.2.0.2"     # the BSDs: an address the server's service does not listen on
+
+
 def ct_create_udp(n):
     """n connection tracking entries of forwarded UDP to 10.2.0.2:443 from 10.1.0.2 and 10.1.0.3 (ports from 1024),
-    made through ctnetlink (IPCTNL_MSG_CT_NEW) as the router's flows of many clients would; the number made"""
+    made through ctnetlink (IPCTNL_MSG_CT_NEW) as the router's flows of many clients would; the number made.
+    FreeBSD: n datagrams of the client to 10.2.0.3:443 from n ports, which pf's `pass all` makes states of (the server
+    has no service there: an ICMP port unreachable comes back, the states stay)"""
     import socket, struct
+    if BSD:
+        # OpenBSD: each datagram from a port of its own, the socket closed after it (the state is pf's): the file
+        # table is one for the whole system there (kern.maxfiles), too small for n sockets held at once
+        k = lab.start(lab.client, sys.executable, "-I", "-c", "import socket, sys, time\nss = []\nfor i in range(int(sys.argv[1])):\n"
+                      " s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                      " s.bind(('10.1.0.2', 20000 + i if sys.argv[3] == '1' else 0))\n"
+                      " s.sendto(b'x', (sys.argv[2], 443))\n s.close() if sys.argv[3] == '1' else ss.append(s)\n"
+                      "print('sent', flush=True)\ntime.sleep(60)",
+                      str(n), BULK_DST, "1" if netlab.OPENBSD else "0", stdout=subprocess.PIPE, text=True)
+        if k.stdout.readline().strip() != "sent":
+            return 0
+        wait_for(lambda: sum(1 for e in ct_dump() if e[1] == 17 and e[3] == BULK_DST and e[4] == 443 and
+                             e[6] == "in") >= n, 10)
+        return sum(1 for e in ct_dump() if e[1] == 17 and e[3] == BULK_DST and e[4] == 443 and e[6] == "in")
 
     def attr(t, data):
         return struct.pack("=HH", 4 + len(data), t) + data + b"\0" * (-len(data) % 4)
@@ -131,10 +175,32 @@ def ct_create_udp(n):
     return sum(1 for e in ct_dump() if e[1] == 17 and e[3] == "10.2.0.2" and e[4] == 443 and e[2].startswith("10.1.0."))
 
 
+def guard_counts(rdr=False):
+    """FreeBSD and OpenBSD: the packets each block rule of the anchor titer counted (pfctl -a titer -vsr): {(direction, protocol):
+    packets} added up over the rules of a direction and a protocol (pf has a rule for each port of a list); rdr: the
+    UDP redirect rules too, as ("rdr", "udp") (pf redirects a datagram to the quic port before the rules that block)"""
+    out, rule, got = netlab.sh("pfctl", "-a", ANCHOR, "-vsr").stdout, None, {}
+    for line in out.splitlines():
+        m = re.match(r"^block return (in|out) quick .*? proto (tcp|udp) ", line)
+        r = rdr and re.match(r"^pass in quick .*? proto (udp) .* (rdr|divert)-to ", line)    # OpenBSD: divert-to
+        if m:
+            rule = (m.group(1), m.group(2))
+        elif r:
+            rule = ("rdr", "udp")
+        elif rule and (n := re.search(r"Packets: (\d+)", line)):
+            got[rule] = got.get(rule, 0) + int(n.group(1))
+            rule = None
+        elif not line.startswith(" "):
+            rule = None
+    return got
+
+
 # a router's own firewall that tracks connections (as every router that masquerades does): the downloads below are
 # known to connection tracking before the table inet titer exists
-lab = netlab.Lab("table inet lab {\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n"
+lab = netlab.Lab("" if BSD else "table inet lab {\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n"
                  "    ct state invalid drop\n  }\n}\n")
+if BSD:                       # the router's own firewall: pf's main ruleset, a state for every flow it passes
+    netlab.bsd_router_pf(lab)
 
 # ---- the server: a download that never ends (it writes as long as it may), a short answer, a UDP echo ----------
 SERVER = r'''
@@ -301,18 +367,23 @@ os.mkdir(os.path.join(work, "state"), 0o755)
 shutil.copy(TITER, os.path.join(work, "titer"))
 conf = os.path.join(work, "titer.conf")
 with open(conf, "w") as fh:
-    fh.write("listen 0.0.0.0:8443 transparent name=lan\nlisten [::]:9443 tproxy name=lan6\n"
-             "listen 0.0.0.0:4433 quic name=quic\n"
-             "listen [::]:4433 quic name=quic6\n"
+    # OpenBSD: the listeners on the addresses divert-to names (netlab)
+    fh.write(netlab.divert_listeners("listen 0.0.0.0:299 transparent name=lan\nlisten [::]:298 tproxy name=lan6\n"
+                                     "listen 0.0.0.0:299 quic name=quic\n"
+                                     "listen [::]:299 quic name=quic6\n", quic=True) +
              "admin 127.0.0.1:9681\nadmin_users none\n"
-             "firewall yes\nfirewall_interfaces c0\nfirewall_ports 80 443\nfirewall_quic_ports 443\n"
+             f"firewall yes\nfirewall_interfaces {C0}\nfirewall_ports 80 443\nfirewall_quic_ports 443\n"
              "user root\ndefault allow\n")
 os.chmod(conf, 0o644)
 env = dict(os.environ, TITER_JOURNAL=os.path.join(work, "state", "changes.json"))
 
 
 def system(*verb):
-    """titer system VERB... as root, chrooted into a tmpfs whose directories down to the work directory are root's"""
+    """titer system VERB... as root, chrooted into a tmpfs whose directories down to the work directory are root's
+    (FreeBSD: in the router jail, where the test runs as root)"""
+    if BSD:
+        return subprocess.run([os.path.join(work, "titer"), "system"] + list(verb), env=env, capture_output=True,
+                              text=True, timeout=60)
     return subprocess.run(["unshare", "--mount", "--propagation", "private", "sh", "-c",
                            'sh "$1/tests/sysroot.sh" "$2" "$3" && shift 3 && exec chroot "$R" "$@"', "sh",
                            ROOT, sysroot, work, os.path.join(work, "titer"), "system"] + list(verb),
@@ -331,7 +402,8 @@ quiet = lab.start(lab.client, sys.executable, "-I", "-c", QUIET, "10.2.0.2", slo
 check("a silent forwarded connection is open", quiet.stdout.readline().strip() == "waiting")
 # a connection the other way, from the server's network (s0, not one of firewall_interfaces) to port 80 of a host on
 # the client's side: the guard is not for it, it stays tracked
-HOLD = ("import socket, sys, time\nif sys.argv[1] == 'listen':\n s = socket.socket(); s.bind(('10.1.0.2', 80)); s.listen(1)\n"
+HOLD = ("import socket, sys, time\nif sys.argv[1] == 'listen':\n s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        " s.bind(('10.1.0.2', 80)); s.listen(1)\n"
         " print('ready', flush=True); c, _ = s.accept(); time.sleep(60)\nelse:\n"
         " c = socket.create_connection(('10.1.0.2', 80)); print('open', flush=True); time.sleep(60)\n")
 hold_l = lab.start(lab.client, sys.executable, "-I", "-c", HOLD, "listen", stdout=subprocess.PIPE, text=True)
@@ -352,18 +424,27 @@ check("the router listens on TCP port 80 (both families) and UDP port 443 of eve
       wild.stdout.readline().strip() == "ready")
 # a client behind another router: its address (10.9.0.2) is in no subnet of the router's interfaces, the router
 # reaches it through c0 (a route), and the guard rejects its connections (they arrive on c0)
-lab.client.run("ip", "addr", "add", "10.9.0.2/32", "dev", "lo")
-netlab.sh("ip", "route", "add", "10.9.0.0/24", "via", "10.1.0.2", "dev", "c0")
+if FB:
+    netlab.local_addr(lab.client, "10.9.0.2")
+    netlab.sh("route", "-q", "add", "-net", "10.9.0.0/24", "10.1.0.2")
+elif BSD:                                     # OpenBSD: the router's routing domain
+    netlab.local_addr(lab.client, "10.9.0.2")
+    netlab.sh("route", "-T", str(netlab.router_rdomain()), "-qn", "add", "-net", "10.9.0.0/24", "10.1.0.2")
+else:
+    lab.client.run("ip", "addr", "add", "10.9.0.2/32", "dev", "lo")
+    netlab.sh("ip", "route", "add", "10.9.0.0/24", "via", "10.1.0.2", "dev", "c0")
 routed = lab.start(lab.client, sys.executable, "-I", "-c", STREAM, "10.2.0.2", "80", "10.9.0.2", stdout=subprocess.PIPE,
                    text=True)
 check("a download of a client behind another router (10.9.0.2) flows", routed.stdout.readline().strip() == "flowing")
 # more entries of forwarded flows than one batch of the apply's deletion held before (65536)
-BULK = 70000
+BULK = 2000 if BSD else 70000
 check(f"{BULK} entries of forwarded UDP to port 443 made in connection tracking", ct_create_udp(BULK) == BULK)
 before_ct = ct_dump()
-fwd_ids = {e[0] for e in before_ct if e[1] == 6 and e[2] in ("10.1.0.2", "fd01::2", "10.9.0.2") and e[4] == 80}
-keep_ids = {e[0] for e in before_ct if (e[1] == 17 and e[4] == 9999) or (e[1] == 6 and e[2] in ("10.2.0.1", "10.2.0.2")
-                                                                           and e[4] == 80)}
+fwd_ids = {e[0] for e in before_ct if e[1] == 6 and e[2] in ("10.1.0.2", "fd01::2", "10.9.0.2") and e[4] == 80 and
+           e[6] != "out"}
+keep_ids = {e[0] for e in before_ct if ((e[1] == 17 and e[4] == 9999) or (e[1] == 6 and e[2] in ("10.2.0.1", "10.2.0.2")
+                                                                            and e[4] == 80)) and
+            (e[6] != "out" or e[2] == "10.2.0.1")}      # FreeBSD: the state of the packet that came in, and the router's own
 check("connection tracking knows both forwarded downloads, the routed client's, the silent connection, the UDP flow, "
       "the router's own download and the connection from the server's side",
       len(fwd_ids) == 4 and len(keep_ids) == 3, [e for e in before_ct if e[1] == 6])
@@ -373,7 +454,8 @@ check("titer system apply loads the firewall", r.returncode == 0, r.stdout + r.s
 # right after the apply, before any later packet: the forwarded downloads' entries deleted (a flowtable would have
 # kept switching them past the forward chain), the other two kept (fwguard-3)
 after_ct = {e[0] for e in ct_dump()}
-bulk_left = sum(1 for e in ct_dump() if e[1] == 17 and e[3] == "10.2.0.2" and e[4] == 443 and e[2].startswith("10.1.0."))
+bulk_left = sum(1 for e in ct_dump() if e[1] == 17 and e[3] == BULK_DST and e[4] == 443 and e[2].startswith("10.1.0.") and
+                e[6] != "out")
 check("the apply takes the four forwarded connections out of connection tracking, the routed client's too (their "
       "entries are gone)", not fwd_ids & after_ct, (fwd_ids & after_ct, r.stdout))
 check(f"... and all {BULK} UDP entries, more than one batch, and names them all ({BULK + 4})",
@@ -385,12 +467,18 @@ check("... the forwarded UDP flow to another port, the router's own download and
 # the server's side first, while both clients still exist (a client killed later would reset it too)
 wait_for(lambda: len(re.findall(r"^stream \S+ ended", server_log(), re.M)) >= 3, 3)
 ends = re.findall(r"^stream (\S+) ended (\S+)$", server_log(), re.M)
+# FreeBSD reports a write after a reset as a broken pipe (the send side is shut by the reset: EPIPE before ECONNRESET)
+ends = [(a, "ConnectionResetError" if BSD and n == "BrokenPipeError" else n) for a, n in ends]
 check("the server's side of the downloads that bypassed titer gets a reset once the firewall is loaded (the guard "
       "answers its replies)", sorted(ends) == [("10.1.0.2", "ConnectionResetError"), ("10.9.0.2", "ConnectionResetError"),
                        ("fd01::2", "ConnectionResetError")],
       ends)
 for addr, p in streams.items():
     out = wait_for(lambda: p.poll() is not None, 3) and p.stdout.read().strip()
+    # on the BSDs the reset that arrives while the client speaks (its keepalive after 0.2 s of silence) shuts its send side:
+    # the send fails with EPIPE before a recv sees ECONNRESET, as for the server's side above
+    if BSD and out == "error BrokenPipeError":
+        out = "reset"
     check(f"... and the client's side of the download from {addr} at its next packet",
           out == "reset", repr(out) if out else "still open 3 s after the apply")
     if p.poll() is None:
@@ -406,24 +494,34 @@ open(slog + ".go", "w").close()
 out = wait_for(lambda: quiet.poll() is not None, 5) and quiet.stdout.read().strip()
 wait_for(lambda: "quiet " in server_log(), 3)
 check("a forwarded connection tracked anew from the server's side is rejected: the client gets nothing, the server "
-      "a reset", out == "nothing" and "quiet 10.1.0.2 ended ConnectionResetError" in server_log(), (out, server_log()))
+      "a reset", out == "nothing" and re.search(r"quiet 10\.1\.0\.2 ended (ConnectionResetError%s)" % ("|BrokenPipeError" if BSD else ""),
+                                              server_log()) is not None, (out, server_log()))
 check("the router's own download still flows (not forwarded: the guard and the apply leave it alone)",
       own.poll() is None)
 own.kill()
 routed.kill()
-rules = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
-counted = [int(n) for n in re.findall(r"counter packets (\d+)", rules)]
-# the clients' next packets, tracked anew, meet the redirect to titer's closed port (a reset of the router's own);
-# the servers' packets and the UDP datagrams meet the guard
-srv_rej = re.search(r'oifname "c0" tcp sport \{ 80, 443 \} counter packets (\d+)', rules)
-udp_rej = re.search(r'iifname "c0" udp dport 443 counter packets (\d+)', rules)
-check("the guard's counters show the rejected packets (the servers' side of both downloads, both datagrams)",
-      len(counted) == 4 and srv_rej and int(srv_rej.group(1)) >= 2 and udp_rej and int(udp_rej.group(1)) >= 2, rules)
+if BSD:
+    counted = guard_counts()
+    # the servers' replies meet the rules for packets out (a reset); the two datagrams meet the anchor's UDP redirect
+    # to the quic listeners, which are not running: an ICMP port unreachable
+    c2 = guard_counts(rdr=True)
+    check("the guard's counters show the rejected packets (the servers' side of both downloads, both datagrams)",
+          len(counted) == 4 and counted[("out", "tcp")] >= 2 and c2[("rdr", "udp")] >= 2, c2)
+else:
+    rules = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
+    counted = [int(n) for n in re.findall(r"counter packets (\d+)", rules)]
+    # the clients' next packets, tracked anew, meet the redirect to titer's closed port (a reset of the router's own);
+    # the servers' packets and the UDP datagrams meet the guard
+    srv_rej = re.search(r'oifname "c0" tcp sport \{ 80, 443 \} counter packets (\d+)', rules)
+    udp_rej = re.search(r'iifname "c0" udp dport 443 counter packets (\d+)', rules)
+    check("the guard's counters show the rejected packets (the servers' side of both downloads, both datagrams)",
+          len(counted) == 4 and srv_rej and int(srv_rej.group(1)) >= 2 and udp_rej and int(udp_rej.group(1)) >= 2, rules)
 
 # ---- titer starts: a new download goes through it ---------------------------------------------------------------
 err = open(os.path.join(work, "titer.err"), "w")
 lab.start(None, TITER, "-c", conf, stdout=err, stderr=err)
-check("titer is up", wait_for(lambda: netlab.sh("ss", "-ltn", check=False).stdout.count(":8443 ") >= 1, 10))
+check("titer is up", wait_for(lambda: netlab.listening(None, 299) if BSD else
+                              netlab.sh("ss", "-ltn", check=False).stdout.count(":299 ") >= 1, 10))
 
 
 def accepted():
@@ -443,9 +541,13 @@ for addr, seen in (("10.2.0.2", "10.2.0.1"), ("fd02::2", "fd02::1")):
 after = wait_for(lambda: (accepted() or 0) >= (before or 0) + 2, 5, 0.5) and accepted()
 check("titer's counters grow by the two connections", before is not None and after and after >= before + 2,
       (before, after))
-rules2 = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
-check("the guard rejected none of them (nothing redirected is forwarded)",
-      sum(int(n) for n in re.findall(r"counter packets (\d+)", rules2)) == sum(counted), rules2)
+if BSD:
+    rules2 = guard_counts()
+    check("the guard rejected none of them (nothing redirected is forwarded)", rules2 == counted, (rules2, counted))
+else:
+    rules2 = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
+    check("the guard rejected none of them (nothing redirected is forwarded)",
+          sum(int(n) for n in re.findall(r"counter packets (\d+)", rules2)) == sum(counted), rules2)
 
 # ---- a second apply that widens the guard (port 8080) takes the connections it now covers out of tracking ----------
 p8080 = lab.start(lab.client, sys.executable, "-I", "-c", STREAM, "10.2.0.2", "8080", stdout=subprocess.PIPE, text=True)
@@ -453,11 +555,13 @@ check("a forwarded download to port 8080 (not redirected yet) flows", p8080.stdo
 # an IPv6 download through titer's tproxy listener: its entry has forwarded-looking addresses, but titer's socket
 v6 = lab.start(lab.client, sys.executable, "-I", "-c", STREAM, "fd02::2", stdout=subprocess.PIPE, text=True)
 check("an IPv6 download through titer (TPROXY) flows", v6.stdout.readline().strip() == "flowing")
-v6port = re.search(r"\]:(\d+)\s+\[fd02::2\]:80", lab.client.run("ss", "-tnH", check=False).stdout)
+v6port = re.search(r"\[fd01::2\]:(\d+)\s+\[fd02::2\]:80", lab.client.run("sockstat", "-6", "-c", "-P", "tcp").stdout) if FB else \
+    re.search(r"^tcp6 .* fd01::2\.(\d+) +fd02::2\.80 +ESTABLISHED", lab.client.run("netstat", "-an", "-f", "inet6", "-p", "tcp").stdout, re.M) \
+    if BSD else re.search(r"\]:(\d+)\s+\[fd02::2\]:80", lab.client.run("ss", "-tnH", check=False).stdout)
 ct2 = ct_dump()
-id8080 = {e[0] for e in ct2 if e[1] == 6 and e[2] == "10.1.0.2" and e[4] == 8080}
-idv6 = {e[0] for e in ct2 if e[1] == 6 and e[2] == "fd01::2" and e[3] == "fd02::2" and e[4] == 80 and v6port and
-        e[5] == int(v6port.group(1))}
+id8080 = {e[0] for e in ct2 if e[1] == 6 and e[2] == "10.1.0.2" and e[4] == 8080 and e[6] != "out"}
+idv6 = {e[0] for e in ct2 if e[1] == 6 and e[2] == "fd01::2" and e[3] == "fd02::2" and e[4] == 80 and e[6] != "out" and
+        v6port and e[5] == int(v6port.group(1))}
 with open(conf) as fh:
     text = fh.read()
 with open(conf, "w") as fh:
@@ -471,31 +575,57 @@ check("... and keeps the entry of titer's TPROXY connection (titer has its socke
       len(idv6) == 1 and idv6 <= after2 and v6.poll() is None, (idv6, v6.poll()))
 p8080.kill()
 v6.kill()
-rules_w = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
-counted = [int(n) for n in re.findall(r"counter packets (\d+)", rules_w)]    # the counters of the new ruleset
+p8080.wait()
+v6.wait()
+if BSD:
+    # the counters of the new ruleset, once the last packet of the download to port 8080 (the reset of its client's
+    # end, refused by the widened guard) is counted: two reads 0.1 s apart that agree, within 3 s
+    last = [guard_counts()]
+
+    def settled():
+        now = guard_counts()
+        same, last[0] = now == last[0], now
+        return same
+    wait_for(settled, 3, 0.1)
+    counted = last[0]
+else:
+    rules_w = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
+    counted = [int(n) for n in re.findall(r"counter packets (\d+)", rules_w)]    # the counters of the new ruleset
 
 # ---- a port forward of the router's own firewall (DNAT in another table) is left alone (fwguard-1) --------------
 # the client connects to the router's address, port 8080; the router's table sends it on to the server's port 80:
 # titer does not redirect it (its destination is local), the connection is forwarded with port 80 and carries the
 # DNAT bit, so the guard must not touch it (a guard written `ct status != dnat` compares the whole status word and
 # resets it)
-subprocess.run(["nft", "-f", "-"], check=True, text=True, input="table inet portfwd {\n  chain prerouting {\n    type nat hook prerouting priority dstnat;\n"
-                "    iifname \"c0\" meta nfproto ipv4 tcp dport 8080 dnat ip to 10.2.0.2:80\n"
-                "    iifname \"c0\" meta nfproto ipv6 tcp dport 8080 dnat ip6 to [fd02::2]:80\n  }\n}\n")
+if FB:         # the router's pf.conf: a port forward written `rdr pass` (pf filters it no more, the anchor included)
+    netlab.sh("pfctl", "-q", "-f", "-", input="rdr pass on c0 inet proto tcp to 10.1.0.1 port 8080 -> 10.2.0.2 port 80\n"
+              "rdr pass on c0 inet6 proto tcp to fd01::1 port 8080 -> fd02::2 port 80\nanchor \"titer\"\npass all\n")
+elif BSD:      # OpenBSD: the same in the lab's anchor, evaluated before titer's (pf's rdr pass is FreeBSD's)
+    netlab.pf_anchor(f"pass in quick on {C0} inet proto tcp to 10.1.0.1 port 8080 rdr-to 10.2.0.2 port 80\n"
+                     f"pass in quick on {C0} inet6 proto tcp to fd01::1 port 8080 rdr-to fd02::2 port 80\n")
+else:
+    subprocess.run(["nft", "-f", "-"], check=True, text=True, input="table inet portfwd {\n  chain prerouting {\n    type nat hook prerouting priority dstnat;\n"
+                   "    iifname \"c0\" meta nfproto ipv4 tcp dport 8080 dnat ip to 10.2.0.2:80\n"
+                   "    iifname \"c0\" meta nfproto ipv6 tcp dport 8080 dnat ip6 to [fd02::2]:80\n  }\n}\n")
 for addr, peer in (("10.1.0.1", "10.1.0.2"), ("fd01::1", "fd01::2")):
     out = lab.client.run(sys.executable, "-I", "-c", GET.replace("80), timeout", "8080), timeout"), addr,
                          check=False)
     check(f"a port forward {addr}:8080 -> port 80 of the server completes through the guard (the server sees the "
           f"client {peer})", out.stdout.strip() == "hello" and f"get {peer}\n" in server_log(),
           (out.stdout, out.stderr, server_log()))
-rules3 = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
-check("... and the guard's counters did not move", sum(int(n) for n in re.findall(r"counter packets (\d+)", rules3))
-      == sum(counted), rules3)
+if BSD:
+    rules3 = guard_counts()
+    check("... and the guard's counters did not move", rules3 == counted, (rules3, counted))
+else:
+    rules3 = subprocess.run(["nft", "list", "chain", "inet", "titer", "forward"], capture_output=True, text=True).stdout
+    check("... and the guard's counters did not move", sum(int(n) for n in re.findall(r"counter packets (\d+)", rules3))
+          == sum(counted), rules3)
 
 # ---- undo: the guard goes with the table ------------------------------------------------------------------------
 r = system("undo", "-c", conf)
-check("titer system undo removes the table inet titer, its forward chain with it",
-      r.returncode == 0 and subprocess.run(["nft", "list", "table", "inet", "titer"], capture_output=True).returncode != 0,
+check("titer system undo removes the table inet titer, its forward chain with it (FreeBSD: empties the anchor titer)",
+      r.returncode == 0 and (not netlab.sh("pfctl", "-a", ANCHOR, "-sr").stdout.strip() if BSD else
+                             subprocess.run(["nft", "list", "table", "inet", "titer"], capture_output=True).returncode != 0),
       r.stdout + r.stderr)
 
 print(f"test_fw_bypass: {passed} passed, {failed} failed")

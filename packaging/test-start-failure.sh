@@ -104,8 +104,8 @@ same() {
 loaded() { nft list table inet titer > /dev/null 2>&1; }
 
 {
-    echo "listen 0.0.0.0:9443 tproxy name=lan"
-    echo "listen [::]:9445 tproxy name=lan6"
+    echo "listen 0.0.0.0:299 tproxy name=lan"
+    echo "listen [::]:298 tproxy name=lan6"
     echo "firewall yes"
     echo "firewall_interfaces any"
     echo "default allow"

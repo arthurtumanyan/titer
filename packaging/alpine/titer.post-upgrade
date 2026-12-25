@@ -1,6 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 Arthur Tumanyan
+# a firewall of an earlier release that sends connections to a listener port of 1024 or above (a warning in
+# 1.0.0-63, refused since): titer system undo --low-port goes over every configuration root's journal records and,
+# under the journal's lock, takes back those whose loaded rules send to such a port that no running titer holds, since
+# any local user could bind it; decided on root-owned facts (the loaded rules, the kernel's sockets, the executables
+# of the processes that hold them), never on names or paths. Exit 0 taken back, 3 nothing to do. A running titer
+# keeps its firewall until its next start, whose apply takes it back
+titer_lowport() {
+    rc=0
+    /usr/sbin/titer system undo --low-port || rc=$?
+    [ "$rc" = 0 ] || [ "$rc" = 3 ] ||
+        echo "titer: titer system undo --low-port failed; titer system status lists the firewall loaded" >&2
+}
+titer_lowport
 # a running titer starts the new binary and hands its listening sockets over (SIGUSR2): no
 # connection is dropped, no restart (docs/INSTALL.md "Upgrades")
 if [ -e /run/openrc/softlevel ] && rc-service --exists titer && rc-service titer status > /dev/null 2>&1; then

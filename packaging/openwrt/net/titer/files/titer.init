@@ -132,7 +132,9 @@ start_service() {
 	config_get conf main conf /etc/titer/titer.conf
 	config_get term_timeout main term_timeout 30
 	dirs || return 1
-	check "$conf" || return 1
+	# a check that fails takes back the firewall of an earlier apply, as a failed start does: a configuration refused
+	# for a listener port of 1024 or above must not leave its redirect behind for any local user
+	check "$conf" || { undo_changes "$conf" > /dev/null; return 1; }
 	# the firewall, policy routing and forwarding of the directives firewall and forwarding (titer(8) "SYSTEM
 	# CHANGES"), recorded in /var/lib/titer-system/changes.json; taken back by stop_service. The redirect option of this
 	# file owns the same table: one of the two
@@ -142,7 +144,7 @@ start_service() {
 		return 1
 	fi
 	journal_dirs || return 1
-	"$PROG" system apply -c "$conf" || return 1
+	"$PROG" system apply --start -c "$conf" || return 1
 	redirect_up "$conf" || return 1
 
 	procd_open_instance main

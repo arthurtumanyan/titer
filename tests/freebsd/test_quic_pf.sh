@@ -4,15 +4,15 @@
 # FreeBSD, as root: a quic listener behind pf (firewall yes). titer system apply loads the anchor titer with the UDP
 # redirect (rdr-to the quic listener); titer reads each new flow's original destination from pf's state
 # (DIOCNATLOOK) and relays it from a socket of the flow's own, connected to the client, whose replies pf gives the
-# original destination as their source. tests/freebsd/test_quic_pf.sh [TITER [PORT]]: the listener's port, 4433 by
-# default; one below 1024 keeps root's listener socket, and the replies leave through it (IP_SENDSRCADDR)
+# original destination as their source. tests/freebsd/test_quic_pf.sh [TITER [PORT]]: the listener's port, 299 by
+# default (firewall yes refuses a port of 1024 or above); a port below 1024 keeps root's listener socket, and the replies leave through it (IP_SENDSRCADDR)
 # vnet jails c (client 10.99.1.2), r (the router: its own pf, forwarding and titer) and s (a UDP echo on
 # 10.99.2.2:443, which writes the sender of each datagram); the host's pf, forwarding and journal are never touched.
 # The datagrams of the first phases are no QUIC: such a flow is a udp flow of the listener, decided by the rules as a
 # QUIC one is; the last phase is HTTP/3 (aioquic) with TITER_AIOQUIC_PYTHON.
 set -u
 T=${1:-./titer}; case $T in /*) ;; *) T=$PWD/$T;; esac
-P=${2:-4433}
+P=${2:-299}
 D=/var/run/titer-quicpf; rm -rf $D; mkdir -p $D; chmod 755 $D
 E0= E1=
 kldstat -q -m ipfw && IPFW=kept || IPFW=loaded     # the test unloads only what it loaded

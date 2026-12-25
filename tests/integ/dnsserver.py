@@ -17,12 +17,23 @@ JSON line (proto, source address and port, ID, name, type) before it is answered
                   canary that resolves, chapter 9)
   anything else   A ADDR (10.2.0.2 for an IPv6 ADDR; AAAA fd02::2), TTL 300
 
-usage: dnsserver.py ADDR LOGFILE [--silent]    (--silent: logs, answers nothing)
+usage: dnsserver.py ADDR LOGFILE [--silent] [--hosts FILE]    (--silent: logs, answers nothing)
+
+--hosts FILE: a name of that hosts file gets its IPv4 addresses from it and no AAAA record (an empty answer), as a
+resolver ends a lookup with what the hosts file has (glibc's "hosts: files dns"); OpenBSD's resolver takes each
+address family from the first source that has it, and would take the AAAA of this server for such a name
 """
 import json, selectors, socket, struct, sys, threading, time
 
 addr, logf = sys.argv[1], sys.argv[2]
 silent = "--silent" in sys.argv[3:]
+HOSTS = {}
+if "--hosts" in sys.argv[3:]:
+    for line in open(sys.argv[sys.argv.index("--hosts") + 1]):
+        w = line.split("#")[0].split()
+        if len(w) >= 2 and ":" not in w[0]:
+            for n in w[1:]:
+                HOSTS.setdefault(n.lower(), []).append(socket.inet_aton(w[0]))
 log = open(logf, "a", buffering=1)
 
 
@@ -70,6 +81,8 @@ def answer(m, proto, src):
         return [reply(m, qend, [(1, b"\x0a\x02\x00\x66")], rid=struct.unpack(">H", m[:2])[0] ^ 0x5555),
                 reply(bytes(other), qend, [(1, b"\x0a\x02\x00\x67")]),
                 reply(m, qend, [(1, b"\x0a\x02\x00\x4d")])]
+    if lname in HOSTS:
+        return [reply(m, qend, [(1, a) for a in HOSTS[lname]] if qtype == 1 else [])]
     if lname == "use-application-dns.net":
         a4 = socket.inet_aton("192.0.2.53")
     ans = [(1, a4)] if qtype == 1 else [(28, a6)] if qtype == 28 else []

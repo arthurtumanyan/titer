@@ -38,7 +38,7 @@ A restart (`systemctl restart titer`) is none of these: it closes the listeners 
 
 On the titer machine, as root: an HTTP proxy with the control socket, the pid file, and the two bounds of an upgrade:
 
-```sh lab router
+```sh lab router os=linux
 mkdir -p /etc/titer /run/titer /var/log/titer
 cat > /etc/titer/titer.conf <<'EOF'
 listen 192.168.1.1:3910 proxy name=lan
@@ -56,6 +56,50 @@ systemctl restart titer
 ```
 ```
 titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) from 1 file(s)
+```
+
+On OpenBSD the same, in /var/run, and started by rcctl(8): the rc.d script runs titer under titer-supervise, through which the upgrade is made (titer.conf(5) upgrade):
+
+```sh lab router os=openbsd
+mkdir -p /etc/titer /var/run/titer /var/log/titer
+cat > /etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /var/run/titer/titer.pid
+admin_socket /var/run/titer/titer.sock
+# a new binary gets 2 minutes to start; an old process stays at most 30 minutes for its connections
+upgrade_timeout 2m
+drain_timeout 30m
+EOF
+echo '* -> allow' > /etc/titer/rules.conf
+titer -t -c /etc/titer/titer.conf | grep valid
+rcctl restart titer
+```
+```
+titer: configuration /etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) from 1 file(s)
+```
+
+On FreeBSD the same, in /var/run and the package's directory /usr/local/etc/titer, and started by service(8): the rc.d script runs titer under titer-supervise, through which the upgrade is made (titer.conf(5) upgrade):
+
+```sh lab router os=freebsd
+mkdir -p /usr/local/etc/titer /var/run/titer /var/log/titer
+cat > /usr/local/etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /var/run/titer/titer.pid
+admin_socket /var/run/titer/titer.sock
+# a new binary gets 2 minutes to start; an old process stays at most 30 minutes for its connections
+upgrade_timeout 2m
+drain_timeout 30m
+EOF
+echo '* -> allow' > /usr/local/etc/titer/rules.conf
+titer -t -c /usr/local/etc/titer/titer.conf | grep valid
+service titer restart
+```
+```
+titer: configuration /usr/local/etc/titer/titer.conf is valid: 1 listener(s), 1 rule(s) from 1 file(s)
 ```
 
 | Value | Meaning | Here |
@@ -82,7 +126,7 @@ The workers then share one socket from systemd (instead of one `SO_REUSEPORT` so
 
 ### Updating the package by hand
 
-Each system takes a new release with its own package manager; a package upgrade on Linux hands the running titer the new binary without dropping connections (the section above); on FreeBSD `pkg upgrade` does the same: the package's post-install script runs `service titer upgrade` for each titer of the rc(8) script that runs, which waits up to 30 s for the new titer to write its pid file and says whether it took over (`titer: the new titer (pid N) serves`; otherwise the titer before goes on and `service titer restart` starts the new binary). The package has no file in `/usr/local/etc/titer`, which titer's user owns: its examples are in `/usr/local/share/examples/titer` and its samples and the blocklists' sources in `/usr/local/share/titer`, so no upgrade writes or removes anything there as root; the first upgrade from a package of the former layout holds the directory as root's while pkg(8) removes that package's files from it, and is refused when `examples` or `blocklists` there is not a directory of root's own. The steps of titer's user in the rc(8) script and the package scripts run through `titer system run-as`, away from the administrator's terminal and environment (docs/INSTALL.md, FreeBSD). On OpenBSD `pkg_add -u` does the same: the last line of the package's packing list runs `/etc/rc.d/titer upgrade` (an action of the script, not of rcctl(8)) for each rc.d script of titer, with the same 30 s wait and the same messages (`rcctl restart titer` starts the new binary when it did not take over); after a package made before 18 December 2026, `titerctl upgrade` does it by hand. Both go through titer-supervise, which starts the new binary there, since titer under pledge(2) or in capability mode starts no program. The configuration in /etc/titer is kept by every package manager (changed files are not replaced), and a copy made first serves for the undo:
+Each system takes a new release with its own package manager; a package upgrade on Linux hands the running titer the new binary without dropping connections (the section above); on FreeBSD `pkg upgrade` does the same: the package's post-install script runs `service titer upgrade` for each titer of the rc(8) script that runs, which waits up to 30 s for the new titer to write its pid file and says whether it took over (`titer: the new titer (pid N) serves`; otherwise the titer before goes on and `service titer restart` starts the new binary). The package has no file in `/usr/local/etc/titer`, which titer's user owns: its examples are in `/usr/local/share/examples/titer` and its samples and the blocklists' sources in `/usr/local/share/titer`, so no upgrade writes or removes anything there as root; the first upgrade from a package of the former layout holds the directory as root's while pkg(8) removes that package's files from it, and is refused when `examples` or `blocklists` there is a link, or a directory other than root's own while that package has files below it. The steps of titer's user in the rc(8) script and the package scripts run through `titer system run-as`, away from the administrator's terminal and environment (docs/INSTALL.md, FreeBSD). On OpenBSD `pkg_add -u` does the same: the last line of the package's packing list runs `/etc/rc.d/titer upgrade` (an action of the script, not of rcctl(8)) for each rc.d script of titer, with the same 30 s wait and the same messages (`rcctl restart titer` starts the new binary when it did not take over); after a package made before 18 December 2026, `titerctl upgrade` does it by hand. On FreeBSD `pkg upgrade` of titer-monitoring keeps Prometheus and Grafana as they were, as Linux's try-restart: a running service runs again with the new files (its daemon(8) starts the program again, or cron(8) where the package before stopped it), a stopped one stays stopped (docs/INSTALL.md, titer-monitoring on FreeBSD). Both go through titer-supervise, which starts the new binary there, since titer under pledge(2) or in capability mode starts no program. The configuration in /etc/titer is kept by every package manager (changed files are not replaced), and a copy made first serves for the undo:
 
 ```sh
 tar czf /var/backups/titer-etc-$(date +%Y%m%d-%H%M%S).tgz -C / etc/titer
@@ -116,7 +160,7 @@ Clients notice nothing: a new connection is accepted by the old or the new proce
 
 **A binary upgrade with a transfer under way.** From a client, a large download (32 MB, at most 8 MB/s) in the background:
 
-```sh lab client
+```sh lab client os=linux
 rm -f /tmp/big.out
 ( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
     -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
@@ -127,15 +171,62 @@ ss -Htn state established dst 192.168.1.1:3910 | wc -l
 1
 ```
 
+On OpenBSD and FreeBSD, netstat(1) in place of ss(8), and wc(1) pads its count to eight places:
+
+```sh lab client os=openbsd,freebsd
+rm -f /tmp/big.out
+( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
+    -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
+for i in $(seq 50); do netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | grep -q . && break; sleep 0.1; done
+netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | wc -l
+```
+```
+       1
+```
+
 On the titer machine, meanwhile, the upgrade (the same binary here; a package puts the new one in place first): the pid file names the new process once it serves, and the old one drains:
 
-```sh lab router
+```sh lab router os=linux
 old=$(cat /run/titer/titer.pid); echo "$old" > /run/titer/old.pid
 titerctl upgrade
 for i in $(seq 100); do [ "$(cat /run/titer/titer.pid)" != "$old" ] && break; sleep 0.05; done
 [ "$(cat /run/titer/titer.pid)" != "$old" ] && echo "new process"
 kill -0 "$old" && echo "the old one drains"
 journalctl -u titer | grep -o 'upgrade: the new titer (pid [0-9]*) serves; this one hands over and drains' | sed 's/pid [0-9]*/pid N/'
+```
+```
+upgrade started; the log has the outcome
+new process
+the old one drains
+upgrade: the new titer (pid N) serves; this one hands over and drains
+```
+
+On OpenBSD the upgrade is made through titer-supervise, the daemon of the rc.d script (`/etc/rc.d/titer upgrade` asks the same of it), and titer's messages are in syslog:
+
+```sh lab router os=openbsd
+old=$(cat /var/run/titer/titer.pid); echo "$old" > /var/run/titer/old.pid
+titerctl upgrade
+for i in $(seq 100); do [ "$(cat /var/run/titer/titer.pid)" != "$old" ] && break; sleep 0.05; done
+[ "$(cat /var/run/titer/titer.pid)" != "$old" ] && echo "new process"
+kill -0 "$old" && echo "the old one drains"
+grep -o 'upgrade: the new titer (pid [0-9]*) serves; this one hands over and drains' /var/log/daemon | sed 's/pid [0-9]*/pid N/'
+```
+```
+upgrade started; the log has the outcome
+new process
+the old one drains
+upgrade: the new titer (pid N) serves; this one hands over and drains
+```
+
+On FreeBSD the upgrade is made through titer-supervise, the daemon of the rc.d script (`service titer upgrade` asks the same of it), and titer's messages are in syslog (/var/log/messages):
+
+```sh lab router os=freebsd
+old=$(cat /var/run/titer/titer.pid); echo "$old" > /var/run/titer/old.pid
+titerctl upgrade
+for i in $(seq 100); do [ "$(cat /var/run/titer/titer.pid)" != "$old" ] && break; sleep 0.05; done
+[ "$(cat /var/run/titer/titer.pid)" != "$old" ] && echo "new process"
+kill -0 "$old" && echo "the old one drains"
+grep -o 'upgrade: the new titer (pid [0-9]*) serves; this one hands over and drains' /var/log/messages | sed 's/pid [0-9]*/pid N/'
 ```
 ```
 upgrade started; the log has the outcome
@@ -156,8 +247,21 @@ new: 200
 open before the upgrade: 200 32000000
 ```
 
-```sh lab router
+```sh lab router os=linux
 old=$(cat /run/titer/old.pid)
+for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+kill -0 "$old" 2>/dev/null || echo "the old process has ended"
+grep -c 'www.example.com http rule=1 ok' /var/log/titer/access.log
+```
+```
+the old process has ended
+2
+```
+
+On OpenBSD and FreeBSD, with the paths of /var/run:
+
+```sh lab router os=openbsd,freebsd
+old=$(cat /var/run/titer/old.pid)
 for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
 kill -0 "$old" 2>/dev/null || echo "the old process has ended"
 grep -c 'www.example.com http rule=1 ok' /var/log/titer/access.log
@@ -171,7 +275,7 @@ Both connections are in the one access log: the file was handed to the new proce
 
 **A setting only a new process applies.** A reload names it and keeps the old value; the upgrade applies it:
 
-```sh lab router
+```sh lab router os=linux
 cat > /etc/titer/titer.conf <<'EOF'
 listen 192.168.1.1:3910 proxy name=lan
 listen 192.168.1.1:3911 proxy name=lan2
@@ -192,6 +296,52 @@ reloaded; changed but kept until titerctl upgrade: listen
 listening on 3911
 ```
 
+On OpenBSD, with the paths of /var/run and netstat(1) in place of ss(8):
+
+```sh lab router os=openbsd
+cat > /etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+listen 192.168.1.1:3911 proxy name=lan2
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /var/run/titer/titer.pid
+admin_socket /var/run/titer/titer.sock
+upgrade_timeout 2m
+drain_timeout 30m
+EOF
+titerctl reload
+titerctl upgrade > /dev/null
+for i in $(seq 100); do netstat -an -p tcp | awk '$4 == "192.168.1.1.3911" && $6 == "LISTEN"' | grep -q . && break; sleep 0.05; done
+netstat -an -p tcp | awk '$4 == "192.168.1.1.3911" && $6 == "LISTEN"' | grep -q . && echo "listening on 3911"
+```
+```
+reloaded; changed but kept until titerctl upgrade: listen
+listening on 3911
+```
+
+On FreeBSD, with the paths of /var/run and of the package, and netstat(1) in place of ss(8):
+
+```sh lab router os=freebsd
+cat > /usr/local/etc/titer/titer.conf <<'EOF'
+listen 192.168.1.1:3910 proxy name=lan
+listen 192.168.1.1:3911 proxy name=lan2
+rules rules.conf
+access_log /var/log/titer/access.log
+pid_file /var/run/titer/titer.pid
+admin_socket /var/run/titer/titer.sock
+upgrade_timeout 2m
+drain_timeout 30m
+EOF
+titerctl reload
+titerctl upgrade > /dev/null
+for i in $(seq 100); do netstat -an -p tcp | awk '$4 == "192.168.1.1.3911" && $6 == "LISTEN"' | grep -q . && break; sleep 0.05; done
+netstat -an -p tcp | awk '$4 == "192.168.1.1.3911" && $6 == "LISTEN"' | grep -q . && echo "listening on 3911"
+```
+```
+reloaded; changed but kept until titerctl upgrade: listen
+listening on 3911
+```
+
 ```sh lab client
 curl -s -o /dev/null -w '3911: %{http_code}\n' -x http://192.168.1.1:3911 http://www.example.com/
 ```
@@ -201,7 +351,7 @@ curl -s -o /dev/null -w '3911: %{http_code}\n' -x http://192.168.1.1:3911 http:/
 
 **A new process that fails changes nothing.** A titer.conf with an error: the new process refuses it, the old one says why and goes on serving with its pid file and socket:
 
-```sh lab router
+```sh lab router os=linux
 cp /etc/titer/titer.conf /etc/titer/titer.conf.good
 echo 'workers many' >> /etc/titer/titer.conf
 pid=$(cat /run/titer/titer.pid)
@@ -217,9 +367,45 @@ upgrade: the new titer exited with status 1 (its messages are above); this titer
 "rules":1
 ```
 
+On OpenBSD, with the paths of /var/run, titer's messages in syslog and the alternatives of grep(1) as an extended expression:
+
+```sh lab router os=openbsd
+cp /etc/titer/titer.conf /etc/titer/titer.conf.good
+echo 'workers many' >> /etc/titer/titer.conf
+pid=$(cat /var/run/titer/titer.pid)
+titerctl upgrade > /dev/null
+for i in $(seq 100); do grep -q 'the new titer exited with status 1' /var/log/daemon && break; sleep 0.05; done
+mv /etc/titer/titer.conf.good /etc/titer/titer.conf
+grep -oE 'titer: .*workers: .*|upgrade: the new titer exited with status 1 \(its messages are above\).*' /var/log/daemon | sed 's|^titer: .*titer.conf:|titer.conf:|'
+[ "$(cat /var/run/titer/titer.pid)" = "$pid" ] && titerctl stats 0 | grep -o '"rules":1'
+```
+```
+titer.conf:9: workers: expected auto or 1-1024
+upgrade: the new titer exited with status 1 (its messages are above); this titer goes on
+"rules":1
+```
+
+On FreeBSD, with the paths of /var/run and of the package, titer's messages in syslog and the alternatives of grep(1) as an extended expression:
+
+```sh lab router os=freebsd
+cp /usr/local/etc/titer/titer.conf /usr/local/etc/titer/titer.conf.good
+echo 'workers many' >> /usr/local/etc/titer/titer.conf
+pid=$(cat /var/run/titer/titer.pid)
+titerctl upgrade > /dev/null
+for i in $(seq 100); do grep -q 'the new titer exited with status 1' /var/log/messages && break; sleep 0.05; done
+mv /usr/local/etc/titer/titer.conf.good /usr/local/etc/titer/titer.conf
+grep -oE 'titer: .*workers: .*|upgrade: the new titer exited with status 1 \(its messages are above\).*' /var/log/messages | sed 's|^titer: .*titer.conf:|titer.conf:|'
+[ "$(cat /var/run/titer/titer.pid)" = "$pid" ] && titerctl stats 0 | grep -o '"rules":1'
+```
+```
+titer.conf:9: workers: expected auto or 1-1024
+upgrade: the new titer exited with status 1 (its messages are above); this titer goes on
+"rules":1
+```
+
 **Drain.** `titerctl drain` closes the listening sockets at once (a new connection is refused, so a load balancer or a client's second address takes over), finishes the open connections and ends titer with status 0; with a duration, the connections still open then are closed and logged as `drained`. From a client, a download that is still running, and a new connection after the drain began:
 
-```sh lab client
+```sh lab client os=linux
 rm -f /tmp/big.out
 ( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
     -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
@@ -230,11 +416,37 @@ ss -Htn state established dst 192.168.1.1:3910 | wc -l
 1
 ```
 
-```sh lab router
+On OpenBSD and FreeBSD, netstat(1) in place of ss(8), and wc(1) pads its count to eight places:
+
+```sh lab client os=openbsd,freebsd
+rm -f /tmp/big.out
+( curl -s -o /dev/null --limit-rate 8M -w '%{http_code} %{size_download}\n' \
+    -x http://192.168.1.1:3910 http://www.example.com/big > /tmp/big.out 2> /dev/null < /dev/null & )
+for i in $(seq 50); do netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | grep -q . && break; sleep 0.1; done
+netstat -n -p tcp | awk '$5 == "192.168.1.1.3910" && $6 == "ESTABLISHED"' | wc -l
+```
+```
+       1
+```
+
+```sh lab router os=linux
 p=$(cat /run/titer/titer.pid); echo "$p" > /run/titer/old.pid
 titerctl drain 1s
 for i in $(seq 100); do ss -Hltn src 192.168.1.1:3910 | grep -q . || break; sleep 0.05; done
 ss -Hltn src 192.168.1.1:3910 | grep -q . || echo "port 3910 closed"
+```
+```
+draining
+port 3910 closed
+```
+
+On OpenBSD and FreeBSD, with the paths of /var/run and netstat(1) in place of ss(8):
+
+```sh lab router os=openbsd,freebsd
+p=$(cat /var/run/titer/titer.pid); echo "$p" > /var/run/titer/old.pid
+titerctl drain 1s
+for i in $(seq 100); do netstat -an -p tcp | awk '$4 == "192.168.1.1.3910" && $6 == "LISTEN"' | grep -q . || break; sleep 0.05; done
+netstat -an -p tcp | awk '$4 == "192.168.1.1.3910" && $6 == "LISTEN"' | grep -q . || echo "port 3910 closed"
 ```
 ```
 draining
@@ -254,12 +466,44 @@ open during the drain: 200, cut short at the deadline
 
 The download had 1 s left: titer closed it at the deadline (about 8 MB of 32 sent at 8 MB/s; the number varies with the timing), and wrote its line before it exited:
 
-```sh lab router
+```sh lab router os=linux
 old=$(cat /run/titer/old.pid)
 for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
 kill -0 "$old" 2>/dev/null || echo "titer has ended"
 grep -o 'www.example.com http rule=1 drained' /var/log/titer/access.log
 journalctl -u titer | grep -o 'draining: .*\|titer.info.: stopped' | tail -2
+```
+```
+titer has ended
+www.example.com http rule=1 drained
+draining: no new connections; titer exits when the open ones have ended or at the deadline
+titer[info]: stopped
+```
+
+On OpenBSD, titer's messages are in syslog (/var/log/daemon: the rc.d script sends titer's standard error there), and grep(1) takes the alternatives as an extended expression:
+
+```sh lab router os=openbsd
+old=$(cat /var/run/titer/old.pid)
+for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+kill -0 "$old" 2>/dev/null || echo "titer has ended"
+grep -o 'www.example.com http rule=1 drained' /var/log/titer/access.log
+grep -oE 'draining: .*|titer.info.: stopped' /var/log/daemon | tail -2
+```
+```
+titer has ended
+www.example.com http rule=1 drained
+draining: no new connections; titer exits when the open ones have ended or at the deadline
+titer[info]: stopped
+```
+
+On FreeBSD, titer's messages are in syslog (/var/log/messages: the rc.d script sends titer's standard error there), and grep(1) takes the alternatives as an extended expression:
+
+```sh lab router os=freebsd
+old=$(cat /var/run/titer/old.pid)
+for i in $(seq 100); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done
+kill -0 "$old" 2>/dev/null || echo "titer has ended"
+grep -o 'www.example.com http rule=1 drained' /var/log/titer/access.log
+grep -oE 'draining: .*|titer.info.: stopped' /var/log/messages | tail -2
 ```
 ```
 titer has ended

@@ -137,17 +137,32 @@ bool parse_rate(const char *s, uint64_t *bps)
     return true;
 }
 
+/* inet_pton(3) with the dotted IPv4 form of glibc and musl on every system: a part with a leading zero ("010") is
+ * refused, also inside an IPv6 address ("::ffff:010.0.0.1"). OpenBSD's inet_pton takes such a part as decimal (010 is
+ * 10), where other programs read it as octal (8): the same text would name another address. */
+int ip_pton(int af, const char *s, void *dst)
+{
+    const char *v4 = af == AF_INET ? s : strrchr(s, ':');
+    if (v4 && af == AF_INET6)
+        v4++;
+    if (v4 && strchr(v4, '.'))
+        for (const char *p = v4; *p; p++)
+            if (*p == '0' && (p == v4 || p[-1] == '.') && p[1] >= '0' && p[1] <= '9')
+                return 0;
+    return inet_pton(af, s, dst);
+}
+
 bool parse_ip(const char *s, struct sockaddr_storage *ss, socklen_t *len)
 {
     memset(ss, 0, sizeof *ss);
     struct sockaddr_in *a4 = (struct sockaddr_in *)ss;
     struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)ss;
-    if (inet_pton(AF_INET, s, &a4->sin_addr) == 1) {
+    if (ip_pton(AF_INET, s, &a4->sin_addr) == 1) {
         a4->sin_family = AF_INET;
         *len = sizeof *a4;
         return true;
     }
-    if (inet_pton(AF_INET6, s, &a6->sin6_addr) == 1) {
+    if (ip_pton(AF_INET6, s, &a6->sin6_addr) == 1) {
         a6->sin6_family = AF_INET6;
         *len = sizeof *a6;
         return true;
@@ -206,10 +221,10 @@ bool parse_cidr(const char *s, cidr_t *c)
     ip[n] = '\0';
     memset(c, 0, sizeof *c);
     unsigned maxp;
-    if (inet_pton(AF_INET, ip, c->addr) == 1) {
+    if (ip_pton(AF_INET, ip, c->addr) == 1) {
         c->family = AF_INET;
         maxp = 32;
-    } else if (inet_pton(AF_INET6, ip, c->addr) == 1) {
+    } else if (ip_pton(AF_INET6, ip, c->addr) == 1) {
         c->family = AF_INET6;
         maxp = 128;
     } else {

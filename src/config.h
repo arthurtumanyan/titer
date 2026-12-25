@@ -223,7 +223,6 @@ bool listener_v4_split(const listener_cfg *l, listener_cfg *twin);
 bool config_divert_warning(const config *c, uint32_t i, char *out, size_t outlen);
 /* firewall yes: a transparent, tproxy or quic listener on a port of 1024 or above, which any local user may bind
  * while titer is down and so receive the connections the firewall redirects; true with the warning in out. */
-bool config_lowport_warning(const config *c, uint32_t i, char *out, size_t outlen);
 /* The warnings of the router's own names (titer -t and the start), the k-th of them into out (false: no k-th): a
  * name of the router's own hosts under a suffix reserved by nothing (src/inthost.c), a dns listener bound to a loopback
  * or link-local address without answer= (its answers for those names are empty), and no sni, transparent or tproxy

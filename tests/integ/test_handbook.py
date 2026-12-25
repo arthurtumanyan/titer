@@ -55,6 +55,12 @@ namespace has a second address 10.1.0.130 (192.168.1.130, another team's network
 public address 203.0.113.10 of chapter 8. An HTTP/3 server on aioquic (h3peer.py, ~/.cache/titer/venv, needs
 py:aioquic) answers QUIC on 10.2.0.2 and 10.2.0.3 port 443 for chapter 7.
 
+On OpenBSD (as root; titer built with PF_ANCHOR_TEST=titer-test) the lab is netlab.py's routing domains and pair(4)
+interfaces, on FreeBSD (as root) its vnet jails (a router jail with the client and the server below it, joined by
+epair(4) interfaces, pf of the router's own vnet); a block named for other systems by os=LIST is skipped with its
+reason; LAB_FORMS below and TESTING.md say what each system's lab does in place of the namespaces, nftables and
+systemd.
+
 usage: tests/integ/test_handbook.py [path/to/titer]    (exit 77 = skipped)
 proves: F-COOKBOOK F-HANDBOOK
 """
@@ -62,10 +68,25 @@ import atexit, glob, os, re, shutil, signal, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
 
-if not netlab.LINUX:
+# The lab of each system: how the runner isolates the titer machine, its clients and its servers. A block names the
+# systems it is written for with os=LIST (os=linux, os=openbsd, os=linux,openbsd); a block without os= is run on
+# every system that has a lab form here (os=openbsd,freebsd: the blocks of both BSDs).
+SYSTEM = "linux" if netlab.LINUX else "openbsd" if netlab.OPENBSD else "freebsd" if netlab.FREEBSD else sys.platform
+SYSNAME = {"linux": "Linux", "openbsd": "OpenBSD", "freebsd": "FreeBSD"}.get(SYSTEM, SYSTEM)
+LAB_FORMS = {
+    "linux": "unprivileged user, network and mount namespaces (netlab.reexec_in_namespace), nftables, the emulated "
+             "systemctl of titer.service",
+    "openbsd": "as root: netlab.py's routing domains joined by pair(4) interfaces, pf through the anchor titer-test "
+               "(a titer built with PF_ANCHOR_TEST=titer-test), /etc/hosts and /etc/resolv.conf of the host replaced "
+               "and restored, forwarding on for the run, the emulated rcctl and systemctl",
+    "freebsd": "as root: netlab.py's vnet jails (the router's jail with the client and the server below it, joined by "
+               "epair(4) interfaces), pf of the router's own vnet with the anchor titer, /etc/hosts and "
+               "/etc/resolv.conf of the host replaced and restored, the emulated service(8) and systemctl",
+}
+if not LAB_FORMS.get(SYSTEM):
     # the runner and many chapters are Linux's (mount namespaces, /proc, nftables, ip, systemd units, setpriv); pf,
-    # the rc.d scripts and titer system apply are tested by tests/freebsd and tests/openbsd
-    print("SKIP: the handbook runner has no FreeBSD/OpenBSD form yet (mount namespaces, /proc, nftables, systemd)")
+    # the rc.d scripts and titer system apply are tested by tests/freebsd
+    print(f"SKIP: the handbook runner has no lab form for {SYSTEM} yet (LAB_FORMS)")
     sys.exit(77)
 
 netlab.reexec_in_namespace(more_ids=True)
@@ -75,8 +96,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 HERE = os.path.dirname(os.path.abspath(__file__))
 TITER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "titer"))
 AIOQUIC_PY = os.environ.get("TITER_AIOQUIC_PYTHON") or os.path.expanduser("~/.cache/titer/venv/bin/python")
-MORE_IDS = os.environ.get("TITER_MORE_IDS") == "1"
-W = tempfile.mkdtemp(prefix="titer-handbook-", dir=os.environ.get("TITER_TEST_TMP") or None)
+# OpenBSD (as root, through doas): the lab of netlab.py's routing domains, /etc/hosts and /etc/resolv.conf of the host
+# replaced and restored by netlab; no mount namespace, so no user titer in a copy of /etc/passwd (MORE_IDS off: titer
+# runs as root, the needs=user and local blocks are skipped)
+MORE_IDS = os.environ.get("TITER_MORE_IDS") == "1" and netlab.LINUX
+# OpenBSD, FreeBSD: in root's /var, not in /tmp (mode 1777): root's titer system apply trusts titer.conf only when
+# every directory on its way is root's and writable by no other user; removed with the run
+W = tempfile.mkdtemp(prefix="titer-handbook-", dir=os.environ.get("TITER_TEST_TMP") or (None if netlab.LINUX else "/var"))
+if not netlab.LINUX:
+    atexit.register(shutil.rmtree, W, ignore_errors=True)
 passed = failed = 0
 
 
@@ -91,6 +119,19 @@ def check(name, ok, detail=""):
 
 
 SUBST = [
+    # FreeBSD: the package's configuration directory (before /etc/titer: it holds that text); titer's messages in
+    # syslog (daemon.err of the rc.d script, /var/log/messages) are the lab's titer.err, as journalctl's on Linux; the
+    # examples the package installs
+    *([("/usr/local/etc/titer", "/etc/titer"), ("/var/log/messages", f"{W}/titer.err"),
+       ("/usr/local/share/examples/titer", os.path.join(ROOT, "examples"))] if netlab.FREEBSD else []),
+    # the BSDs: titer's runtime directory and journal; the LAN interface of the blocks (em1) is the lab's pair(4) on
+    # OpenBSD (c0 on FreeBSD)
+    *([("/var/run/titer", "/run/titer"), ("em1", netlab.IF["c0"]), ("/var/db/titer-system", f"{W}/lib-system")]
+      if not netlab.LINUX else []),
+    # OpenBSD: pf's anchor of titer is the test build's titer-test (PF_ANCHOR_TEST), titer's messages in syslog
+    # (daemon.err) the lab's titer.err
+    *([("pfctl -a titer ", "pfctl -a titer-test "), ("pf anchor titer:", "pf anchor titer-test:"),
+       ("/var/log/daemon", f"{W}/titer.err")] if netlab.OPENBSD else []),
     ("/etc/systemd/system", f"{W}/systemd"), ("/etc/sysctl.d", f"{W}/sysctl.d"),
     ("/etc/titer-secrets", f"{W}/secrets"), ("/etc/titer", f"{W}/etc"),
     ("/run/titer", f"{W}/run"), ("/var/log/titer", f"{W}/log"),
@@ -99,7 +140,8 @@ SUBST = [
     ("/usr/share/doc/titer/examples", os.path.join(ROOT, "examples")),   # the examples the packages install
     ("192.168.1.0/25", "10.1.0.0/25"), ("192.168.1.0/24", "10.1.0.0/24"), ("192.168.1.20", "10.1.0.2"), ("192.168.1.1", "10.1.0.1"), ("203.0.113.10", "10.1.0.10"),
     ("10.0.0.11", "10.2.0.2"), ("10.0.0.12", "10.2.0.3"), ("10.0.0.5", "10.2.0.6"), ("10.0.0.8", "10.2.0.7"), ("9.9.9.9", "10.2.0.2"),
-    ('"eth1"', '"c0"'), ("-i eth1 ", "-i c0 "), ("firewall_interfaces eth1", "firewall_interfaces c0"),
+    ('"eth1"', f'"{netlab.IF["c0"]}"'), ("-i eth1 ", f'-i {netlab.IF["c0"]} '),
+    ("firewall_interfaces eth1", f'firewall_interfaces {netlab.IF["c0"]}'),
     # chapter 14: the second uplink and the addresses the servers see
     ("wan2", "s2"), ("100.64.0.1", "10.3.0.2"), ("100.64.0.2", "10.3.0.1"), ("198.51.100.7", "10.2.0.1"),
     ("/tmp/big.out", f"{W}/big.out"),
@@ -131,6 +173,11 @@ for d in STATE + ("bin",):
 shutil.copy2(TITER, os.path.join(W, "bin", "titer"))
 os.symlink("titer", os.path.join(W, "bin", "titerctl"))
 TITER = os.path.join(W, "bin", "titer")
+if not netlab.LINUX:
+    # titer-supervise, the daemon of the rc.d script: its titer (TITER_BIN) is fixed at the build, so it is built here
+    # for the lab's copy (the Makefile builds it for /usr/local/sbin/titer)
+    netlab.sh("cc", "-std=c11", "-O2", f'-DTITER_BIN="{TITER}"', "-o", os.path.join(W, "bin", "titer-supervise"),
+              os.path.join(ROOT, "src", "supervise", "titer-supervise.c"))
 os.chmod(W, 0o755)                        # the uid-1 user of the "local" blocks reads nothing here, but cds through
 
 
@@ -138,21 +185,43 @@ def kill_titer():
     # and what a chapter started from the lab's bin directory (chapter 14: the classifier service), and the
     # instances of titer@.service (chapter 10)
     subprocess.run(["pkill", "-f", f"{W}/bin/"], capture_output=True)
-    for pid in os.listdir("/proc"):       # helpers a chapter started in the lab's directories (chapter 4: a web server)
-        if pid.isdigit() and int(pid) != os.getpid():
-            try:
-                if os.readlink(f"/proc/{pid}/cwd").startswith(W + "/"):
+    if netlab.OPENBSD:
+        # no /proc: every process of the router's routing domain but this one is what the chapters started (titer,
+        # its upgraded process, helpers); the lab's servers and clients live in domains of their own
+        for pid in subprocess.run(["pgrep", "-T", str(netlab._BSD["router"])], capture_output=True,
+                                  text=True).stdout.split():
+            if int(pid) != os.getpid():
+                try:
                     os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
-    real = os.path.realpath(TITER)
-    for pid in os.listdir("/proc"):       # every titer of the binary under test: a binary upgrade (chapter 16) made
-        if pid.isdigit() and int(pid) != os.getpid():   # a new process the pid files of the emulation do not name
-            try:
-                if os.path.realpath(f"/proc/{pid}/exe") == real:
+                except OSError:
+                    pass
+    elif netlab.FREEBSD:
+        # no /proc: every process of the router's jail but this one is what the chapters started (titer, its upgraded
+        # process, helpers); the lab's servers and clients live in jails of their own
+        mine = subprocess.run(["ps", "-o", "jid=", "-p", str(os.getpid())], capture_output=True, text=True).stdout.strip()
+        for row in subprocess.run(["ps", "-axo", "pid=,jid="], capture_output=True, text=True).stdout.splitlines():
+            pid, _, jid = row.strip().partition(" ")
+            if jid.strip() == mine and int(pid) != os.getpid():
+                try:
                     os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
+                except OSError:
+                    pass
+    else:
+        for pid in os.listdir("/proc"):       # helpers a chapter started in the lab's directories (chapter 4: a web server)
+            if pid.isdigit() and int(pid) != os.getpid():
+                try:
+                    if os.readlink(f"/proc/{pid}/cwd").startswith(W + "/"):
+                        os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
+        real = os.path.realpath(TITER)
+        for pid in os.listdir("/proc"):       # every titer of the binary under test: a binary upgrade (chapter 16) made
+            if pid.isdigit() and int(pid) != os.getpid():   # a new process the pid files of the emulation do not name
+                try:
+                    if os.path.realpath(f"/proc/{pid}/exe") == real:
+                        os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
     for f in [os.path.join(W, "titer.pid")] + glob.glob(os.path.join(W, "titer@*.pid")):
         try:
             os.kill(int(open(f).read()), signal.SIGKILL)
@@ -163,6 +232,38 @@ def kill_titer():
 
 
 atexit.register(kill_titer)
+
+# OpenBSD: a stand-in for the user _titer of the packages, made for the run (when the system has none) and removed at
+# its end, so that the blocks of needs=user run with titer switching to it (titer.conf `user _titer`). USER_MARK names
+# it for the next run should this one be killed before its end.
+USER_STANDIN, USER_MARK = False, "/var/run/titer-handbook.user"
+
+
+def user_standin_gone():
+    try:
+        name = open(USER_MARK).read().strip()
+    except OSError:
+        return
+    if name == "_titer":
+        subprocess.run(["userdel", name], capture_output=True)
+        subprocess.run(["groupdel", name], capture_output=True)
+    os.unlink(USER_MARK)
+
+
+if netlab.OPENBSD:
+    user_standin_gone()                         # a run killed before its end
+    if subprocess.run(["id", "_titer"], capture_output=True).returncode == 0:
+        USER_STANDIN = True                     # the packages' own: used, never removed
+    else:
+        ids = {l.split(":")[2] for f in ("/etc/passwd", "/etc/group") for l in open(f) if l.count(":") >= 3}
+        uid = next(u for u in range(899, 700, -1) if str(u) not in ids)
+        open(USER_MARK, "w").write("_titer\n")
+        atexit.register(user_standin_gone)
+        r = subprocess.run(["useradd", "-u", str(uid), "-g", "=uid", "-c", "titer handbook stand-in", "-d", "/var/empty",
+                            "-s", "/sbin/nologin", "_titer"], capture_output=True, text=True)
+        USER_STANDIN = r.returncode == 0
+        if not USER_STANDIN:
+            print(f"SKIP harness: the stand-in user _titer: useradd: {r.stderr.strip()}")
 
 # ---- names, certificate, origin server, DNS server -----------------------------------
 NAMES = {"www.example.com": "10.2.0.2", "example.com": "10.2.0.2", "blog.example.com": "10.2.0.3",
@@ -200,24 +301,27 @@ netlab.etc_file(nss, "/etc/nsswitch.conf")
 # root's titer system apply trusts titer.conf only when every directory on its way is root's; in this
 # namespace / and the directories above W belong to an unmapped uid, so apply runs chrooted into SYSROOT, a tmpfs of
 # the namespace's root with the system's programs (and the files bound over /etc above) and W bound in
+# (OpenBSD: root is root of the host, and W lies in root's /tmp: titer system apply runs as it is, not chrooted)
 SYSROOT = W + ".sysroot"
-os.mkdir(SYSROOT, 0o755)
-netlab.sh("sh", os.path.join(ROOT, "tests", "sysroot.sh"), SYSROOT, W)
+CHROOT = 'chroot "$SYSROOT" ' if netlab.LINUX else ""
+if netlab.LINUX:
+    os.mkdir(SYSROOT, 0o755)
+    netlab.sh("sh", os.path.join(ROOT, "tests", "sysroot.sh"), SYSROOT, W)
 
 # the lab's servers: a CA of the lab (cacert) and one server certificate for every name, signed by it; srv.crt holds
 # the server certificate and the CA, so that it serves both as the servers' chain and as the clients' trust bundle
 # (Firefox refuses a CA certificate used as a server's own: MOZILLA_PKIX_ERROR_CA_CERT_USED_AS_END_ENTITY)
 cert, key = os.path.join(W, "srv.crt"), os.path.join(W, "srv.key")
 cacert, cakey = os.path.join(W, "ca.crt"), os.path.join(W, "ca.key")
-netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+netlab.sh(netlab.OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
           "-keyout", cakey, "-out", cacert, "-days", "2", "-subj", "/CN=titer handbook lab CA",
           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-netlab.sh("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+netlab.sh(netlab.OPENSSL, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
           "-keyout", key, "-out", cert + ".csr", "-subj", "/CN=www.example.com")
 with open(os.path.join(W, "srv.ext"), "w") as fh:
     fh.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
              "subjectAltName=" + ",".join(f"DNS:{n}" for n in NAMES) + "\n")
-netlab.sh("openssl", "x509", "-req", "-sha256", "-in", cert + ".csr", "-CA", cacert, "-CAkey", cakey, "-CAcreateserial",
+netlab.sh(netlab.OPENSSL, "x509", "-req", "-sha256", "-in", cert + ".csr", "-CA", cacert, "-CAkey", cakey, "-CAcreateserial",
           "-days", "2", "-extfile", os.path.join(W, "srv.ext"), "-out", cert + ".leaf")
 with open(cert, "w") as fh:
     fh.write(open(cert + ".leaf").read() + open(cacert).read())
@@ -227,6 +331,10 @@ FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout.
 ORIGIN = r'''
 import socket, ssl, sys, threading
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+# FreeBSD: a server that closes with the client's TLS close_notify still to come answers it with a reset, which titer
+# logs as upstream-reset where Linux logs ok: the lab's origin ends its side first, reads to the client's
+# end and closes after it
+LINGER = sys.platform.startswith("freebsd")
 def proxy_header(c):
     """the PROXY protocol header (v1 or v2) a server such as nginx with `listen ... proxy_protocol` expects: the
     client address it names"""
@@ -273,6 +381,15 @@ def serve(c, tls, pp=False):
         else:
             body = b"hello from " + c.getsockname()[0].encode() + b"\n"
         c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+        if LINGER:                              # a server's own end as nginx's lingering close makes it
+            try:
+                if tls:
+                    c = c.unwrap()
+                c.shutdown(socket.SHUT_WR); c.settimeout(2)
+                while c.recv(4096):
+                    pass
+            except (OSError, ssl.SSLError):
+                pass
     except (OSError, ssl.SSLError):
         pass
     finally:
@@ -284,7 +401,11 @@ def listen(addr, port, pp=False):
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
     s.bind((addr, port)); s.listen(128)
     while True:
-        c, _ = s.accept(); threading.Thread(target=serve, args=(c, port in (443, 8443), pp), daemon=True).start()
+        try:
+            c, _ = s.accept()
+        except OSError:                         # OpenBSD: ECONNABORTED for a connection reset before the accept
+            continue
+        threading.Thread(target=serve, args=(c, port in (443, 8443), pp), daemon=True).start()
 # its own addresses only
 for a in ("::", "10.2.0.2", "10.2.0.3"):
     for p in (80, 443):
@@ -299,22 +420,72 @@ origin_py = os.path.join(W, "origin.py")
 open(origin_py, "w").write(ORIGIN)
 
 lab = netlab.Lab("")
-lab.client.run("ip", "addr", "add", "10.1.0.130/24", "dev", "c1")     # a second client (192.168.1.130): teams by network
-netlab.sh("ip", "addr", "add", "10.1.0.10/24", "dev", "c0")       # chapter 8: the reverse proxy's public address 203.0.113.10
-# chapter 14: a second uplink wan2 (router s2 10.3.0.1, its gateway s3 10.3.0.2 in the server namespace), no routes
-# over it until a chapter adds them
-netlab.sh("ip", "link", "add", "s2", "type", "veth", "peer", "name", "s3", "netns", str(lab.server.pid))
-netlab.sh("ip", "addr", "add", "10.3.0.1/24", "dev", "s2")
-netlab.sh("ip", "link", "set", "s2", "up")
-lab.server.run("ip", "addr", "add", "10.3.0.2/24", "dev", "s3")
-lab.server.run("ip", "link", "set", "s3", "up")
+if netlab.LINUX:
+    lab.client.run("ip", "addr", "add", "10.1.0.130/24", "dev", "c1")     # a second client (192.168.1.130): teams by network
+    netlab.sh("ip", "addr", "add", "10.1.0.10/24", "dev", "c0")       # chapter 8: the reverse proxy's public address 203.0.113.10
+    # chapter 14: a second uplink wan2 (router s2 10.3.0.1, its gateway s3 10.3.0.2 in the server namespace), no routes
+    # over it until a chapter adds them
+    netlab.sh("ip", "link", "add", "s2", "type", "veth", "peer", "name", "s3", "netns", str(lab.server.pid))
+    netlab.sh("ip", "addr", "add", "10.3.0.1/24", "dev", "s2")
+    netlab.sh("ip", "link", "set", "s2", "up")
+    lab.server.run("ip", "addr", "add", "10.3.0.2/24", "dev", "s3")
+    lab.server.run("ip", "link", "set", "s3", "up")
+elif netlab.FREEBSD:
+    # FreeBSD: the same addresses on the lab's epair(4) interfaces; wan2 is an epair of its own between the router's
+    # jail (s2) and the server's (s3), destroyed with the lab (netlab.Lab.close destroys its s2)
+    netlab.addr_add(lab.client, "c1", "10.1.0.130/24")
+    netlab.addr_add(None, "c0", "10.1.0.10/24")
+    ep = netlab.sh("ifconfig", "epair", "create").stdout.strip()
+    netlab.sh("ifconfig", ep, "name", "s2")
+    netlab.sh("ifconfig", ep[:-1] + "b", "vnet", lab.server.where)
+    lab.server.run("ifconfig", ep[:-1] + "b", "name", "s3")
+    netlab.sh("ifconfig", "s2", "inet", "10.3.0.1/24", "up")
+    lab.server.run("ifconfig", "s3", "inet", "10.3.0.2/24", "up")
+    lab.s2 = "s2"
+    # titer system apply needs pf enabled with a call of the anchor titer (the lab's router has its own pf)
+    netlab.sh("pfctl", "-q", "-f", "-", input='anchor "titer"\npass all\n')
+    netlab.sh("pfctl", "-q", "-e", check=False)
+    # the routing tables of a rule's `mark N` and `dev` (chapter 14): FIBs 0 to 2 in the router's vnet
+    netlab.sh("sysctl", "-q", "net.fibs=3")
+else:
+    # OpenBSD: the same addresses on the lab's pair(4) interfaces; wan2 is a pair of its own between the router's and
+    # the server's routing domains (destroyed with the lab: netlab destroys every pair of the router's unit range)
+    netlab.addr_add(lab.client, "c1", "10.1.0.130/24")
+    netlab.addr_add(None, "c0", "10.1.0.10/24")
+    unit = int(netlab._BSD["router"]) * 10 + 6
+    netlab.IF["s2"], netlab.IF["s3"] = f"pair{unit}", f"pair{unit + 1}"
+    for i, d in ((netlab.IF["s2"], netlab._BSD["router"]), (netlab.IF["s3"], netlab._BSD["server"])):
+        netlab.sh("ifconfig", i, "create")
+        netlab.sh("ifconfig", i, "rdomain", str(d))
+    atexit.register(lambda: [netlab.sh("ifconfig", netlab.IF[i], "destroy", check=False) for i in ("s3", "s2")])
+    netlab.sh("ifconfig", netlab.IF["s2"], "patch", netlab.IF["s3"])
+    netlab.sh("ifconfig", netlab.IF["s2"], "inet", "10.3.0.1/24", "up")
+    netlab.sh("ifconfig", netlab.IF["s3"], "inet", "10.3.0.2/24", "up")
+    SUBST[SUBST.index(("wan2", "s2"))] = ("wan2", netlab.IF["s2"])
+    # chapter 14's OpenBSD form moves wan2 into a routing domain of its own (rdomain 2, its table that of mark 2): moved
+    # back between documents (wan2_home), and the domain's loopback lo2, which the move makes, destroyed at the end
+    # when it was not there before
+    if subprocess.run(["ifconfig", "lo2"], capture_output=True).returncode:
+        atexit.register(lambda: subprocess.run(["ifconfig", "lo2", "destroy"], capture_output=True))
+
+
+def wan2_home():
+    """OpenBSD: wan2 back in the router's routing domain with its address, as the lab made it"""
+    if not netlab.OPENBSD:
+        return
+    out = subprocess.run(["ifconfig", netlab.IF["s2"]], capture_output=True, text=True).stdout
+    if f"rdomain {netlab._BSD['router']} " not in out:
+        subprocess.run(["ifconfig", netlab.IF["s2"], "rdomain", str(netlab._BSD["router"])], capture_output=True)
+        subprocess.run(["ifconfig", netlab.IF["s2"], "inet", "10.3.0.1/24", "up"], capture_output=True)
 
 for a in ("10.2.0.6", "10.2.0.7"):
-    lab.server.run("ip", "addr", "add", f"{a}/24", "dev", "s1")
+    netlab.addr_add(lab.server, "s1", f"{a}/24")
 srv = lab.start(lab.server, sys.executable, "-I", origin_py, cert, key, stdout=subprocess.PIPE, text=True)
 assert srv.stdout.readline().strip() == "ready"
 
 PY = AIOQUIC_PY if os.path.exists(AIOQUIC_PY) else None          # the venv: the modules of py:MODULE
+if not PY and netlab.OPENBSD:                   # OpenBSD: the system's python3 with the modules of its packages (py3-*)
+    PY = sys.executable
 PYBIN = os.path.join(W, "pybin")                                # its python3 first in PATH for blocks needing py:MODULE
 PY_MODULES = set()
 if PY:
@@ -352,8 +523,9 @@ collector_py = os.path.join(W, "collector.py")
 open(collector_py, "w").write(COLLECTOR)
 ready(lab.start(lab.server, sys.executable, "-I", collector_py, "10.2.0.6", os.path.join(W, "collector.ndjson"),
                 stdout=subprocess.PIPE, text=True), "collector 10.2.0.6:8686")
+# the BSDs: --hosts, so that a name of the lab's hosts file has only its IPv4 address there as on Linux (dnsserver.py)
 lab.start(lab.server, sys.executable, "-I", os.path.join(HERE, "dnsserver.py"), "10.2.0.2", os.path.join(W, "dns.log"),
-          stdout=subprocess.DEVNULL)
+          *(["--hosts", hosts] if not netlab.LINUX else []), stdout=subprocess.DEVNULL)
 # chapter 12: a real Redis (7.4.12, the files of the docker image redis:7.4.12-alpine, kept in
 # ~/.cache/titer/rootfs and run chrooted in the server namespace) at 10.2.0.6:6379 (10.0.0.5 of the chapter); the
 # chapter's redis-cli is that image's, run on the titer machine. Blocks that need it say needs=redis.
@@ -366,7 +538,22 @@ if not os.path.exists(os.path.join(REDIS_ROOT, "usr/local/bin/redis-server")) an
         subprocess.run(f"docker export {made.stdout.strip()} | tar -C '{REDIS_ROOT}' -xf -", shell=True)
         subprocess.run(["docker", "rm", made.stdout.strip()], capture_output=True)
 REDIS = os.path.exists(os.path.join(REDIS_ROOT, "usr/local/bin/redis-server"))
-if REDIS:
+# OpenBSD, FreeBSD: no docker; the package redis (its redis-server and redis-cli) in the server's routing domain or
+# jail, without protected mode, as the docker image runs it
+REDIS_PKG = not netlab.LINUX and bool(shutil.which("redis-server") and shutil.which("redis-cli"))
+if REDIS_PKG:
+    REDIS = True
+    print("redis: " + subprocess.run(["redis-server", "--version"], capture_output=True, text=True).stdout.split()[2]
+          + " of the package, at 10.2.0.6:6379")
+    lab.start(lab.server, "redis-server", "--bind", "10.2.0.6", "--port", "6379", "--save", "", "--appendonly", "no",
+              "--maxclients", "64", "--protected-mode", "no", "--dir", W, stdout=open(os.path.join(W, "redis.log"), "w"), stderr=subprocess.STDOUT)
+    os.symlink(shutil.which("redis-cli"), os.path.join(W, "bin", "redis-cli"))
+    deadline = time.time() + 10
+    while (pong := subprocess.run(["redis-cli", "-h", "10.2.0.6", "ping"], capture_output=True, text=True)).stdout.strip() != "PONG":
+        if time.time() > deadline:
+            raise RuntimeError(f"Redis did not answer at 10.2.0.6:6379: {pong.stdout}{pong.stderr}")
+        time.sleep(0.05)
+elif REDIS:
     lab.start(lab.server, "chroot", REDIS_ROOT, "/usr/local/bin/redis-server", "--bind", "10.2.0.6", "--port", "6379",
               "--save", "", "--appendonly", "no", stdout=subprocess.DEVNULL)
     with open(os.path.join(W, "bin", "redis-cli"), "w") as fh:
@@ -378,9 +565,9 @@ if REDIS:
         if time.time() > deadline:
             raise RuntimeError("Redis did not answer at 10.2.0.6:6379")
         time.sleep(0.05)
-QUIC = os.path.exists(AIOQUIC_PY)
+QUIC = os.path.exists(AIOQUIC_PY) or "aioquic" in PY_MODULES        # OpenBSD: the package py3-aioquic
 if QUIC:
-    h3 = lab.start(lab.server, AIOQUIC_PY, os.path.join(HERE, "h3peer.py"), "server", cert, key, "10.2.0.2:443",
+    h3 = lab.start(lab.server, PY, os.path.join(HERE, "h3peer.py"), "server", cert, key, "10.2.0.2:443",
                    "10.2.0.3:443", stdout=subprocess.PIPE, text=True)
     QUIC = h3.stdout.readline().strip() == "ready"
 
@@ -449,11 +636,12 @@ _unitdirs() {{
 _start() {{
   _fw up
   _unitdirs "$W/run" "$W/log" "$W/lib"
+  ${{_RCPRE:-:}}
   _unitcmd titer.service.d "$W/run $W/log $W/lib"
   "${{UCMD[@]}}" "$TITER" -t -c "$W/etc/titer.conf" >/dev/null
-  chroot "$SYSROOT" "$TITER" system apply -c "$W/etc/titer.conf" >/dev/null || return 1      # the unit's ExecStartPre=+, as root
+  {CHROOT}"$TITER" system apply -c "$W/etc/titer.conf" >/dev/null || return 1      # the unit's ExecStartPre=+, as root
   : > "$W/titer.err"
-  timeout 900 "${{UCMD[@]}}" "$TITER" -c "$W/etc/titer.conf" >/dev/null 2>>"$W/titer.err" </dev/null & echo $! > "$W/titer.pid"
+  timeout 900 "${{UCMD[@]}}" ${{_SUP:-"$TITER"}} -c "$W/etc/titer.conf" >/dev/null 2>>"$W/titer.err" </dev/null & echo $! > "$W/titer.pid"
   for i in $(seq 200); do
     grep -q 'started .* worker' "$W/titer.err" && return 0
     kill -0 "$(cat "$W/titer.pid")" 2>/dev/null || break; sleep 0.05
@@ -473,7 +661,7 @@ _istart() {{
   _unitdirs "$W/run-$1" "$W/log/$1" "$W/lib/$1"
   _unitcmd "titer@.service.d titer@$1.service.d" "$W/run-$1 $W/log/$1 $W/lib/$1"
   "${{UCMD[@]}}" "$TITER" -t -c "$W/etc/$1.conf" >/dev/null
-  chroot "$SYSROOT" "$TITER" system apply -c "$W/etc/$1.conf" >/dev/null || return 1
+  {CHROOT}"$TITER" system apply -c "$W/etc/$1.conf" >/dev/null || return 1
   : > "$W/titer@$1.err"
   timeout 900 "${{UCMD[@]}}" "$TITER" -c "$W/etc/$1.conf" >/dev/null 2>>"$W/titer@$1.err" </dev/null & echo $! > "$W/titer@$1.pid"
   for i in $(seq 200); do
@@ -554,7 +742,7 @@ systemctl() {{
     *"enable --now titer"*|*"start titer"*) _stop; _start ;;
     *"stop titer"*|*"disable --now titer"*) _stop ;;
     *"reload titer"*)            # as ExecReload= of titer.service: titer system apply (as root), then titerctl reload,
-      chroot "$SYSROOT" "$TITER" system apply -c "$W/etc/titer.conf" >/dev/null || return 1     # which waits and fails on a refusal
+      {CHROOT}"$TITER" system apply -c "$W/etc/titer.conf" >/dev/null || return 1     # which waits and fails on a refusal
       _unitcmd titer.service.d "$W/run $W/log $W/lib"
       "${{UCMD[@]}}" "$W/bin/titerctl" -c "$W/etc/titer.conf" reload > /dev/null && r=0 || r=$?
       if [ "$r" -eq 3 ]; then kill -HUP "$(cat "$W/titer.pid")"; else return "$r"; fi ;;
@@ -565,6 +753,62 @@ systemctl() {{
 journalctl() {{ case "$*" in *"-u titer-"*) a="$*"; u=${{a##*-u }}; u=${{u%% *}}; cat "$W/unit-${{u%.service}}.err" ;; *titer@*) a="$*"; i=${{a##*titer@}}; i=${{i%% *}}; cat "$W/titer@${{i%.service}}.err" ;; *) cat "$W/titer.err" ;; esac; }}
 titerctl() {{ command titerctl -s "$W/run/titer.sock" "$@"; }}     # titerctl's default socket is /run/titer/titer.sock
 cd "$W"
+'''
+if netlab.OPENBSD:
+    # rcctl(8) of the OpenBSD blocks, as /etc/rc.d/titer runs titer (packaging/openbsd/titer.rc): titer -t, titer system
+    # apply (as root), titer; a reload: titer system apply, then SIGHUP; a stop that is not a restart's: titer system
+    # undo --stop. titer runs under titer-supervise (as the rc.d script's daemon; built for the lab with the lab's
+    # titer as TITER_BIN), as root: the rc.d script starts it as _titer, a user the lab does not name; enable, disable
+    # and set change nothing here. The Linux blocks' systemctl starts titer itself, as on Linux
+    PRELUDE += '''
+# the directories of the rc.d script's rc_pre and of the package: /var/run/titer and /var/log/titer _titer's (when the
+# system has the user)
+_rcdirs() {
+  if id _titer > /dev/null 2>&1; then chown _titer:_titer "$W/run" "$W/log"; fi
+}
+rcctl() {
+  case "$1 ${2:-}" in
+    "start titer") _stop; _RCPRE=_rcdirs _SUP="$W/bin/titer-supervise" _start ;;
+    "restart titer") _stop restart; _RCPRE=_rcdirs _SUP="$W/bin/titer-supervise" _start ;;
+    "stop titer") _stop ;;
+    "reload titer") "$TITER" system apply -c "$W/etc/titer.conf" >/dev/null || return 1; kill -HUP "$(cat "$W/titer.pid")" ;;
+    "check titer") if [ -s "$W/titer.pid" ] && kill -0 "$(cat "$W/titer.pid")" 2>/dev/null; then echo "titer(ok)"; else echo "titer(failed)"; return 1; fi ;;
+    "enable titer"|"disable titer"|"set titer") ;;
+    # an instance: a link /etc/rc.d/titer_NAME to the script, titer with /etc/titer/NAME.conf (started as the
+    # emulated titer@NAME starts it, without titer-supervise)
+    "start titer_"*|"restart titer_"*) _istop "${2#titer_}"; _istart "${2#titer_}" ;;
+    "stop titer_"*) _istop "${2#titer_}" ;;
+    "enable titer_"*|"disable titer_"*|"set titer_"*) ;;
+    *) echo "rcctl $*: not emulated by the test" >&2; return 1 ;;
+  esac
+}
+'''
+if netlab.FREEBSD:
+    # service(8) and sysrc(8) of the FreeBSD blocks, as /usr/local/etc/rc.d/titer runs titer (packaging/freebsd/titer.rc):
+    # titer -t, titer system apply (as root), titer under titer-supervise (built for the lab with the lab's titer as
+    # TITER_BIN); a reload: titer -t, titer system apply, then SIGHUP to the supervisor; a stop that is not a
+    # restart's: titer system undo --stop; an upgrade: SIGUSR2 to the supervisor, as titerctl upgrade does. titer
+    # runs as root: the rc.d script starts it as the user titer, which the lab does not name; sysrc changes nothing
+    # here. `service titer start PROFILE` is an instance (/usr/local/etc/titer/PROFILE.conf), started as the emulated
+    # titer@NAME starts it, without titer-supervise
+    PRELUDE += '''
+_supervisor() { pgrep -P "$(cat "$W/titer.pid")" -x titer-supervise; }
+service() {
+  [ "$1" = titer ] || { echo "service $*: not emulated by the test" >&2; return 1; }
+  case "${2:-}" in
+    start) if [ -n "${3:-}" ]; then _istop "$3"; _istart "$3"; else _stop; _SUP="$W/bin/titer-supervise" _start; fi ;;
+    restart) if [ -n "${3:-}" ]; then _istop "$3"; _istart "$3"; else _stop restart; _SUP="$W/bin/titer-supervise" _start; fi ;;
+    stop) if [ -n "${3:-}" ]; then _istop "$3"; else _stop; fi ;;
+    reload) "$TITER" -t -c "$W/etc/titer.conf" >/dev/null && "$TITER" system apply -c "$W/etc/titer.conf" >/dev/null &&
+            kill -HUP "$(_supervisor)" ;;
+    upgrade) "$TITER" -t -c "$W/etc/titer.conf" >/dev/null && "$TITER" system apply -c "$W/etc/titer.conf" >/dev/null &&
+             kill -USR2 "$(_supervisor)" ;;
+    configtest) "$TITER" -t -c "$W/etc/titer.conf" ;;
+    status) if [ -s "$W/titer.pid" ] && kill -0 "$(cat "$W/titer.pid")" 2>/dev/null; then echo "titer is running as pid $(cat "$W/titer.pid")."; else echo "titer is not running."; return 1; fi ;;
+    *) echo "service $*: not emulated by the test" >&2; return 1 ;;
+  esac
+}
+sysrc() { :; }
 '''
 
 
@@ -584,20 +828,53 @@ if PY:
 CLIENTBIN = os.path.join(W, "clientbin")
 os.makedirs(CLIENTBIN)
 BROWSERS = set()
-CHROME = next((c for c in ("google-chrome", "chromium-browser", "chromium") if shutil.which(c) and
+# (OpenBSD, FreeBSD: the package chromium, whose program is chrome)
+CHROME = next((c for c in ("google-chrome", "chromium-browser", "chromium") + (("chrome",) if not netlab.LINUX else ())
+               if shutil.which(c) and
                not os.path.realpath(shutil.which(c)).startswith("/snap/")), None)
+# OpenBSD: Chromium unveil(2)s its files: of the lab's paths only /tmp, where its profiles go (removed with the run)
+CHROME_TMP = W
+if CHROME and netlab.OPENBSD:
+    CHROME_TMP = tempfile.mkdtemp(prefix="titer-handbook-chrome-", dir="/tmp")
+    atexit.register(shutil.rmtree, CHROME_TMP, ignore_errors=True)
 if CHROME:
     spki = subprocess.run(f"openssl x509 -in {cert} -pubkey -noout | openssl pkey -pubin -outform der | "
-                          "openssl dgst -sha256 -binary | base64", shell=True, capture_output=True, text=True).stdout.strip()
+                          "openssl dgst -sha256 -binary | " + ("base64" if netlab.LINUX else "openssl base64"), shell=True, capture_output=True, text=True).stdout.strip()
     with open(os.path.join(CLIENTBIN, "google-chrome"), "w") as fh:
-        fh.write(f'#!/bin/sh\nd=$(mktemp -d "{W}/chrome.XXXXXX")\nexport HOME="$d"\n'
+        fh.write(f'#!/bin/sh\nd=$(mktemp -d "{CHROME_TMP}/chrome.XXXXXX")\nexport HOME="$d"\n'
                  f'exec {shutil.which(CHROME)} --no-sandbox --disable-gpu --no-first-run --disable-dev-shm-usage '
                  f'--disable-background-networking --disable-component-update --disable-sync --disable-domain-reliability '
                  f'--user-data-dir="$d" --ignore-certificate-errors-spki-list={spki} "$@"\n')
     os.chmod(os.path.join(CLIENTBIN, "google-chrome"), 0o755)
     BROWSERS.add("chrome")
-FIREFOX = os.path.expanduser(os.environ.get("TITER_FIREFOX") or "~/.cache/titer/firefox-esr/firefox/firefox")
-if os.access(FIREFOX, os.X_OK):
+FIREFOX = os.path.expanduser(os.environ.get("TITER_FIREFOX") or ("/usr/local/bin/firefox-esr" if netlab.OPENBSD else
+                                                                  "~/.cache/titer/firefox-esr/firefox/firefox"))
+if netlab.OPENBSD and os.access(FIREFOX, os.X_OK) and shutil.which("certutil"):
+    # OpenBSD: the package firefox-esr. No mount namespace for a policy of the lab's own: the profile a block names
+    # (--profile DIR) gets the lab CA in its certificate store (certutil of nss), as a user who imports it; HOME and
+    # the profiles in /tmp, which Firefox's unveil(2) allows. firefox-remote's own profile gets it the same way
+    FF_TMP = tempfile.mkdtemp(prefix="titer-handbook-firefox-", dir="/tmp")
+    atexit.register(shutil.rmtree, FF_TMP, ignore_errors=True)
+    with open(os.path.join(CLIENTBIN, "firefox"), "w") as fh:
+        fh.write(f'''#!/bin/sh
+prev=
+for a in "$@"; do
+  if [ "$prev" = --profile ]; then
+    [ -f "$a/cert9.db" ] || certutil -N -d "sql:$a" --empty-password
+    certutil -A -d "sql:$a" -n "titer handbook lab CA" -t C,, -i {cacert}
+  fi
+  prev=$a
+done
+export HOME="$(mktemp -d "{FF_TMP}/home.XXXXXX")" TMPDIR="{FF_TMP}"
+exec {FIREFOX} --no-remote "$@"
+''')
+    os.chmod(os.path.join(CLIENTBIN, "firefox"), 0o755)
+    with open(os.path.join(CLIENTBIN, "firefox-remote"), "w") as fh:
+        fh.write(f'#!/bin/sh\nexport TITER_FIREFOX="{CLIENTBIN}/firefox" TMPDIR="{FF_TMP}"\n'
+                 f'exec {sys.executable} -I {HERE}/marionette.py "$@"\n')
+    os.chmod(os.path.join(CLIENTBIN, "firefox-remote"), 0o755)
+    BROWSERS.add("firefox")
+elif os.access(FIREFOX, os.X_OK) and netlab.LINUX:
     dist = os.path.join(W, "firefox-distribution")
     os.makedirs(dist)
     with open(os.path.join(dist, "policies.json"), "w") as fh:
@@ -635,14 +912,15 @@ def run_block(where, text, python=False):
         env["PATH"] = CLIENTBIN + ":" + env["PATH"]
         return lab.client.run("bash", "-e", "-c", body, check=False, timeout=120, env=env)
     env["PATH"] = os.path.join(W, "bin") + ":" + env["PATH"]       # titer and titerctl, as installed
+    if netlab.OPENBSD:                              # an ordinary user of the system: nobody
+        return subprocess.run(["bash", "-e", "-c", body], capture_output=True, text=True, timeout=120, cwd="/",
+                              env=dict(env, HOME="/var/empty"), user="nobody", group="nobody", extra_groups=[])
     return subprocess.run(["setpriv", "--reuid", "1", "--regid", "1", "--clear-groups", "bash", "-e", "-c", body],
                           capture_output=True, text=True, timeout=120, env=env, cwd="/")
 
 
-def reset():
-    """a clean machine for the next document: titer stopped, firewall, policy routes and the lab's files gone"""
-    subprocess.run(["bash", "-c", PRELUDE + "_stop"], capture_output=True, text=True, timeout=30)
-    kill_titer()
+def reset_linux():
+    """nftables, policy routes and routes the chapters added"""
     subprocess.run(["nft", "flush", "ruleset"], capture_output=True)
     for fam in ("-4", "-6"):                    # a default route a chapter added (chapter 14: over wan2)
         subprocess.run(["ip", fam, "route", "flush", "exact", "default"], capture_output=True)
@@ -655,8 +933,24 @@ def reset():
                                                                  capture_output=True, text=True).stdout):
             if table not in ("102",):           # 102: the lab's own (none here; kept for a routing lab)
                 subprocess.run(["ip", fam, "route", "flush", "table", table], capture_output=True)
+
+
+def reset():
+    """a clean machine for the next document: titer stopped, firewall, policy routes and the lab's files gone"""
+    subprocess.run(["bash", "-c", PRELUDE + "_stop"], capture_output=True, text=True, timeout=30)
+    kill_titer()
+    if netlab.OPENBSD:                          # pf: the test anchors titer system apply and titer-opener load
+        for a in netlab.PF_TITER_ANCHORS:       # (PF_ANCHOR_TEST); the lab's own anchor stays
+            for what in ("rules", "Tables"):
+                subprocess.run(["pfctl", "-q", "-a", a, "-F", what], capture_output=True)
+        wan2_home()
+    elif netlab.FREEBSD:                        # pf of the router's vnet: the anchor titer, and the states of a chapter
+        subprocess.run(["pfctl", "-q", "-a", "titer", "-F", "all"], capture_output=True)
+        subprocess.run(["pfctl", "-q", "-F", "states"], capture_output=True)
+    else:
+        reset_linux()
     if REDIS:                                   # Redis as new: no keys, no users but default
-        subprocess.run(["chroot", REDIS_ROOT, "/usr/local/bin/redis-cli", "-h", "10.2.0.6", "eval",
+        subprocess.run((["redis-cli"] if REDIS_PKG else ["chroot", REDIS_ROOT, "/usr/local/bin/redis-cli"]) + ["-h", "10.2.0.6", "eval",
                         "for _, u in ipairs(redis.call('acl', 'users')) do if u ~= 'default' then "
                         "redis.call('acl', 'deluser', u) end end redis.call('flushall') return 1", "0"],
                        capture_output=True, text=True)
@@ -678,7 +972,25 @@ def reset():
             pass
 
 
-BLOCK = re.compile(r"sh lab (router|client|local)(?: needs=(\S+))?")
+BLOCK = re.compile(r"sh lab (router|client|local)(?: needs=(\S+))?(?: os=(\S+))?")
+# programs that only Linux has, named in the reason a block of os=linux is skipped elsewhere
+LINUX_PROGRAMS = ("nft", "iptables", "ip", "ss", "systemctl", "systemd-run", "journalctl", "setpriv", "nsenter",
+                  "runuser", "resolvectl", "sysctl net.ipv4", "/proc/", "networkctl", "unshare")
+
+
+def other_form(blocks, i):
+    """the systems of the os= blocks that follow block i as its other forms (the next lab blocks with os= naming other
+    systems than block i)"""
+    mine = set(BLOCK.fullmatch(blocks[i].group(1).strip()).group(3).split(","))
+    found = []
+    for m in blocks[i + 1:]:
+        w = BLOCK.fullmatch(m.group(1).strip())
+        if m.group(1).strip() == "":
+            continue
+        if not w or not w.group(3) or mine & set(w.group(3).split(",")):
+            break
+        found += w.group(3).split(",")
+    return found
 
 
 def run_document(path, doc, report=True):
@@ -696,31 +1008,64 @@ def run_document(path, doc, report=True):
             continue
         where = w.group(1)
         name = f"{rel}:{line} {label} ({where})"
+        nxt = blocks[i + 1] if i + 1 < len(blocks) else None
+        if nxt and nxt.group(1).strip() and not BLOCK.fullmatch(nxt.group(1).strip()) and doc[m.end():nxt.start()].strip() == "":
+            # a fence with an info string after a lab block is no expected output: nothing would be compared
+            if report:
+                check(f"{name}: the expected output opens with a bare fence",
+                      False, f"line {line + doc.count(chr(10), m.start(), nxt.start())}: the block after it opens with"
+                      f" ```{nxt.group(1).strip()}; the output of a lab block is a block without an info string")
+            bad += 1
+            continue
+        systems = w.group(3).split(",") if w.group(3) else None
+        if systems and SYSTEM not in systems:
+            used = [p for p in LINUX_PROGRAMS if re.search(r"(^|[\s|;&(`$])" + re.escape(p) + r"(\s|$)", body, re.M)
+                    or (p.startswith("/") and p in body)]
+            alt = [o for o in other_form(blocks, i) if o == SYSTEM]
+            # the measured reason a block has no form for this system: a comment <!-- lab SYSTEM: REASON --> between
+            # the block before and this one
+            why = re.findall(r"<!-- lab " + SYSTEM + r": (.*?) -->", doc[blocks[i - 1].end() if i else 0:m.start()], re.S)
+            # on Linux the forms of the BSDs are no test left out: they run on those systems' gates (integ-openbsd and
+            # the FreeBSD gate), so they are named as such instead of as a skip
+            lead = "ELSEWHERE" if SYSTEM == "linux" and "linux" not in systems else "SKIP"
+            print(f"{lead} {name}: the {'/'.join(systems)} form of the example"
+                  + (f" (it uses {', '.join(used)})" if used and systems == ["linux"] else "")
+                  + (f"; its {SYSTEM} form follows" if alt else f"; no {SYSTEM} form: {' '.join(why[-1].split())}" if why
+                     else f"; the handbook has no {SYSTEM} form of it"))
+            continue
         needs = w.group(2).split(",") if w.group(2) else []
         feats = [n for n in needs if not n.startswith("py:")]
         mods = [n[3:] for n in needs if n.startswith("py:")]
         if "redis" in feats and not REDIS:
-            print(f"SKIP {name}: needs the files of the docker image {REDIS_IMAGE} ({REDIS_ROOT})")
+            print(f"SKIP {name}: " + (f"needs the files of the docker image {REDIS_IMAGE} ({REDIS_ROOT})" if netlab.LINUX
+                  else "needs the package redis (redis-server, redis-cli)"))
             continue
         if [b for b in feats if b in ("chrome", "firefox") and b not in BROWSERS]:
-            print(f"SKIP {name}: needs {' and '.join(b for b in feats if b in ('chrome', 'firefox'))} (Google Chrome "
-                  f"not as a snap; Firefox at {FIREFOX})")
+            print(f"SKIP {name}: needs {' and '.join(b for b in feats if b in ('chrome', 'firefox'))} " +
+                  (f"(Google Chrome not as a snap; Firefox at {FIREFOX})" if netlab.LINUX else
+                   f"(the packages chromium for chrome, firefox-esr at {FIREFOX} and nss's certutil for firefox)"
+                   if netlab.OPENBSD else
+                   f"(the {SYSNAME} lab has the package chromium for chrome; its Firefox wrapper is Linux's: Mozilla's "
+                   "tarball, its policy bind-mounted in a mount namespace)"))
             continue
-        if "user" in feats and not MORE_IDS:
-            print(f"SKIP {name}: needs the user titer (no subordinate uids for the lab)")
+        if "user" in feats and not MORE_IDS and not USER_STANDIN:
+            print(f"SKIP {name}: needs the user titer " + ("(no subordinate uids for the lab)" if netlab.LINUX else
+                  f"(the {SYSTEM} lab runs titer as root: without a mount namespace it names no user titer)"))
             continue
         feats = [f for f in feats if f not in ("redis", "chrome", "firefox", "user")]
         if [f for f in feats if f not in FEATURES]:
             print(f"SKIP {name}: needs a titer built with {','.join(f for f in feats if f not in FEATURES)}")
             continue
         if [m for m in mods if m not in PY_MODULES]:
-            print(f"SKIP {name}: needs the python modules {','.join(mods)} ({AIOQUIC_PY})")
+            print(f"SKIP {name}: needs the python modules {','.join(mods)} " +
+                  (f"({AIOQUIC_PY})" if netlab.LINUX else
+                   f"({PY} has no module " + ", ".join(m for m in mods if m not in PY_MODULES) +
+                   ": the packages py3-" + ", py3-".join(m for m in mods if m not in PY_MODULES) + " are not installed)"))
             continue
-        nxt = blocks[i + 1] if i + 1 < len(blocks) else None
         want = None
         if nxt and nxt.group(1).strip() == "" and doc[m.end():nxt.start()].strip() == "":
             want = subst(nxt.group(2))
-        if where == "local" and not MORE_IDS:
+        if where == "local" and not MORE_IDS and not netlab.OPENBSD:
             print(f"SKIP {name}: no subordinate uids for a second user")
             continue
         deadline = time.time() + (5 if where == "router" and want is not None else 0)
@@ -750,6 +1095,16 @@ fx_out = re.search(r"^```sh lab client\n.*?^```\n```\n(.*?)^```", fx, re.M | re.
 changed = fx[:fx_out.start(1)] + fx_out.group(1).replace("200", "201", 1) + fx[fx_out.end(1):]
 check("harness: the fixture with one character of its documented output changed fails",
       fx_out is not None and "200" in fx_out.group(1) and run_document(FIXTURE, changed, report=False) == 1)
+reset()
+FENCE_FX = """```sh lab client
+printf '2\\n'
+```
+```2
+```
+"""
+check("harness: an expected output opened with an info string (```2) is refused, as no output is compared",
+      run_document("fence-fixture.md", FENCE_FX, report=False) == 1 and
+      run_document("fence-fixture.md", FENCE_FX.replace("```2\n", "```\n2\n"), report=False) == 0)
 reset()
 
 # the emulated unit runs titer as the packaged one does: as titer, with CAP_NET_BIND_SERVICE alone, the lab's files

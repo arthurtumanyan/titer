@@ -182,7 +182,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' --socks4 192.168.1.1:1080 https://www.
 
 Firefox with the settings of the dialog in a `user.js`:
 
-```sh lab client needs=firefox
+```sh lab client needs=firefox os=linux
 p=$(mktemp -d)
 cat > "$p/user.js" <<'EOF'
 user_pref("network.proxy.type", 1);
@@ -196,6 +196,24 @@ ls "$p/page.png" | wc -l
 ```
 ```
 1
+```
+
+On OpenBSD, wc(1) pads its count to eight places:
+
+```sh lab client needs=firefox os=openbsd
+p=$(mktemp -d)
+cat > "$p/user.js" <<'EOF'
+user_pref("network.proxy.type", 1);
+user_pref("network.proxy.socks", "192.168.1.1");
+user_pref("network.proxy.socks_port", 1080);
+user_pref("network.proxy.socks_version", 5);
+user_pref("network.proxy.socks_remote_dns", true);
+EOF
+firefox --headless --profile "$p" --screenshot "$p/page.png" https://www.example.com/ > /dev/null 2>&1
+ls "$p/page.png" | wc -l
+```
+```
+       1
 ```
 
 UDP: a DNS query to the site's resolver passes, one to another server and one to a name of a tracker are dropped (the client gets no answer):
@@ -255,12 +273,22 @@ answer from 9.9.9.9: NOERROR, 1 record(s)
 
 A SOCKS connection's line is that of any other listener; an association's line has `udp` and the bytes of the datagrams, the login as `user=`:
 
-```sh lab router
+```sh lab router os=linux
 grep 'user=alice' /var/log/titer/access.log | awk '{ print $2, $6, $8 }' | sort | uniq -c
 ```
 ```
       1 socks tls ok
       1 socks udp ok
+```
+
+On OpenBSD and FreeBSD, uniq(1) pads its counts to four places:
+
+```sh lab router os=openbsd,freebsd
+grep 'user=alice' /var/log/titer/access.log | awk '{ print $2, $6, $8 }' | sort | uniq -c
+```
+```
+   1 socks tls ok
+   1 socks udp ok
 ```
 
 The refused requests: `auth-required` (no or a wrong login, SOCKS 4 while logins are needed) and `bad-request` (neither SOCKS5 nor SOCKS 4, a bad message, or no complete handshake within `hello_timeout`). Denied UDP destinations are logged by titer (`socks udp ...`) and counted in no metric of their own; the association's line counts its datagrams. The metrics of chapters 3 and 4 apply (`titer_connections_*`, `titer_user_*` per login):

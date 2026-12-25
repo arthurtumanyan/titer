@@ -77,9 +77,9 @@ check "install $kind" install
 check "titer has the feature firewall" sh -c 'titer -V | grep -q "^features:.* firewall"'
 mkdir -p /etc/titer
 cat > /etc/titer/titer.conf <<'EOF'
-listen 0.0.0.0:9443 tproxy name=lan
-listen 0.0.0.0:4433 quic name=quic
-listen 127.0.0.1:8444 transparent name=local
+listen 0.0.0.0:299 tproxy name=lan
+listen 0.0.0.0:299 quic name=quic
+listen 127.0.0.1:298 transparent name=local
 firewall yes
 firewall_interfaces any
 forwarding ipv4

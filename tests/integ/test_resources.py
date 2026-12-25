@@ -246,6 +246,10 @@ for call, spare in (("socket", 1), ("pipe2", 3)) if netlab.LINUX else (("socket"
         # as the build's owner: titer as root raises its hard limit at the start
         t.terminate()
         t.wait(10)
+        if os.stat(TITER).st_uid == 0:          # (a build relinked by root, as make integ run as root relinks titer)
+            check("the build's owner is not root: titer as root raises the limit the check sets", False,
+                  f"{TITER} is owned by root")
+            break
         t, d = start_titer("", 1, unpriv=True)
         if t.poll() is not None:
             check("titer started as the build's owner", False, open(os.path.join(d, "err")).read()[-600:])
@@ -275,7 +279,8 @@ for call, spare in (("socket", 1), ("pipe2", 3)) if netlab.LINUX else (("socket"
         return counted()
     lines, total = settle(100)
     check(f"100 connections that fail at {call}(2), then none: the count held back is written by the worker "
-          "within 3 s (the lines account for all 100)", total == 100, (lines, total))
+          "within 3 s (the lines account for all 100)", total == 100,
+          (lines, total, n, netlab.open_fds(t.pid), open(os.path.join(d, "err")).read()[-600:]))
     fetch(f"{call}100.example")                 # one more, after the failures had stopped
     lines, total = settle(101)
     secs = time.monotonic() - t0

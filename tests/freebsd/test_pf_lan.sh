@@ -68,10 +68,10 @@ host *.test.example proto quic alpn h3 -> allow log
 listener t,t6 -> allow
 C
 cat > $D/titer.conf <<C
-listen 0.0.0.0:4433 quic name=q
-listen [::]:4433 quic name=q6
-listen 0.0.0.0:18080 transparent name=t
-listen [::]:18080 transparent name=t6
+listen 0.0.0.0:299 quic name=q
+listen [::]:299 quic name=q6
+listen 0.0.0.0:299 transparent name=t
+listen [::]:299 transparent name=t6
 rules $D/rules
 default deny
 firewall yes
@@ -100,11 +100,11 @@ printf 'anchor "titer"\npass all\n' > $D/pf.conf; jexec r pfctl -q -f $D/pf.conf
 out=$(jexec r $J $T system apply -c $D/titer.conf 2>&1); rc=$?
 echo "$out" | sed 's/^/     /'
 ck "the apply loads the UDP redirects to the quic listeners: inet to 127.0.0.1, inet6 to the interface's own address" "$([ $rc = 0 ] &&
-    rules | grep -q "pass in quick on $E0 inet proto udp .* port = https .*rdr-to 127.0.0.1 port 4433" &&
-    rules | grep -q "pass in quick on $E0 inet6 proto udp .* port = https .*rdr-to ($E0) port 4433" && echo 1)"
+    rules | grep -q "pass in quick on $E0 inet proto udp .* port = https .*rdr-to 127.0.0.1 port 299" &&
+    rules | grep -q "pass in quick on $E0 inet6 proto udp .* port = https .*rdr-to ($E0) port 299" && echo 1)"
 ck "the TCP redirects: inet to 127.0.0.1, inet6 to the interface's own address" "$(
-    rules | grep -q "pass in quick on $E0 inet proto tcp .* port = http .*rdr-to 127.0.0.1 port 18080" &&
-    rules | grep -q "pass in quick on $E0 inet6 proto tcp .* port = http .*rdr-to ($E0) port 18080" && echo 1)"
+    rules | grep -q "pass in quick on $E0 inet proto tcp .* port = http .*rdr-to 127.0.0.1 port 299" &&
+    rules | grep -q "pass in quick on $E0 inet6 proto tcp .* port = http .*rdr-to ($E0) port 299" && echo 1)"
 ck "the HTTP/3 server is ready" "$(grep -q ready $D/srv.log && echo 1)"
 
 jexec r $J $T -c $D/titer.conf 2>$D/run/error.log & sleep 2

@@ -99,13 +99,28 @@ static void syslog_send(int level, const char *msg, size_t len)
     }
 }
 
-/* OpenBSD: sendsyslog(2), which needs no socket, no path and nothing beyond pledge "stdio". */
+/* OpenBSD: sendsyslog(2), which needs no socket, no path and nothing beyond pledge "stdio"; but the kernel hands its
+ * lines only to a running syslog daemon (none registered: they are dropped). The daemon's /dev/log is reached once,
+ * at the first open (the start, before pledge and unveil), as elsewhere: titer does not start without it. */
 static bool syslog_open(char *err, size_t errlen, const char *who)
 {
 #ifdef __OpenBSD__
-    (void)err;
-    (void)errlen;
-    (void)who;
+    static bool reached;
+    if (reached)
+        return true;
+    int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) {
+        snprintf(err, errlen, "%s syslog: socket: %s", who, strerror(errno));
+        return false;
+    }
+    struct sockaddr_un sun = { .sun_family = AF_UNIX, .sun_path = SYSLOG_PATH };
+    int r = connect(s, (struct sockaddr *)&sun, sizeof sun), e = errno;
+    close(s);
+    if (r) {
+        snprintf(err, errlen, "%s syslog: %s: %s", who, SYSLOG_PATH, strerror(e));
+        return false;
+    }
+    reached = true;
     return true;
 #endif
     if (g_syslog >= 0)

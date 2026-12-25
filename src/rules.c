@@ -1344,9 +1344,9 @@ bool facts_parse(const char *text, uint16_t now_mow, facts_buf *fb, char *err, s
                 return fail(err, errlen, "host '%.64s' is not a valid hostname", v);
             f->host = fb->host;
         } else if (!strcmp(k, "client")) {
-            if (inet_pton(AF_INET, v, f->client) == 1) {
+            if (ip_pton(AF_INET, v, f->client) == 1) {
                 f->family = AF_INET;
-            } else if (inet_pton(AF_INET6, v, f->client) == 1) {
+            } else if (ip_pton(AF_INET6, v, f->client) == 1) {
                 f->family = AF_INET6;
             } else {
                 return fail(err, errlen, "client '%.64s' is not an IP address", v);
@@ -1358,9 +1358,9 @@ bool facts_parse(const char *text, uint16_t now_mow, facts_buf *fb, char *err, s
             f->udp_port = (uint16_t)port;
         } else if (!strcmp(k, "dst")) {
             struct sockaddr_storage ss = { 0 };
-            if (inet_pton(AF_INET, v, &((struct sockaddr_in *)&ss)->sin_addr) == 1)
+            if (ip_pton(AF_INET, v, &((struct sockaddr_in *)&ss)->sin_addr) == 1)
                 ss.ss_family = AF_INET;
-            else if (inet_pton(AF_INET6, v, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1)
+            else if (ip_pton(AF_INET6, v, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1)
                 ss.ss_family = AF_INET6;
             else
                 return fail(err, errlen, "dst '%.64s' is not an IP address", v);

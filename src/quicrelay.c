@@ -283,8 +283,10 @@ static int open_sock(const listener_cfg *l, char *err, size_t errlen)
         (v6 && (setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) != 0 ||
                 setsockopt(fd, IPPROTO_IPV6, IPV6_RECVDSTPORT, &one, sizeof one) != 0))) {
 #else
+    /* SO_REUSEPORT only once bound (below): a port another socket holds, a running titer's listener included, is
+     * refused at the bind as on Linux (EADDRINUSE); FreeBSD looks at the bound socket's option when a flow's socket
+     * binds the same address and port later */
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0 ||
         (!v6 && setsockopt(fd, IPPROTO_IP, IP_RECVDSTADDR, &one, sizeof one) != 0) ||
         (v6 && setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) != 0)) {
 #endif
@@ -298,6 +300,13 @@ static int open_sock(const listener_cfg *l, char *err, size_t errlen)
         close(fd);
         return -1;
     }
+#if !defined(__linux__) && !defined(__OpenBSD__)
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
+        snprintf(err, errlen, "listen %s quic: SO_REUSEPORT: %s", a, strerror(errno));
+        close(fd);
+        return -1;
+    }
+#endif
     return fd;
 }
 

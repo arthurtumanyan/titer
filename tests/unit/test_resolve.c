@@ -3,7 +3,8 @@
  * Resolver queue: cancelling a job of a connection that is gone. resolve.c is built into the
  * test with a getaddrinfo of its own: names starting with "block" wait until released, so the
  * threads can be kept busy and jobs left waiting in the queue, and a pthread_create that counts the
- * resolver threads still running.
+ * resolver threads still running (resolve_stop joins the idle ones: none is still ending when the
+ * process exits).
  */
 #include <netdb.h>
 #include <poll.h>
@@ -109,19 +110,6 @@ static void wait_running(int n)
     pthread_mutex_unlock(&f_mu);
 }
 
-/* Waits until every resolver thread has returned (they are detached), at most `ms` milliseconds;
- * true when they all did. */
-static bool threads_end(int ms)
-{
-    for (int waited = 0;; waited += 10) {
-        if (atomic_load(&f_live) == 0)
-            return true;
-        if (waited >= ms)
-            return false;
-        poll(NULL, 0, 10);
-    }
-}
-
 int main(void)
 {
     CHECK(evq_wake_open(g_wake) == 0);
@@ -187,8 +175,10 @@ int main(void)
     CHECK_EQ(collect(1, &cancelled), 1);
     CHECK_EQ(cancelled, 1);
 
-    /* a lookup that finishes after resolve_stop is not delivered (the worker's queue may be
-     * freed by then), and nothing new is taken; the threads end once they are idle */
+    /* resolve_stop: the idle threads have ended when it returns (joined, so none is still ending when the process
+     * exits); the one in a lookup is not waited for. Its lookup, finished after resolve_stop, is not delivered (the
+     * worker's queue may be freed by then), and the thread does not exit but waits for the process to end. Nothing
+     * new is taken. */
     pthread_mutex_lock(&f_mu);
     f_open = false;
     pthread_mutex_unlock(&f_mu);
@@ -197,6 +187,7 @@ int main(void)
     wait_running(1);
     CHECK_EQ(atomic_load(&f_live), RES_THREADS);
     resolve_stop();
+    CHECK_EQ(atomic_load(&f_live), 1);              /* the RES_THREADS - 1 idle ones were joined */
     res_job *after = job("after.test");
     CHECK(!resolve_submit(after));
     free(after);
@@ -204,14 +195,27 @@ int main(void)
     f_open = true;
     pthread_cond_broadcast(&f_cond);
     pthread_mutex_unlock(&f_mu);
-    CHECK(threads_end(5000));
+    bool parked = false;
+    for (int tries = 0; tries < 500 && !parked; tries++) {   /* the held lookup returns: at most 5 s */
+        pthread_mutex_lock(&f_mu);
+        parked = f_running == 0;
+        pthread_mutex_unlock(&f_mu);
+        pthread_mutex_lock(&g_mu);
+        for (unsigned i = 0; i < g_threads; i++)
+            parked = parked && !g_busy[i];   /* cleared under the lock it then waits with */
+        pthread_mutex_unlock(&g_mu);
+        if (!parked)
+            poll(NULL, 0, 10);
+    }
+    CHECK(parked);
+    CHECK_EQ(atomic_load(&f_live), 1);              /* it waits, it does not exit */
     pthread_mutex_lock(&q.mu);
     CHECK(q.head == NULL);
     pthread_mutex_unlock(&q.mu);
-    pthread_mutex_lock(&g_mu);                      /* the threads' last lock: they are done with it */
+    pthread_mutex_lock(&g_mu);
     CHECK_EQ(g_n, 0);
     pthread_mutex_unlock(&g_mu);
-    free(late);                                     /* dropped by the thread, not freed */
+    CHECK_EQ(f_calls, RES_THREADS + 3);             /* after.test was never looked up */
 
     evq_wake_close(g_wake);
     return T_DONE();

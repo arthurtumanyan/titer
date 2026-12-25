@@ -132,7 +132,9 @@ def start(rules, extra="", listen=None):
 
 def stop(p):
     p.terminate()
-    check("SIGTERM: exit 0", p.wait(5) == 0)
+    rc = p.wait(5)
+    tail = "".join(open(ERR).readlines()[-40:]) if os.path.exists(ERR) else ""
+    check("SIGTERM: exit 0", rc == 0, f"exit {rc}; the last lines of titer's log:\n{tail}")
 
 
 # the client: MODE (connect, socks, direct) to ADDR port PORT, then TLS with server name NAME (or plain HTTP with
