@@ -5,9 +5,9 @@
 # checked on this machine with the script's functions unchanged: while one runs, the script's stop and failed start
 # keep the system changes of titer system apply (titer(8) "SYSTEM CHANGES"). Only a process that runs the script's
 # $command, with the real uid of root or of TITER_USER, counts; a command line written to look like titer's, or
-# $command run by another user (checked when run as root), does not. $command here is a copy of head(1), which
+# $command run by another user (checked when run as root), does not. $command here is a stand-in (below) that
 # "-c 1" keeps waiting on a pipe, so that no titer has to start; TITER_CONF is "1".
-#   packaging/test-openrc-running.sh [titer.initd]      (exit 77: no /proc or no python3)
+#   packaging/test-openrc-running.sh [titer.initd]      (exit 77: no /proc, no python3, or no stand-in)
 # proves: F-SYSCHANGE
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,8 +21,16 @@ fi
 T=$(mktemp -d)
 trap 'exec 3>&-; kill $(jobs -p) 2> /dev/null; rm -rf "$T"' EXIT
 chmod 755 "$T"
-HEAD=$(command -v head)
-cp -L "$HEAD" "$T/titer"
+# a stand-in that "-c 1" keeps waiting on a pipe under another name: a copy of head(1) where the copy runs under that
+# name; a multi-call coreutils or busybox (one binary that takes the program from its name: Ubuntu 26.04, Alpine)
+# does not, and a stand-in of a few lines is compiled with the C compiler of the tests instead
+stub() {
+	cp -L "$(command -v head)" "$1" && "$1" -c 1 < /dev/null > /dev/null 2>&1 && return 0
+	printf '#include <unistd.h>\nint main(void) { char c; return read(0, &c, 1) < 0; }\n' > "$T/stub.c" \
+		&& "${CC:-cc}" -o "$1" "$T/stub.c" 2> /dev/null && "$1" -c 1 < /dev/null
+}
+stub "$T/titer" || { echo "test-openrc-running: skipped (no head(1) that runs under another name, no C compiler)"; exit 77; }
+stub "$T/other" || { echo "FAIL: the stand-in of another program was not made"; exit 1; }
 mkfifo "$T/in"
 exec 3<> "$T/in"                                    # held open: head -c 1 waits on it
 
@@ -49,12 +57,12 @@ started() {
 }
 gone() { kill "$P" 2> /dev/null; wait "$P" 2> /dev/null; rm -f "$pidfile"; }
 # a process of another program whose command line is "$command -c 1" (argv[0] chosen at exec)
-spoof() { python3 -I -c 'import os, sys; os.execv(sys.argv[1], sys.argv[2:])' "$HEAD" "$command" -c 1 <&3 & started; }
+spoof() { python3 -I -c 'import os, sys; os.execv(sys.argv[1], sys.argv[2:])' "$T/other" "$command" -c 1 <&3 & started; }
 
 not_runs "nothing running"
 
 spoof
-not_runs "a process of head(1) with the command line \"$command -c 1\""
+not_runs "a process of another program with the command line \"$command -c 1\""
 echo "$P" > "$pidfile"
 not_runs "... and named by the pid file"
 gone
