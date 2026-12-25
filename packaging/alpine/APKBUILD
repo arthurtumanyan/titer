@@ -3,7 +3,7 @@
 # Alpine Linux package (docs/INSTALL.md "Alpine"); built by "make apk" and packaging/docker-test.sh.
 # titer provides titer-bin; titer-openrc and titer-monitoring need titer-bin, titer-doc comes with it.
 pkgname=titer
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=0
 pkgdesc="Hostname-aware traffic router that never decrypts"
 url="https://titer.network"

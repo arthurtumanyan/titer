@@ -28,7 +28,7 @@ Packages for Fedora, RHEL, CentOS Stream, Debian, Ubuntu and Alpine install tite
 titer -V | head -1
 ```
 ```
-titer 1.1.0
+titer 1.1.1
 ```
 
 A configuration and its rules are checked without starting anything:

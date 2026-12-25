@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- The tests and documentation examples that failed in other build systems than the release's own pass there: the handbook's `pages_host` example names its DNS upstream (a COPR build root has none in /etc/resolv.conf), and the tests no longer depend on the C library's error texts, on head(1) being its own program or on the version 1.0.0. titer itself is unchanged.
+
 ## 1.1.0
 
 - titer builds and runs on OpenBSD with the system's own interfaces: kqueue for every thread's events, `SO_SPLICE` for the zero-copy relay, pf `divert-to` for transparent and tproxy listeners, `SO_BINDANY` for `keep_client_ip` (root only), `IP_RECVDSTADDR` for dns listeners, kqueue `EVFILT_VNODE` for the rule and list files, `SO_PEERCRED` (`struct sockpeercred`) for the control socket, sendsyslog for syslog and arc4random for random bytes; `seccomp` and `landlock` become pledge(2) and unveil(2). The features `upgrade`, `quic` and `firewall`, and the rule words `dev` and `mark`, stay Linux only. `gmake install-openbsd` installs an rc.d script, and packaging/openbsd has a port skeleton (docs/INSTALL.md "OpenBSD"). `keepalive` sets only `SO_KEEPALIVE` there (the times are the system's sysctl values); a reload cannot change listeners or raise the open-file limit (no binary upgrade; pledge(2) leaves out `proc`). What was run on OpenBSD 8.0 and what needs root is in docs/openbsd/STATUS.md (tests/openbsd/smoke.sh). On Linux nothing changes: the event code moved behind src/evq.c, with the same epoll and eventfd calls and messages.
