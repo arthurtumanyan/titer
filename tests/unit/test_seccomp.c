@@ -24,11 +24,16 @@
 #include <time.h>
 #include <stdlib.h>
 #include <net/if.h>
+#include <grp.h>
+#include <netdb.h>
+#include <pwd.h>
+#include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <linux/audit.h>
@@ -416,6 +421,84 @@ static int ioctls(void)
     return 13;                                      /* not reached: SIGSYS */
 }
 
+/* the C library's lookups read and set extended attributes through systemd's nss-resolve (names) and nss-systemd
+ * (users, groups): they tag their socket to systemd-resolved or systemd-userdbd with user.varlink (systemd 262).
+ * Those calls fail with EOPNOTSUPP, which the modules take as "not supported" and stop trying, and titer goes on;
+ * on another thread too. Where nsswitch.conf names the module and its daemon's socket exists, lookups through it
+ * are made: _localdnsstub (systemd-resolved's own address, expected) and a name of .invalid (no network); a user
+ * and a group no file holds */
+static void *xattr_calls_thread(void *arg)
+{
+    int s = *(int *)arg;
+    char v[16];
+    long r = fgetxattr(s, "user.varlink", v, sizeof v) == -1 && errno == EOPNOTSUPP &&
+             fsetxattr(s, "user.varlink", "x", 1, 0) == -1 && errno == EOPNOTSUPP;
+    return (void *)r;
+}
+
+/* the database's line of nsswitch.conf names the module, and the daemon's socket exists */
+static bool nss_module_here(const char *db, const char *module, const char *socket_path)
+{
+    FILE *fp = fopen("/etc/nsswitch.conf", "r");
+    char line[512], word[64];
+    bool named = false;
+    snprintf(word, sizeof word, " %s", module);
+    while (fp && fgets(line, sizeof line, fp))
+        if (!strncmp(line, db, strlen(db)) && line[strlen(db)] == ':') {
+            line[strcspn(line, "\n")] = ' ';
+            for (char *p = line; (p = strstr(p, word)); p++)
+                named |= p[strlen(word)] == ' ' || p[strlen(word)] == '\t';
+        }
+    if (fp)
+        fclose(fp);
+    return named && access(socket_path, F_OK) == 0;
+}
+
+static int xattrs(void)
+{
+    bool resolve = nss_module_here("hosts", "resolve", "/run/systemd/resolve/io.systemd.Resolve");
+    bool userdb = nss_module_here("passwd", "systemd", "/run/systemd/userdb/io.systemd.Multiplexer");
+    if (!seccomp_apply(SC_YES, false, err, sizeof err))
+        return 10;
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    char v[16];
+    if (s < 0)
+        return 11;
+    if (fgetxattr(s, "user.testxxx", v, sizeof v) != -1 || errno != EOPNOTSUPP ||
+        fsetxattr(s, "user.testxxx", "x", 1, 0) != -1 || errno != EOPNOTSUPP ||
+        getxattr("/proc/self/exe", "user.x", v, sizeof v) != -1 || errno != EOPNOTSUPP ||
+        lgetxattr("/proc/self/exe", "user.x", v, sizeof v) != -1 || errno != EOPNOTSUPP ||
+        setxattr("/proc/self/exe", "user.x", "x", 1, 0) != -1 || errno != EOPNOTSUPP ||
+        lsetxattr("/proc/self/exe", "user.x", "x", 1, 0) != -1 || errno != EOPNOTSUPP)
+        return 12;
+    pthread_t th;
+    void *ok = NULL;
+    if (pthread_create(&th, NULL, xattr_calls_thread, &s) != 0 || pthread_join(th, &ok) != 0 || !ok)
+        return 13;
+    close(s);
+    if (resolve) {
+        struct addrinfo h = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res = NULL;
+        for (int i = 0; i < 2; i++) {               /* the second after nss-resolve has its answer cached */
+            if (getaddrinfo("_localdnsstub", "53", &h, &res) != 0 || !res)
+                return 14;
+            freeaddrinfo(res);
+            res = NULL;
+            if (getaddrinfo("titer-seccomp-test.invalid", "443", &h, &res) == 0)
+                freeaddrinfo(res);
+        }
+        fputs("xattrs: _localdnsstub found and a .invalid name looked up through nss-resolve\n", stderr);
+    } else
+        fputs("xattrs: no nss-resolve here, the name lookups are not made\n", stderr);
+    if (userdb) {
+        for (int i = 0; i < 2; i++)
+            if (getpwnam("titer-seccomp-test-user") || getgrgid(4000000007u))
+                return 15;
+        fputs("xattrs: an unknown user and group looked up through nss-systemd\n", stderr);
+    } else
+        fputs("xattrs: no nss-systemd here, the user and group lookups are not made\n", stderr);
+    return 0;
+}
+
 /* TITER_SECCOMP without a filter (set by hand) does not stop titer from installing one */
 static int spoofed(void)
 {
@@ -447,7 +530,14 @@ int main(void)
         __NR_connect, __NR_splice, __NR_setsockopt, __NR_futex, __NR_clone, __NR_exit_group, NR_MMAP,
         __NR_rt_sigreturn, __NR_getrandom, __NR_inotify_add_watch, __NR_eventfd2, __NR_pipe2, __NR_prctl,
         NR_CLOCK, __NR_sendmsg, __NR_recvfrom, __NR_mkdirat, __NR_unlinkat, __NR_capget,
+        __NR_timerfd_create,                        /* nss-systemd, with timerfd_settime below */
     };
+#ifdef __NR_timerfd_settime64
+    CHECK_EQ(verdict(__NR_timerfd_settime64), SECCOMP_RET_ALLOW);
+#endif
+#ifdef __NR_timerfd_settime
+    CHECK_EQ(verdict(__NR_timerfd_settime), SECCOMP_RET_ALLOW);
+#endif
     /* musl's names of the 32-bit time calls: its fallback where the *_time64 forms fail with ENOSYS */
 #ifdef __NR_clock_gettime32
     CHECK_EQ(verdict(__NR_clock_gettime32), SECCOMP_RET_ALLOW);
@@ -491,6 +581,27 @@ int main(void)
 #ifdef __NR_clone3
     CHECK_EQ(verdict(__NR_clone3), SECCOMP_RET_ERRNO | ENOSYS);
 #endif
+    /* reading and setting extended attributes fails with EOPNOTSUPP (user.varlink of systemd's nss-resolve and
+     * nss-systemd) in modes yes and log, getxattrat and setxattrat (464, 463 past the architecture's base, taken
+     * from io_uring_setup, 425) also where the headers lack them; listing and removing them stays refused */
+    static const int xattr_get_set[] = {
+        __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr,
+        __NR_io_uring_setup - 425 + 464, __NR_io_uring_setup - 425 + 463,
+    };
+#ifdef __NR_getxattrat
+    CHECK_EQ(__NR_getxattrat, __NR_io_uring_setup - 425 + 464);
+    CHECK_EQ(__NR_setxattrat, __NR_io_uring_setup - 425 + 463);
+#endif
+    for (size_t i = 0; i < sizeof xattr_get_set / sizeof xattr_get_set[0]; i++)
+        if (verdict((uint32_t)xattr_get_set[i]) != (SECCOMP_RET_ERRNO | EOPNOTSUPP)) {
+            fprintf(stderr, "system call %d: verdict %#x, not EOPNOTSUPP\n", xattr_get_set[i],
+                    verdict((uint32_t)xattr_get_set[i]));
+            CHECK(0);
+        }
+    CHECK_EQ(verdict(__NR_listxattr), SECCOMP_RET_TRAP);
+    CHECK_EQ(verdict(__NR_flistxattr), SECCOMP_RET_TRAP);
+    CHECK_EQ(verdict(__NR_removexattr), SECCOMP_RET_TRAP);
+    CHECK_EQ(verdict(__NR_fremovexattr), SECCOMP_RET_TRAP);
     /* ioctl: the C library's requests only */
     CHECK_EQ(ioctl_verdict(FIONREAD), SECCOMP_RET_ALLOW);
     CHECK_EQ(ioctl_verdict(SIOCGIFINDEX), SECCOMP_RET_ALLOW);
@@ -526,6 +637,16 @@ int main(void)
         if (nr == __NR_clone3)
             continue;
 #endif
+        if (verdict(nr) == (SECCOMP_RET_ERRNO | EOPNOTSUPP)) {
+            bool listed = false;
+            for (size_t i = 0; i < sizeof xattr_get_set / sizeof xattr_get_set[0]; i++)
+                listed |= (uint32_t)xattr_get_set[i] == nr;
+            if (!listed) {
+                fprintf(stderr, "system call %u: EOPNOTSUPP but not an xattr read or set\n", nr);
+                CHECK(0);
+            }
+            continue;
+        }
         if (verdict(nr) != SECCOMP_RET_ALLOW && verdict(nr) != SECCOMP_RET_TRAP) {
             fprintf(stderr, "system call %u: verdict %#x\n", nr, verdict(nr));
             CHECK(0);
@@ -534,6 +655,8 @@ int main(void)
     nf = seccomp_build(SC_LOG, f, sizeof f / sizeof f[0]);
     CHECK_EQ(verdict(__NR_mount), SECCOMP_RET_LOG);
     CHECK_EQ(verdict(__NR_read), SECCOMP_RET_ALLOW);
+    CHECK_EQ(verdict(__NR_fgetxattr), SECCOMP_RET_ERRNO | EOPNOTSUPP);
+    CHECK_EQ(verdict(__NR_listxattr), SECCOMP_RET_LOG);
     CHECK_EQ(clone_verdict(CLONE_NEWUSER | SIGCHLD), SECCOMP_RET_LOG);
     CHECK_EQ(clone_verdict(thread_flags), SECCOMP_RET_ALLOW);
     CHECK_EQ(ioctl_verdict(TIOCSTI), SECCOMP_RET_LOG);
@@ -582,6 +705,12 @@ int main(void)
     CHECK(strstr(out, "ioctls: the allowed requests worked") != NULL);
     if (!WIFSIGNALED(st))
         fprintf(stderr, "ioctls: status %d: %s", st, out);
+    st = child(xattrs, out, sizeof out);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st))
+        fprintf(stderr, "xattrs: status %d: %s", st, out);
+    else
+        fputs(out, stderr);
     st = child(full, out, sizeof out);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     /* with a filter from outside (a container) titer cannot tell it from its own old one: an upgrade

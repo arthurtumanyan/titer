@@ -583,6 +583,12 @@ switch and before any thread starts; it holds for every thread and for a binary 
 Calls with another architecture's numbers (x32 on x86_64, i386 calls through int 0x80) are refused too.
 Namespaces are refused: unshare, setns, and clone with a CLONE_NEW* flag; clone3, whose flags a filter
 cannot read, fails with ENOSYS, and the C library uses clone instead.
+Reading and setting extended attributes (getxattr, fgetxattr, setxattr, fsetxattr and their l and at forms)
+fails with EOPNOTSUPP in modes yes and log: titer uses none of them, and the C library's lookups of names,
+users and groups reach them through systemd's nss-resolve and nss-systemd, which tag their socket with an
+attribute and go on without it (systemd 262); listing and removing attributes is refused.
+timerfd_create and timerfd_settime are allowed: nss-systemd times its question to systemd-userdbd with them, and
+without them a user or group only systemd knows is not found.
 ioctl is allowed only with the requests made for titer (FIONREAD in name resolution, SIOCGIFINDEX for a
 link-local nameserver in resolv.conf, TCGETS and TIOCGPGRP for a bash wrapper script at titer's path,
 TCGETS2 where glibc asks it instead of TCGETS (glibc 2.44), TIOCGWINSZ for musl's isatty and stdout); any other

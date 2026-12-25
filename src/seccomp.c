@@ -84,9 +84,57 @@ static const int upgrade_calls[] = {
     __NR_execve, __NR_kill,
 };
 
-#define N_CALLS (sizeof calls / sizeof calls[0] + sizeof upgrade_calls / sizeof upgrade_calls[0])
-/* a jump to the final "allow" skips at most 255 instructions */
-_Static_assert(N_CALLS < 250, "too many system calls for one jump table");
+#define N_CALLS (sizeof calls / sizeof calls[0] + sizeof upgrade_calls / sizeof upgrade_calls[0] + sizeof nss_calls / sizeof nss_calls[0])
+/* timerfd_create and timerfd_settime (timerfd_settime64 on 32-bit ones) are made by systemd's nss-systemd (systemd
+ * 262) for the timeout of its question to systemd-userdbd, in getpwnam, getpwuid and getgrgid of a user or group no
+ * file holds (titer: owner_hint at a reload when it runs as root, the panel's file list). Refused with an error,
+ * the module connects but never asks, and a user only systemd knows is not found; refused with a stop, titer stops
+ * (gdb catch syscall, 26 December 2026). They make and arm a timer descriptor and nothing else; the alarm clocks
+ * need CAP_WAKE_ALARM, which titer does not keep after its user switch. Compared after every other list, so the calls of those lists
+ * run the same instructions as without them. */
+static const int nss_calls[] = {
+    __NR_timerfd_create,
+#ifdef __NR_timerfd_settime
+    __NR_timerfd_settime,
+#endif
+#ifdef __NR_timerfd_settime64
+    __NR_timerfd_settime64,
+#endif
+#ifdef __NR_timerfd_settime32
+    __NR_timerfd_settime32,                         /* musl's name of the 32-bit form: its fallback on old kernels */
+#endif
+};
+
+/* reading and setting extended attributes fails with EOPNOTSUPP instead of stopping titer: the C library's
+ * lookups of names (nss-resolve), users and groups (nss-systemd) reach them through systemd's modules, which tag
+ * their socket to systemd-resolved or systemd-userdbd with user.varlink (systemd 262) and take EOPNOTSUPP as "not
+ * supported here": the lookup goes on and the module stops trying (measured: one attempt per process, the same
+ * answers as without a filter). titer itself uses none of them and gets nothing from them; listing and removing
+ * attributes stays refused. They are compared after the allowed calls, so an allowed call runs the same
+ * instructions as without them. getxattrat and setxattrat (Linux 6.13) are numbered from io_uring_setup (425):
+ * numbers from 424 on are the same on every architecture past its base (4000 and 5000 on mips), so a kernel newer
+ * than the C library's headers gets the same answer (headers older than Linux 5.1, without io_uring_setup, give
+ * them only where they name them). */
+#ifdef __NR_io_uring_setup
+#define SC_NR_UNIFIED(nr) (__NR_io_uring_setup - 425 + (nr))
+#ifdef __NR_getxattrat
+_Static_assert(__NR_getxattrat == SC_NR_UNIFIED(464) && __NR_setxattrat == SC_NR_UNIFIED(463),
+               "getxattrat and setxattrat are not 464 and 463 past the base of the architecture");
+#endif
+#define SC_NR_GETXATTRAT SC_NR_UNIFIED(464), SC_NR_UNIFIED(463),
+#elif defined(__NR_getxattrat)
+#define SC_NR_GETXATTRAT __NR_getxattrat, __NR_setxattrat,
+#else
+#define SC_NR_GETXATTRAT
+#endif
+static const int xattr_calls[] = {
+    __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr,
+    SC_NR_GETXATTRAT                                /* getxattrat, setxattrat */
+};
+#define SC_XATTR (2 * (sizeof xattr_calls / sizeof xattr_calls[0]))   /* the instructions for them */
+
+/* a jump to the final "allow" skips at most 255 instructions: the calls after it, the xattr checks and the "deny" */
+_Static_assert(N_CALLS + SC_XATTR < 250, "too many system calls for one jump table");
 
 /* clone starts threads and, for an upgrade, the new process; with a CLONE_NEW* flag it would make
  * namespaces, which unshare and setns are refused for. clone3 takes its flags in memory, where a
@@ -147,11 +195,12 @@ static size_t add_calls(struct sock_filter *f, size_t n, const int *nr, size_t k
 size_t seccomp_build(int mode, struct sock_filter *out, size_t max)
 {
     uint32_t deny = mode == SC_LOG ? SECCOMP_RET_LOG : SECCOMP_RET_TRAP;
-    size_t total = sizeof calls / sizeof calls[0] + (FEAT_upgrade ? sizeof upgrade_calls / sizeof upgrade_calls[0] : 0);
-    if (!SC_ARCH || max < total + 6 + 2 * X32 + SC_CLONE + SC_IOCTL)  /* 2 loads, the arch check and its
+    size_t total = sizeof calls / sizeof calls[0] + (FEAT_upgrade ? sizeof upgrade_calls / sizeof upgrade_calls[0] : 0) +
+                   sizeof nss_calls / sizeof nss_calls[0];
+    if (!SC_ARCH || max < total + 6 + 2 * X32 + SC_CLONE + SC_XATTR + SC_IOCTL)  /* 2 loads, the arch check and its
                                                                           * refusal, the last refusal and the
-                                                                          * allow, 2 more for x32, the clone
-                                                                          * and ioctl checks */
+                                                                          * allow, 2 more for x32, the clone,
+                                                                          * xattr and ioctl checks */
         return 0;
     size_t n = 0, done = 0;
     out[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
@@ -187,9 +236,14 @@ size_t seccomp_build(int mode, struct sock_filter *out, size_t max)
     out[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, SC_NEW_NS, 0, 1);
     out[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, deny);
     out[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    n = add_calls(out, n, calls, sizeof calls / sizeof calls[0], total, &done);
+    n = add_calls(out, n, calls, sizeof calls / sizeof calls[0], total + SC_XATTR, &done);
     if (FEAT_upgrade)
-        n = add_calls(out, n, upgrade_calls, sizeof upgrade_calls / sizeof upgrade_calls[0], total, &done);
+        n = add_calls(out, n, upgrade_calls, sizeof upgrade_calls / sizeof upgrade_calls[0], total + SC_XATTR, &done);
+    n = add_calls(out, n, nss_calls, sizeof nss_calls / sizeof nss_calls[0], total + SC_XATTR, &done);
+    for (size_t i = 0; i < sizeof xattr_calls / sizeof xattr_calls[0]; i++) {   /* in every mode, like clone3 */
+        out[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)xattr_calls[i], 0, 1);
+        out[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EOPNOTSUPP);
+    }
     out[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, deny);
     out[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     return n;
@@ -266,7 +320,7 @@ bool seccomp_apply(int mode, bool inherited, char *err, size_t errlen)
             had_id = colon ? colon + 1 : NULL;
         }
     }
-    struct sock_filter f[N_CALLS + 6 + 2 * X32 + SC_CLONE + SC_IOCTL];
+    struct sock_filter f[N_CALLS + 6 + 2 * X32 + SC_CLONE + SC_XATTR + SC_IOCTL];
     char id[17];
     /* a filter that ends the process stays with every process it starts: one that allows other calls than this
      * binary's (another version or build, or other filter settings) would end this process at the first

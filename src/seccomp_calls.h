@@ -14,6 +14,8 @@
  * getaddrinfo). statfs and fstatfs (with their 64 forms) are made by neither titer nor the C library in the runs
  * traced: they are allowed for those name service modules, which are not titer's code and run in its threads (a
  * module that asks for the type of a file system would otherwise end the process); they read and change nothing.
+ * timerfd_create and timerfd_settime, which systemd's nss-systemd makes, are allowed by src/seccomp.c after
+ * every list (nss_calls).
  * Included only by src/seccomp.c.
  */
     /* memory */
