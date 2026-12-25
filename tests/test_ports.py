@@ -8,6 +8,7 @@ answers another uid) or a symbolic link refused with an error; a symbolic link p
 followed (its target neither made nor written).
 
 usage: tests/test_ports.py [DIR]     (DIR: the directory of the ports.py under test, by default tests/integ)"""
+import errno
 import os
 import shutil
 import subprocess
@@ -100,8 +101,10 @@ try:
     rc, out, err = run(tmp, f"import ports\nports._pool = [{port}]\nprint(ports.free_port())")
     check("a symbolic link planted as a lock file is not followed: its target is not made",
           not os.path.lexists(target), (rc, out, err[-300:]))
+    # by the number of the error: its text is the C library's (glibc "Too many levels of symbolic links", musl
+    # "Symbolic link loop")
     check("the pick with the planted link fails with the refusal of the link (ELOOP)",
-          rc != 0 and ("ELOOP" in err or "Too many levels of symbolic links" in err), (rc, out, err[-300:]))
+          rc != 0 and ("ELOOP" in err or f"[Errno {errno.ELOOP}]" in err), (rc, out, err[-300:]))
 finally:
     shutil.rmtree(base, ignore_errors=True)
 
