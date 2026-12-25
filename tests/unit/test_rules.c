@@ -37,6 +37,16 @@
 
 static char err[512];
 
+/* every search of a name in a list of the rules under test (linked with --wrap=hostset_match) */
+static unsigned g_searches;
+bool __real_hostset_match(const hostset *s, const char *host);
+bool __wrap_hostset_match(const hostset *s, const char *host);
+bool __wrap_hostset_match(const hostset *s, const char *host)
+{
+    g_searches++;
+    return __real_hostset_match(s, host);
+}
+
 /* Parse rules that must be valid: a parse failure is a failed check (never silently
  * skipped by an "if (rs)" in the caller). */
 static ruleset *R(const char *text)
@@ -1323,6 +1333,120 @@ static void early(void)
     rules_free(rs);
 }
 
+/* The order in which the conditions of one rule are looked at decides nothing: rule sets that mix rules
+ * with 'hostlist' bound to a listener, bound to none and with other conditions against a reference that reads every
+ * condition; and the lists of a rule that another condition refuses are not searched. */
+static void list_rules_order(void)
+{
+    /* proves: F-LIST-RULES F-RULE-ORDER F-RULE-LISTENER */
+    enum { ROUNDS = 60, RULES = 24, ASKS = 400, LISTS = 3 };
+    static const char *const LN[] = { "dns", "web", "socks" }, *const PN[] = { "tls", "http" };
+    static const char *const HN[] = { "a.com", "x.a.com", "b.com", "x.b.com", "c.net", "y.c.net", "free.net" };
+    static const uint8_t PM[] = { P_TLS, P_HTTP };
+    struct { int lists, listeners, proto, client, dst; } want[RULES];     /* bits; -1 and 0: no such condition */
+    int wrong = 0, decided = 0, bound = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        ruleset *rs = rules_new();
+        hostset *l[LISTS] = { hostset_new(), hostset_new(), hostset_new() };
+        CHECK(hostset_add(l[0], "a.com", HS_DOMAIN) && hostset_add(l[1], "b.com", HS_EXACT) &&
+              hostset_add(l[2], "c.net", HS_SUB) && hostset_add(l[2], "a.com", HS_EXACT));
+        CHECK(rules_add_list(rs, "l0", l[0], err, sizeof err) && rules_add_list(rs, "l1", l[1], err, sizeof err) &&
+              rules_add_list(rs, "l2", l[2], err, sizeof err));
+        static char text[RULES * 160];
+        size_t at = 0;
+        for (int i = 0; i < RULES; i++) {
+            want[i].lists = rnd(5) ? 1 + (int)rnd(7) : 0;
+            want[i].listeners = rnd(3) ? 1 + (int)rnd(7) : 0;
+            want[i].proto = rnd(3) ? -1 : (int)rnd(2);
+            want[i].client = rnd(3) ? 0 : 1 + (int)rnd(2);
+            want[i].dst = rnd(3) ? 0 : 1 + (int)rnd(2);
+            for (int k = 0; k < 2; k++) {
+                int m = k ? want[i].listeners : want[i].lists;
+                for (int b = 0, first = 1; b < 3; b++)
+                    if (m & 1 << b) {
+                        at += (size_t)snprintf(text + at, sizeof text - at, "%s", first ? k ? "listener " : "hostlist " : ",");
+                        at += k ? (size_t)snprintf(text + at, sizeof text - at, "%s", LN[b])
+                                : (size_t)snprintf(text + at, sizeof text - at, "l%d", b);
+                        first = 0;
+                    }
+                at += (size_t)snprintf(text + at, sizeof text - at, " ");
+            }
+            if (want[i].proto >= 0)
+                at += (size_t)snprintf(text + at, sizeof text - at, "proto %s ", PN[want[i].proto]);
+            if (want[i].client || !(want[i].lists | want[i].listeners | want[i].dst | (want[i].proto + 1)))
+                at += (size_t)snprintf(text + at, sizeof text - at, "client %s ", want[i].client == 1 ? "192.0.2.0/24" :
+                                       want[i].client == 2 ? "198.51.100.0/24" : "0.0.0.0/0");
+            if (want[i].dst)
+                at += (size_t)snprintf(text + at, sizeof text - at, "dst %s ", want[i].dst == 1 ? "10.0.0.0/8" : "11.0.0.0/8");
+            at += (size_t)snprintf(text + at, sizeof text - at, "-> %s\n", rnd(2) ? "deny" : "allow");
+        }
+        bool ok = rules_add_text(rs, text, "t", err, sizeof err) && rules_finish(rs, err, sizeof err);
+        if (!ok)
+            fprintf(stderr, "  %s\n%s", err, text);
+        CHECK(ok);
+        for (int q = 0; ok && q < ASKS; q++) {
+            uint32_t h = rnd(8), ln = rnd(3), pr = rnd(2), d = rnd(3);
+            conn_facts f = F(h < 7 ? HN[h] : NULL);
+            f.listener = LN[ln];
+            f.proto = PM[pr];
+            f.named_only = ln == 0;
+            f.dst_state = d == 2 ? DST_ABSENT : DST_KNOWN;
+            if (d < 2)
+                set_dst(&f, d ? "11.1.1.1" : "10.1.1.1");
+            /* the lists that hold the name, written out: l0 a.com and below, l1 b.com only, l2 below c.net and a.com */
+            int in = h == 0 ? 1 | 4 : h == 1 ? 1 : h == 2 ? 2 : h == 5 ? 4 : 0, first = 0;
+            for (int i = 0; i < RULES && !first; i++)
+                if ((!want[i].lists || want[i].lists & in) &&
+                    (want[i].listeners ? want[i].listeners >> ln & 1 : !f.named_only) &&
+                    (want[i].proto < 0 || want[i].proto == (int)pr) && want[i].client != 2 &&
+                    (!want[i].dst || (d < 2 && want[i].dst == (int)d + 1)))
+                    first = i + 1;
+            int got = line_of(rs, &f);
+            decided += first > 0;
+            bound += first > 0 && want[first - 1].lists && want[first - 1].listeners;
+            if (got != first && wrong++ < 5)
+                fprintf(stderr, "  host %s listener %s: line %d, reference %d\n%s", f.host ? f.host : "(none)", LN[ln], got,
+                        first, text);
+        }
+        rules_free(rs);
+    }
+    CHECK_EQ(wrong, 0);
+    CHECK(decided > ROUNDS * ASKS / 4 && bound > ROUNDS * ASKS / 50);   /* the reference decided by such rules */
+
+    /* a dns query that no rule names: its listener's two lists are searched, those of the other listeners' rules and
+     * of the rules without a listener are not; a connection's rules with another false condition neither */
+    ruleset *rs = rules_new();
+    hostset *a = hostset_new(), *b = hostset_new();
+    CHECK(hostset_add(a, "a.com", HS_DOMAIN) && hostset_add(b, "b.com", HS_DOMAIN));
+    CHECK(rules_add_list(rs, "a", a, err, sizeof err) && rules_add_list(rs, "b", b, err, sizeof err));
+    CHECK(rules_add_text(rs, "listener dns hostlist a,b -> deny\n"
+                             "listener router hostlist a,b -> deny\n"
+                             "hostlist a -> deny\n"
+                             "hostlist b proto http -> deny\n"
+                             "hostlist b client 198.51.100.0/24 -> deny\n"
+                             "hostlist b time mon 00:00-01:00 -> deny\n", "t", err, sizeof err));
+    CHECK(rules_finish(rs, err, sizeof err));
+    conn_facts f = F("free.net");
+    f.listener = "dns";
+    f.named_only = true;
+    f.dst_state = DST_ABSENT;
+    f.minute_of_week = 3 * 1440;
+    g_searches = 0;
+    CHECK_EQ(line_of(rs, &f), 0);
+    CHECK_EQ(g_searches, 2);
+    f.listener = "web";
+    f.named_only = false;
+    g_searches = 0;
+    CHECK_EQ(line_of(rs, &f), 0);
+    CHECK_EQ(g_searches, 1);
+    f.host = "x.a.com";
+    CHECK_EQ(line_of(rs, &f), 3);
+    f.host = "b.com";
+    f.proto = P_HTTP;
+    CHECK_EQ(line_of(rs, &f), 4);
+    rules_free(rs);
+}
+
 int main(void)
 {
     early();
@@ -1343,6 +1467,7 @@ int main(void)
     schedules();
     actions();
     differential();
+    list_rules_order();
     snapshot();
     return T_DONE();
 }

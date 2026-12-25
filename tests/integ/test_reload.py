@@ -386,5 +386,60 @@ check("SIGTERM: exit 0", stop(t) == 0)
 check("stopping does not reload the rules", reloads() == n0, err_text()[-300:])
 check("no Redis source: nothing about Redis is logged", "redis" not in err_text().lower(), err_text()[-300:])
 
+# ---- the memory of the rule sets replaced ----------------------------------
+# 400000 names: each rule set holds some 20 MB; glibc keeps what is freed until it is told to give it back. Other C
+# libraries give a freed list back themselves (docs/DEVELOPER.md): the check is glibc's. malloc_trim leaves the free
+# block at the end of a thread's arena alone: at most the largest block of the list (16 MB here) may stay, once.
+def glibc():
+    maps = open(f"/proc/{os.getpid()}/maps").read() if sys.platform == "linux" else ""
+    exe = subprocess.run(["ldd", TITER], capture_output=True, text=True).stdout if maps else ""
+    return "libc.so.6" in exe and "libasan" not in exe
+
+
+if glibc():
+    STAYS = 24                                    # MB: that block and what titer itself grew
+    BIG, ERR = os.path.join(work, "big.txt"), os.path.join(work, "mem.err")
+    write_in_place(BIG, "".join(f"n{i}.some-listed-name.example\n" for i in range(400000)))
+    write_in_place(RULES, f"listener m hostlist big -> deny\nlistener m -> upstream {A}\n")
+    write_in_place(os.path.join(work, "mem.conf"), f"listen 10.1.0.1:9502 reverse name=m\nlist big {BIG} format plain\n"
+                   f"workers 4\nhello_timeout 250ms\nhealth_check off\nrules {RULES}\n")
+    t = lab.start(None, TITER, "-c", os.path.join(work, "mem.conf"), stderr=open(ERR, "a"), cwd=RDIR)
+    netlab.wait_port(None, "10.1.0.1", 9502)
+
+    def rss():
+        return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{t.pid}/status").read()).group(1)) // 1024
+
+    def hup():
+        n = reloads()
+        t.send_signal(signal.SIGHUP)
+        wait_for(lambda: reloads() > n, True, 20)
+
+    def below(mb):
+        """the memory once it is under mb (a worker lets go of the old rules at its next event: who() is one)"""
+        end = time.monotonic() + 5
+        while rss() > mb and time.monotonic() < end:
+            who(9502)
+            time.sleep(0.05)
+        return rss()
+
+    who(9502)
+    first = rss()
+    for _ in range(8):
+        hup()
+        who(9502)
+    after = below(first + STAYS)
+    check(f"8 reloads of a list of 400000 names: {after} MB resident, {first} MB after the start", after <= first + STAYS,
+          (first, after))
+    # connections keep the rules they were decided by: the worker that ends the last one lets go of them
+    call(dict(op="hold_many", addr="10.1.0.1", port=9502, n=8, name="old"))
+    hup()
+    who(9502)
+    kept = rss()
+    call(dict(op="close_many", name="old", over=0))
+    after = below(first + STAYS)
+    check(f"... and after connections that held replaced rules have ended: {after} MB, {kept} MB before", after <= first + STAYS <
+          kept, (first, kept, after))
+    check("SIGTERM after these reloads: exit 0", stop(t) == 0)
+
 print(f"{os.path.relpath(__file__)}: {passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)

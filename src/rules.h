@@ -199,6 +199,8 @@ void rules_free(ruleset *rs);
 void rules_publish(ruleset *rs);
 ruleset *rules_acquire(void);           /* never NULL after the first publish; caller must release */
 void rules_release(ruleset *rs);
+/* fn is called, in the thread that gave the last reference back, after a shared rule set is freed (NULL: none) */
+void rules_on_freed(void (*fn)(void));
 ruleset *rules_retain(ruleset *rs);    /* another reference; NULL stays NULL */
 const rule_t *rules_get(const ruleset *rs, size_t i);   /* i < rules_count() */
 uint64_t rules_current_version(void);   /* cheap check whether to re-acquire */

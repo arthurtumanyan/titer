@@ -257,6 +257,11 @@ $(TESTDIR)/test_oom: tests/unit/test_oom.c $(filter-out $(OBJDIR)/rules.o,$(LIBO
 	@mkdir -p $(TESTDIR)
 	$(CC) $(CPPFLAGS) -DRULES_MAX=64 $(STD) $(THREADS) $(WARN) $(WERROR) $(CFLAGS) $(WRAP_LD) -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup,--wrap=strndup -o $@ $< $(filter-out $(OBJDIR)/rules.o,$(LIBOBJ)) $(OBJDIR)-oom/rules.o $(TEST_LDFLAGS) $(LDLIBS)
 
+# test_rules: the searches of the rules' lists are counted
+$(TESTDIR)/test_rules: tests/unit/test_rules.c $(LIBOBJ) $(HDR) tests/unit/t.h
+	@mkdir -p $(TESTDIR)
+	$(CC) $(CPPFLAGS) $(STD) $(THREADS) $(WARN) $(WERROR) $(CFLAGS) $(WRAP_LD) -Wl,--wrap=hostset_match -o $@ $< $(LIBOBJ) $(TEST_LDFLAGS) $(LDLIBS)
+
 # titer with timer insertions and epoll_ctl calls failing on request (tests/unit/faults.c, tests/integ/test_faults.py).
 # --wrap works because theap_set is called across object files; not with SMALL=1 (link-time
 # optimization may resolve the call inside one unit).

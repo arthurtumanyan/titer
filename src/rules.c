@@ -1018,19 +1018,6 @@ static int rest_matches(const rule_t *r, const conn_facts *f)
         return false;
     if (r->nohost && f->early)
         later = true;                                   /* a name may still come with the hello */
-    if (r->n_hostlists) {
-        bool ok = false;
-        if (!r->hostlist_sets)                          /* no lists outside a rule set */
-            return false;
-        if (!f->host && f->early)
-            later = true;
-        else if (!f->host)
-            return false;
-        for (int i = 0; f->host && i < r->n_hostlists && !ok; i++)
-            ok = hostset_match(r->hostlist_sets[i], f->host);
-        if (f->host && !ok)
-            return false;
-    }
     if (r->n_cidrs) {
         bool ok = false;
         for (int i = 0; i < r->n_cidrs && !ok; i++)
@@ -1079,6 +1066,20 @@ static int rest_matches(const rule_t *r, const conn_facts *f)
     }
     if (r->has_sched && !sched_match(&r->sched, f->minute_of_week))
         return false;
+    if (r->n_hostlists) {                               /* the costliest condition: after every one that needs no
+                                                         * search (a list of a rule for another listener is not read) */
+        bool ok = false;
+        if (!r->hostlist_sets)                          /* no lists outside a rule set */
+            return false;
+        if (!f->host && f->early)
+            later = true;
+        else if (!f->host)
+            return false;
+        for (int i = 0; f->host && i < r->n_hostlists && !ok; i++)
+            ok = hostset_match(r->hostlist_sets[i], f->host);
+        if (f->host && !ok)
+            return false;
+    }
     if (r->n_dsts) {                                    /* last: only here may a lookup be needed */
         if (f->dst_state == DST_UNKNOWN)
             return later ? -2 : -1;
@@ -1434,10 +1435,18 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static ruleset *g_current;
 static atomic_uint_fast64_t g_version;
 
+static _Atomic(void (*)(void)) g_on_freed;
+
+void rules_on_freed(void (*fn)(void)) { atomic_store(&g_on_freed, fn); }
+
 void rules_release(ruleset *rs)
 {
-    if (rs && atomic_fetch_sub(&rs->refs, 1) == 1)
-        rules_free(rs);
+    if (!rs || atomic_fetch_sub(&rs->refs, 1) != 1)
+        return;
+    rules_free(rs);
+    void (*fn)(void) = atomic_load(&g_on_freed);
+    if (fn)
+        fn();
 }
 
 void rules_publish(ruleset *rs)

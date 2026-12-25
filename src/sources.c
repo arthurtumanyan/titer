@@ -3,6 +3,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -482,6 +485,11 @@ static int g_in = -1;                 /* inotify, or the kqueue of the watched f
 static int g_stop_w = -1, g_stop_r = -1;   /* written by sources_stop: ends a fetch that is under way */
 static atomic_bool g_reload_req;      /* SIGHUP or titerctl reload */
 static atomic_bool g_stop;
+#ifdef __GLIBC__
+/* glibc keeps the memory of a freed rule set (its lists: tens of MB) in the arena it came from; it is given back to the
+ * system here, in this thread and not in the worker that let go of the rule set last. */
+static atomic_bool g_trim_req;        /* a rule set was freed */
+#endif
 /* a file, and for a symbolic link the names its target goes through (watch_file) */
 #define WATCH_LINKS 4
 static watch g_w[(CFG_MAX_RULE_FILES + CFG_MAX_LISTS + 2) * 4 + 1];
@@ -1440,6 +1448,19 @@ static bool has_net(void)
     return net || users_net(g_c);
 }
 
+#ifdef __GLIBC__
+/* rules_on_freed: in any thread; g_req_lock keeps g_ev open meanwhile (sources_stop) */
+static void rules_freed(void)
+{
+    pthread_mutex_lock(&g_req_lock);
+    if (g_running && !atomic_load(&g_stop)) {
+        atomic_store(&g_trim_req, true);
+        evq_wake(g_ev);
+    }
+    pthread_mutex_unlock(&g_req_lock);
+}
+#endif
+
 static void *sources_main(void *arg)
 {
     (void)arg;
@@ -1483,6 +1504,10 @@ static void *sources_main(void *arg)
             evq_wake_drain(g_ev_r);
             if (atomic_load(&g_stop))
                 break;
+#ifdef __GLIBC__
+            if (atomic_exchange(&g_trim_req, false))
+                malloc_trim(0);
+#endif
             if (atomic_exchange(&g_reload_req, false)) {     /* SIGHUP or titerctl reload */
                 pthread_mutex_lock(&g_req_lock);
                 uint64_t asked = g_req;
@@ -1617,6 +1642,9 @@ bool sources_start(const config *c, const char *conf_path, bool (*check)(const r
         g_c = NULL;
         return false;
     }
+#ifdef __GLIBC__
+    rules_on_freed(rules_freed);
+#endif
     return true;
 }
 
@@ -1641,7 +1669,12 @@ void sources_stop(void)
 {
     if (!g_running)
         return;
+#ifdef __GLIBC__
+    rules_on_freed(NULL);
+#endif
+    pthread_mutex_lock(&g_req_lock);            /* no rules_freed under way uses g_ev after this */
     atomic_store(&g_stop, true);
+    pthread_mutex_unlock(&g_req_lock);
     evq_wake(g_ev);
     evq_wake(g_stop_w);                         /* a fetch under way (a slow server) ends now */
     pthread_join(g_th, NULL);
