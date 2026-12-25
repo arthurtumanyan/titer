@@ -447,6 +447,7 @@ auth_page /etc/titer/pages/auth.html
 listen 192.168.50.1:53 dns name=landns
 listen 192.168.50.1:80 sni name=pages80
 listen 192.168.50.1:443 sni name=pages443
+dns_upstream 9.9.9.9
 ```
 
 The pages carry the facts of the visit only: `{{client}}` and `{{time}}` are filled, `{{host}}`, `{{rule}}` and `{{id}}` are empty (no URL can make a page name a site), and nothing of the request is written back. A template there gets a Content-Security-Policy that allows inline styles and images of the same host only: no script, no outside resource, no form. The name follows the owner's rule: `home.arpa` and `internal` are reserved for local names and taken as they are; `lan`, `home`, `corp`, `intranet`, `localdomain` and `test` are taken with a warning, as any later top-level domain could be delegated under the first five and another network's DNS answers them, and `test` is reserved for testing (RFC 6761); any other name is refused. A laptop that keeps `http://pages.example.lan/sign-in` in its history meets, on another network, whatever that network serves under the same name: the router itself never asks for a password on a page.
