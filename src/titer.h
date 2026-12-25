@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define TITER_VERSION "1.0.0"
+#define TITER_VERSION "1.1.0"
 #define TITER_NAME    "titer"
 /* the build beside TITER_VERSION (src/build.c): its commit and the version of its package, "" when unknown;
  * TITER_VERSION itself is unchanged by them */

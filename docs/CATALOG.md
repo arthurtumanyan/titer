@@ -844,7 +844,7 @@ IDs: F-CTL, F-CTL-RULES, F-CTL-LISTS, F-CTL-QUIC, F-DRAIN. More: titerctl(8), AD
 titer -V | head -1
 ```
 ```
-titer 1.0.0
+titer 1.1.0
 ```
 
 IDs: F-FEATURES. More: handbook chapter 2, DEVELOPER.md.

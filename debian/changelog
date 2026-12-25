@@ -1,3 +1,10 @@
+titer (1.1.0) unstable; urgency=medium
+
+  * OpenBSD and FreeBSD ports, fail-closed firewall start, low-port cleanup
+    on upgrade and the changes listed in CHANGELOG.md under 1.1.0.
+
+ -- Arthur Tumanyan <arthurtumanyan@gmail.com>  Fri, 25 Dec 2026 16:51:36 +0400
+
 titer (1.0.0) unstable; urgency=medium
 
   * First release of titer.

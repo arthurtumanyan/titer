@@ -5,8 +5,8 @@
 # make install; rpm's own post-install step moves the debug information into titer-debuginfo and the sources it
 # names into titer-debugsource, and leaves the installed binary without it.
 Name:           titer
-Version:        1.0.0
-Release:        3%{?dist}
+Version:        1.1.0
+Release:        1%{?dist}
 Summary:        Hostname-aware traffic router and proxy that never decrypts
 License:        AGPL-3.0-only
 URL:            https://titer.network
@@ -306,6 +306,10 @@ fi
 %dir %attr(0750,titer,titer) %{_localstatedir}/log/titer
 
 %changelog
+* Fri Dec 25 2026 Arthur Tumanyan <arthurtumanyan@gmail.com> - 1.1.0-1
+- OpenBSD and FreeBSD ports, fail-closed firewall start, low-port cleanup on upgrade and the changes
+  listed in CHANGELOG.md under 1.1.0.
+
 * Tue Dec 01 2026 Arthur Tumanyan <arthurtumanyan@gmail.com> - 1.0.0-3
 - Documentation example with systemd-analyze skipped where systemd-analyze cannot run in the build root.
 
