@@ -34,8 +34,8 @@ expect() {
 # running and stop_titer: the stop of a background titer, bounded
 . "$(dirname "$0")/stop_titer.sh"
 
-expect 0 "titer 1.0.0" -- "$T" -V
-expect 0 "titer 1.0.0" -- "$T" --version
+expect 0 "titer 1.1.0" -- "$T" -V
+expect 0 "titer 1.1.0" -- "$T" --version
 expect 0 "usage:" -- "$T" -h
 expect 0 "--test" -- "$T" --help
 # the command titer -h names for the system changes: --help and -h without a subcommand are its usage, exit 0

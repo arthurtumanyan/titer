@@ -349,7 +349,7 @@ try:
 except AssertionError as e:
     m, perr = {}, str(e)
 check("GET /metrics: the Prometheus text format (each family declared once, its samples together)",
-      st == 200 and ctype == "text/plain; version=0.0.4" and not perr and any(k.startswith('titer_build_info{version="1.0.0",commit="') and v == 1 for k, v in m.items()),
+      st == 200 and ctype == "text/plain; version=0.0.4" and not perr and any(k.startswith('titer_build_info{version="1.1.0",commit="') and v == 1 for k, v in m.items()),
       (st, ctype, perr))
 REQ = lambda h: len(f"GET /hello HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n\r\n")
 oks = [get("a.example") for _ in range(5)]
