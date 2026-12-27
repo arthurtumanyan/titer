@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- quic listeners relay datagrams in batches on Linux 5.0 and later: datagrams of one flow that arrive together are read in one call (UDP_GRO) and sent in one call (UDP_SEGMENT), both ways, which takes about half the CPU time or less where a server or a client sends in bursts, and changes nothing where datagrams come one at a time. Every datagram arrives with its own size and in its order, and each one with a long header is still checked on its own against the connection the rules decided on. Where the kernel does not take a batch (an older kernel, a datagram above the path's MTU, an interface that cannot send one), the datagrams go one by one, as before. FreeBSD and OpenBSD relay one by one as before.
+
 ### Security
 
 - quic listeners read every Initial a client sends on a relayed flow. One under the connection ID and version decided on goes on only when it repeats the ClientHello the rules decided on, byte for byte; before, it went on unread, and a client made for it could reach a name the rules deny. Setups without a quic listener are not concerned. Ordinary clients see no difference.

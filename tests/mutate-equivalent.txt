@@ -698,7 +698,8 @@ src/quicrelay.c:open_sock:lt->le | if (fd < 0) { | not observable: socket() neve
 src/quicrelay.c:quic_fds:ge->gt | if (g_ls[i].fd >= 0) | not observable: a listening socket is never descriptor 0
 src/quicrelay.c:quic_open:ge->gt | if (u >= 0) { | not observable: a socket from the previous titer is never descriptor 0
 src/quicrelay.c:quic_open:lt->le | } else if ((u = open_sock(l, err, errlen)) < 0) { | not observable: open_sock returns -1 or a descriptor above 2
-src/quicrelay.c:server_read:ge->gt | if (f->cfd >= 0) { | not observable: a flow socket is never descriptor 0
+src/quicrelay.c:to_client:lt->le | if (f->cfd < 0) | not observable: a flow socket is never descriptor 0
+src/quicrelay.c:send_joined:ge->gt | if (up || f->cfd >= 0) { | not observable: a flow socket is never descriptor 0
 src/quicrelay.c:wake:ge->gt | if (g_wake >= 0) { | not observable: the eventfd is never descriptor 0
 src/quicrelay.c:quic_stop:ge->gt | if (g_ep >= 0) | not observable: the epoll descriptor is never 0
 src/quicrelay.c:quic_stop:ge->gt | if (g_ls[i].fd >= 0) | not observable: a listening socket is never descriptor 0
@@ -764,11 +765,21 @@ src/quicrelay.c:open_sock:ret-drop | return -1; | reached only when socket() fai
 src/quicrelay.c:open_sockets:lt->le | if (f->sfd < 0) | not observable: socket descriptors are never 0
 src/quicrelay.c:reply_via_listener:lt->le | if (fd < 0) | not observable: socket descriptors are never 0
 src/quicrelay.c:to_server:ge->gt | if (send(f->sfd, d, n, 0) >= 0) | send() returns 0 only for an empty datagram, whose 0 bytes are counted or not: the same
-src/quicrelay.c:server_read:ge->gt | if (send(f->cfd, g_buf, (size_t)n, 0) >= 0) | as above: only an empty datagram, 0 bytes counted or not
-src/quicrelay.c:reply_via_listener:ge->gt | if (sendmsg(fd, &m, 0) >= 0) | as above: only an empty datagram, 0 bytes counted or not
+src/quicrelay.c:to_client:ge->gt | else if (send(f->cfd, d, n, 0) >= 0) | as above: only an empty datagram, 0 bytes counted or not
+src/quicrelay.c:send_joined:ge->gt | sent = sendmsg(up ? f->sfd : f->cfd, &m, 0) >= 0; | a joined send holds two datagrams or more: it returns their bytes, never 0
+src/quicrelay.c:reply_via_listener:lt->le | if (sendmsg(fd, &m, 0) < 0) | as above: only an empty datagram, 0 bytes counted or not
+src/quicrelay.c:reply_via_listener:lt->le:2 | if (sendmsg(fd, &m, 0) < 0) | as above: only an empty datagram, 0 bytes counted or not
+src/quicrelay.c:reply_via_listener:false->true | return false; | in the code of FreeBSD and OpenBSD, not built on Linux; to_client does not use the result
+src/quicrelay.c:reply_via_listener:false->true:2 | return false; | in the code of FreeBSD and OpenBSD, not built on Linux; to_client does not use the result
+src/quicrelay.c:reply_via_listener:true->false | return true; | in the code of FreeBSD and OpenBSD, not built on Linux; to_client does not use the result
+src/quicrelay.c:reply_via_listener:false->true | flow_moved(f, false, (uint64_t)n); | in the code of FreeBSD and OpenBSD, not built on Linux
+src/quicrelay.c:reply_via_listener:false->true | return false;                   /* drained */ | the listener is closed: nothing of the batch is sent, one by one or not
+src/quicrelay.c:read_joined:gt->ge | const struct cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&m) : NULL; | an empty datagram comes without a control message: there is no first one either way
+src/quicrelay.c:send_on:lt->le | size_t k = n < seg * JOINED ? n : seg * JOINED; | equal values: the same size either way
+src/quicrelay.c:send_on:lt->le | size_t len = n - o < seg ? n - o : seg; | equal values: the same size either way
+src/quicrelay.c:server_read:lt->le | retry_seen(f, g_buf + o, n - o < seg ? n - o : seg); | equal values: the same size either way
+src/quicrelay.c:client_read:lt->le | size_t len = n - o < seg ? n - o : seg; | equal values: the same size either way
 src/quicrelay.c:listen_read:lt->le | for (int k = 0; k < 64; k++) { | one datagram more in this round instead of the next
-src/quicrelay.c:server_read:lt->le | for (int k = 0; k < 64; k++) {             /* only relayed flows have sockets */ | one datagram more in this round instead of the next
-src/quicrelay.c:client_read:lt->le | for (int k = 0; k < 64; k++) { | one datagram more in this round instead of the next
 src/quicrelay.c:listen_read:lt->le | if (n < 0) | an empty datagram ends this round instead of being skipped; the socket is watched level-triggered, so epoll reports the rest at once
 src/quicrelay.c:listen_read:ge->gt | if (!g_drop_logged_ms || now - g_drop_logged_ms >= 10000) { | 1 ms later: the same rate of the message in practice
 src/quicrelay.c:flow_end:and->or | if (FEAT_account && account_enabled()) { | account_add does nothing while accounting is off (its tables are not allocated)

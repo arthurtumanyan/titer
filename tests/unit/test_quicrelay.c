@@ -9,7 +9,10 @@
  * Initial of another connection among them dropped at the decision), the facts read from a hello
  * (a name of the largest size), the per-client hello count, the limits changed by a reload, the
  * poll time-out and the time-outs of flows, the end of the thread's loop and a titerctl request it
- * does not answer in time. The relay itself is tested end to end by tests/integ/test_quic.py.
+ * does not answer in time. Also, on Linux, datagrams the kernel joined (UDP_GRO, UDP_SEGMENT), with a
+ * recvmsg that gives batches of the test's and a sendmsg that refuses joined ones: every datagram arrives
+ * with its size and in order, the checks of each one hold inside a batch, and a refusal costs none. The
+ * relay itself is tested end to end by tests/integ/test_quic.py.
  */
 #define QUIC_BUCKETS 1
 /* time.h first: on 32-bit musl it renames clock_gettime to __clock_gettime64 by an asm label, which
@@ -17,8 +20,17 @@
 #include <time.h>
 #define clock_gettime t_clock_gettime   /* quicrelay.c's monotonic clock, set by the test (t_mono) */
 static int t_clock_gettime(clockid_t id, struct timespec *ts);
+#ifdef __linux__
+#include <sys/socket.h>
+#define recvmsg t_recvmsg               /* a batch of the test's (t_in), else the kernel's */
+#define sendmsg t_sendmsg               /* counts the joined sends, refuses them with t_refuse */
+static ssize_t t_recvmsg(int fd, struct msghdr *m, int flags);
+static ssize_t t_sendmsg(int fd, const struct msghdr *m, int flags);
+#endif
 #include "../../src/quicrelay.c"
 #undef clock_gettime
+#undef recvmsg
+#undef sendmsg
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -1076,6 +1088,311 @@ static void stray_datagram(void)
     close(b);
 }
 
+#ifdef __linux__
+static uint8_t t_in[65536];             /* what the next t_reads reads give: t_in_n bytes, datagrams of t_in_seg */
+static size_t t_in_n;
+static int t_in_seg, t_reads;
+static int t_joined, t_refused, t_refuse;       /* joined sends that went out, that were refused; the errno to refuse with */
+
+static ssize_t t_recvmsg(int fd, struct msghdr *m, int flags)
+{
+    if (!t_reads)
+        return recvmsg(fd, m, flags);
+    t_reads--;
+    memcpy(m->msg_iov[0].iov_base, t_in, t_in_n);
+    if (m->msg_name) {                  /* from the client the socket is connected to */
+        socklen_t l = m->msg_namelen;
+        CHECK(getpeername(fd, m->msg_name, &l) == 0);
+    }
+    struct cmsghdr *c = CMSG_FIRSTHDR(m);
+    c->cmsg_level = IPPROTO_UDP;
+    c->cmsg_type = UDP_GRO;
+    c->cmsg_len = CMSG_LEN(sizeof t_in_seg);
+    memcpy(CMSG_DATA(c), &t_in_seg, sizeof t_in_seg);
+    return (ssize_t)t_in_n;
+}
+
+static ssize_t t_sendmsg(int fd, const struct msghdr *m, int flags)
+{
+    bool joined = false;
+    struct msghdr h = *m;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
+        joined |= c->cmsg_level == IPPROTO_UDP && c->cmsg_type == UDP_SEGMENT;
+    if (joined && t_refuse) {
+        t_refused++;
+        errno = t_refuse;
+        return -1;
+    }
+    ssize_t n = sendmsg(fd, m, flags);
+    t_joined += joined && n >= 0;
+    return n;
+}
+
+/* n bytes into t_in for the next read: datagrams of seg bytes with a short header, each byte after it telling them
+ * apart (the number of the datagram), the last one shorter when seg does not divide n */
+static void batch(size_t n, int seg)
+{
+    for (size_t i = 0; i < n; i++)
+        t_in[i] = i % (size_t)seg ? (uint8_t)(i / (size_t)seg) : 0x40;
+    t_in_n = n;
+    t_in_seg = seg;
+    t_reads = 1;
+    t_joined = t_refused = 0;
+}
+
+/* the next datagram of fd is the n bytes at d */
+static bool next_is(int fd, const uint8_t *d, size_t n)
+{
+    static uint8_t got[65536];
+    ssize_t r = recv_wait(fd, got, sizeof got, 1000);
+    return r == (ssize_t)n && memcmp(got, d, n) == 0;
+}
+
+/* fd gets exactly the datagrams of t_in, in their order and sizes */
+static bool all_of(int fd)
+{
+    for (size_t o = 0; o < t_in_n; o += (size_t)t_in_seg)
+        if (!next_is(fd, t_in + o, t_in_n - o < (size_t)t_in_seg ? t_in_n - o : (size_t)t_in_seg))
+            return false;
+    uint8_t more;
+    return recv(fd, &more, 1, MSG_DONTWAIT) < 0;
+}
+
+static int lo_socket(struct sockaddr_storage *a)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    socklen_t l = sizeof *a;
+    *a = v4("127.0.0.1", 0);
+    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)a, sizeof(struct sockaddr_in)) == 0 &&
+          getsockname(fd, (struct sockaddr *)a, &l) == 0);
+    return fd;
+}
+
+static const uint8_t t_cid[8] = { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11 };
+
+/* batches of the test's on the relayed flow f, whose server is srv and whose client is cli */
+static void batches(flow *f, int srv, int cli)
+{
+    int down = f->cfd;
+    /* the largest batch the kernel gives, and more datagrams than one send takes: 64, 64 and the rest */
+    batch(65507, 1200);
+    server_read(f);
+    CHECK(all_of(cli) && t_joined == 1);
+    batch(150 * 10 - 3, 10);
+    server_read(f);
+    CHECK(all_of(cli) && t_joined == 3);
+    batch(129 * 10, 10);                        /* one is left over: sent alone */
+    client_read(f);
+    CHECK(all_of(srv) && t_joined == 2);
+    batch(64 * 10, 10);
+    client_read(f);
+    CHECK(all_of(srv) && t_joined == 1);
+
+    /* a turn ends after 64 datagrams, however they came */
+    for (int per = 16; per > 9; per -= 6) {     /* 16 in a batch: 4 reads; 10: 7, the last one is relayed whole */
+        batch((size_t)per * 20, 20);
+        t_reads = 100;
+        server_read(f);
+        CHECK_EQ(t_reads, 100 - (63 + per) / per);
+        t_reads = 100;
+        client_read(f);
+        CHECK_EQ(t_reads, 100 - (63 + per) / per);
+    }
+    t_reads = 0;
+    while (recv(cli, t_in, sizeof t_in, 0) >= 0 || recv(srv, t_in, sizeof t_in, 0) >= 0)
+        ;
+
+    /* refused for good: every datagram goes alone, and no joined send is tried again that way */
+    static const int lasting[] = { EIO, EINVAL, EMSGSIZE }, passing[] = { EAGAIN, ENOBUFS, ECONNREFUSED, EPERM };
+    for (int i = 0; i < 3; i++) {
+        batch(5 * 100 + 37, 100);
+        t_refuse = lasting[i];
+        f->down = 0;
+        server_read(f);
+        CHECK(all_of(cli) && t_refused == 1 && !t_joined && f->down == t_in_n);
+        CHECK(f->apart[0] && !f->apart[1]);
+        t_reads = 1;
+        server_read(f);
+        CHECK(all_of(cli) && t_refused == 1);
+        f->apart[0] = false;
+        t_reads = 1;
+        f->up = 0;
+        client_read(f);
+        CHECK(all_of(srv) && t_refused == 2 && f->up == t_in_n);
+        CHECK(!f->apart[0] && f->apart[1]);
+        f->apart[1] = false;
+    }
+    /* refused this time (a full queue, an ICMP error of an earlier datagram): the next batch is joined again */
+    for (int i = 0; i < 4; i++) {
+        batch(5 * 100 + 37, 100);
+        t_refuse = passing[i];
+        server_read(f);
+        CHECK(all_of(cli) && t_refused == 1 && !f->apart[0]);
+        t_refuse = 0;
+        t_reads = 1;
+        server_read(f);
+        CHECK(all_of(cli) && t_refused == 1);
+        CHECK(t_joined == 1);
+    }
+
+    /* from the client: an Initial of another connection inside a batch is dropped, a packet of the connection decided
+     * on goes on, and the datagrams around them keep their order */
+    static uint8_t other[2048];
+    uint8_t none;
+    FILE *fp = fopen("tests/golden/quic-v1-rfc9001.bin", "rb");
+    CHECK(fp != NULL);
+    size_t n = fp ? fread(other, 1, sizeof other, fp) : 0;     /* an Initial under its own DCID 8394c8f0.. */
+    if (fp)
+        fclose(fp);
+    CHECK_EQ(n, 1200);
+    batch(6 * 1200 + 20, 1200);
+    memcpy(t_in + 2 * 1200, other, 1200);
+    memset(t_in + 4 * 1200, 0, 1200);
+    long_head(t_in + 4 * 1200, 0xe0, t_cid, 8);
+    f->up = 0;
+    client_read(f);
+    for (int i = 0; i < 7; i++)
+        CHECK(i == 2 || next_is(srv, t_in + i * 1200, i == 6 ? 20 : 1200));
+    CHECK(recv(srv, &none, 1, 0) < 0);
+    CHECK_EQ(f->up, t_in_n);                    /* the dropped one counted, as ever */
+    CHECK(t_joined == 2);                       /* 0 and 1; 5 and 6 */
+    batch(3 * 1200, 1200);                      /* as the first and the last one of a batch */
+    memcpy(t_in, other, 1200);
+    memcpy(t_in + 2400, other, 1200);
+    client_read(f);
+    CHECK(next_is(srv, t_in + 1200, 1200) && recv(srv, &none, 1, 0) < 0 && !t_joined);
+    /* one under the connection ID decided on: relayed when it repeats the hello decided on, dropped with another */
+    for (int same = 0; same < 2; same++) {
+        const uint8_t head[] = { 0x06, 0x00, 0x04, 0x01, 0x00, 0x00, same ? 40 : 41 };
+        batch(3 * 1200, 1200);
+        CHECK_EQ(initial(t_in + 1200, t_cid, 8, 1, head, sizeof head, 1200), 1200);
+        client_read(f);
+        CHECK(next_is(srv, t_in, 1200) && (!same || next_is(srv, t_in + 1200, 1200)) && next_is(srv, t_in + 2400, 1200));
+        CHECK(recv(srv, &none, 1, 0) < 0);
+    }
+
+    /* a server's Retry inside a batch is seen, wherever it stands; then the client's Initial under its ID is held for
+     * its hello, from inside a batch too */
+    uint8_t scid[8], retry[128];
+    memset(scid, 0x51, 8);
+    size_t rn = retry_pkt(retry, scid, 8);
+    for (size_t at = 0; at < 4; at++) {
+        batch(4 * rn, (int)rn);
+        memcpy(t_in + at * rn, retry, rn);
+        f->retried = false;
+        f->rdcid_len = 0;
+        free(f->rqs);
+        f->rqs = NULL;
+        server_read(f);
+        CHECK(all_of(cli));
+        CHECK(f->retried && f->rqs && f->rdcid_len == 8 && !memcmp(f->rdcid, scid, 8));
+    }
+    batch(4 * 64, 64);
+    size_t hl = long_head(t_in + 64, 0xe0, scid, 8);
+    t_in[64 + hl] = 0;                          /* SCID length, length 32 */
+    t_in[64 + hl + 1] = 0x40;
+    t_in[64 + hl + 2] = 32;
+    f->rqs->version = QUIC_V1;                  /* as after a first Initial under that ID */
+    f->rqs->dcid_len = 8;
+    memcpy(f->rqs->dcid, scid, 8);
+    client_read(f);
+    CHECK(next_is(srv, t_in, 64) && next_is(srv, t_in + 128, 64) && next_is(srv, t_in + 192, 64));
+    CHECK(recv(srv, &none, 1, 0) < 0 && f->n_held == 1 && f->held->len == 64);
+
+    /* a flow sent to titer's own address: through the listener, joined and refused */
+    struct sockaddr_storage own;
+    listener_cfg l1 = cfg.listeners[1];
+    int ls = lo_socket(&own);
+    cfg.listeners[1].addr = own;
+    g_ls[0] = (lsock){ .kind = K_LISTEN, .fd = ls, .li = 1 };
+    g_nls = 1;
+    f->cfd = -1;
+    f->orig = own;
+    for (int i = 0; i < 2; i++) {
+        batch(5 * 100 + 37, 100);
+        t_refuse = i ? EIO : 0;
+        f->down = 0;
+        server_read(f);
+        CHECK(all_of(cli) && f->down == t_in_n && f->apart[0] == i);
+        CHECK(t_joined == !i);
+    }
+    t_refuse = 0;
+    f->cfd = down;
+    g_nls = 0;
+    memset(g_ls, 0, sizeof g_ls);
+    cfg.listeners[1] = l1;
+    close(ls);
+}
+
+static void joined_datagrams(void)
+{
+    /* proves: F-QUIC-BATCH */
+    struct sockaddr_storage sa, ca, ua, la;
+    int srv = lo_socket(&sa), cli = lo_socket(&ca), up = lo_socket(&ua), down = lo_socket(&la);
+    CHECK(connect(up, (struct sockaddr *)&sa, sizeof(struct sockaddr_in)) == 0 &&
+          connect(down, (struct sockaddr *)&ca, sizeof(struct sockaddr_in)) == 0);
+    flow *f = flow_new(1, &ca, &la, &la);
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    hello_end(f);
+    f->state = F_RELAY;
+    f->proto = P_QUIC;
+    f->dcid_len = 8;
+    memcpy(f->dcid, t_cid, 8);
+    f->version = QUIC_V1;
+    f->hello_len = 4 + 40;
+    f->hello = calloc(1, f->hello_len);
+    f->hello[0] = 1;                            /* ClientHello, 40 bytes of zeros */
+    f->hello[3] = 40;
+    f->sfd = up;
+    f->cfd = down;
+
+    /* the kernel's own: joined datagrams with a shorter last one, then single ones of any size, an empty one too */
+    take_joined(up);
+    int on = 0;
+    socklen_t ol = sizeof on;
+    bool kernel = getsockopt(up, IPPROTO_UDP, UDP_GRO, &on, &ol) == 0 && on;    /* Linux 5.0 and later */
+    batch(5 * 100 + 37, 100);
+    t_reads = 0;
+    if (kernel) {
+        int seg = 100;
+        CHECK(connect(srv, (struct sockaddr *)&ua, sizeof(struct sockaddr_in)) == 0);
+        CHECK(setsockopt(srv, IPPROTO_UDP, UDP_SEGMENT, &seg, sizeof seg) == 0);
+        CHECK(send(srv, t_in, t_in_n, 0) == (ssize_t)t_in_n);
+        seg = 0;
+        CHECK(setsockopt(srv, IPPROTO_UDP, UDP_SEGMENT, &seg, sizeof seg) == 0);
+        server_read(f);
+        CHECK(all_of(cli));
+        CHECK(t_joined == 1 && f->down == t_in_n);
+    }
+    static const size_t sizes[] = { 100, 100, 300, 0, 50, 50, 1 };
+    f->down = 0;
+    for (size_t i = 0; i < 7; i++)
+        CHECK(sendto(srv, t_in, sizes[i], 0, (struct sockaddr *)&ua, sizeof(struct sockaddr_in)) == (ssize_t)sizes[i]);
+    server_read(f);
+    for (size_t i = 0; i < 7; i++)
+        CHECK(next_is(cli, t_in, sizes[i]));
+    CHECK(f->down == 601 && t_joined == (kernel ? 1 : 0));
+    f->up = 0;
+    for (size_t i = 0; i < 7; i++)
+        CHECK(sendto(cli, t_in, sizes[i], 0, (struct sockaddr *)&la, sizeof(struct sockaddr_in)) == (ssize_t)sizes[i]);
+    client_read(f);
+    for (size_t i = 0; i < 7; i++)
+        CHECK(next_is(srv, t_in, sizes[i]));
+    CHECK_EQ(f->up, 601);
+
+    if (kernel)
+        batches(f, srv, cli);
+    else
+        fprintf(stderr, "test_quicrelay: this kernel has no UDP_GRO (Linux before 5.0): batches not run\n");
+    flow_free(f, NULL);                         /* closes up and down */
+    free_dead();
+    close(srv);
+    close(cli);
+}
+#endif
+
 int main(void)
 {
     config_defaults(&cfg);
@@ -1099,5 +1416,8 @@ int main(void)
     timeouts();
     thread_end();
     stray_datagram();
+#ifdef __linux__
+    joined_datagrams();
+#endif
     return T_DONE();
 }

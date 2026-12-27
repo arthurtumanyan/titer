@@ -11,7 +11,8 @@ routing domain, netlab.server_aliases; keep_client_ip refused there; a check abo
 is skipped, with its reason). Names the rules allow reach the server they asked for, over IPv4 and IPv6, and the
 answers come back from that server's address; denied names (by host, JA4, client network, or the default verdict) get nothing, and the server
 sees nothing; an upstream rule sends a flow elsewhere; rules whose actions do not apply to UDP
-refuse the flow; plain UDP is decided as proto udp, zero-length datagrams included; a flow sent to
+refuse the flow; plain UDP is decided as proto udp, zero-length datagrams included; datagrams sent joined
+(UDP_SEGMENT) arrive as they were, both ways, over IPv4 and IPv6, to titer's own address and above the MTU of the client's link (Linux); a flow sent to
 titer's own address (also a second address, IPv6, and a dual-stack listener) goes to the rule's
 upstream and is answered from that address (none: the name in the hello is resolved, on the
 listener's port, only from a private address of titer's or with open_proxy yes; no name:
@@ -36,7 +37,7 @@ relayed by it (same socket to the server) until idle_timeout, and the next flow 
 titer (the owner of its socket to the server, in /proc/PID/fd), which alone holds the listener.
 
 usage: tests/integ/test_quic.py [path/to/titer]     (exit 77 = skipped)
-proves: F-QUIC-RELAY F-CTL-QUIC
+proves: F-QUIC-RELAY F-QUIC-BATCH F-CTL-QUIC
 """
 import atexit, ctypes, hashlib, json, os, re, resource, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 import urllib.request
@@ -123,6 +124,8 @@ table inet titer_quic_test {
     type filter hook prerouting priority mangle; policy accept;
     meta nfproto ipv4 udp dport 8443 tproxy ip to :4433 meta mark set 1 accept
     meta nfproto ipv4 udp dport 8444 tproxy ip to :4437 meta mark set 1 accept
+    meta nfproto ipv4 udp dport 8447 tproxy ip to :4433 meta mark set 1 accept
+    meta nfproto ipv6 udp dport 8447 tproxy ip6 to :4433 meta mark set 1 accept
     meta nfproto ipv4 udp dport 4443 tproxy ip to :4434 meta mark set 1 accept
     meta nfproto ipv6 udp dport 4443 tproxy ip6 to :4434 meta mark set 1 accept
   }
@@ -205,6 +208,35 @@ lab.start(lab.server, sys.executable, "-I", "-c", echo_code)
 # and one on titer's own machine, for an upstream on a local address
 lab.start(None, sys.executable, "-I", "-c", echo_code.replace("AF_INET,", "AF_INET6,").replace("('10.2.0.2',8443)",
                                                                                               "('::1',8445)"))
+# joined datagrams (UDP_SEGMENT): those of a burst up to its datagram "end" are answered with one datagram that lists
+# their sizes and the hash of their bytes, then sent back in one joined send
+burst_code = """import hashlib, json, socket, sys
+def burst(s, d, seg, a):
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+    s.sendmsg([d], [(17, 103, seg.to_bytes(2, sys.byteorder))], 0, a)
+def take(s, n):
+    got, a = [], None
+    while not n or sum(map(len, got)) < n:
+        d, a = s.recvfrom(65535)
+        if d == b"end":
+            break
+        got.append(d)
+    return got, a
+def told(got):
+    return json.dumps([[len(d) for d in got], hashlib.sha256(b"".join(got)).hexdigest()]).encode()
+"""
+burst_server = burst_code + """s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+s.bind((sys.argv[1], 8447))
+while True:
+    got, a = take(s, 0)
+    s.sendto(told(got), a)
+    if got:
+        burst(s, b"".join(got), len(got[0]), a)
+"""
+if netlab.LINUX:
+    for burst_address in ("10.2.0.2", "fd02::2"):
+        lab.start(lab.server, sys.executable, "-I", "-c", burst_server, burst_address)
 if not wait_for(lambda: "ready" in open(os.path.join(work, "server.out")).read(), 15):
     print("FAIL the HTTP/3 server did not start: " + open(os.path.join(work, "server.out")).read())
     sys.exit(1)
@@ -254,6 +286,8 @@ for feat, host, action in (("via", "via", "via socks5://10.2.0.2:1080"), ("ratel
         UNSUPPORTED.append(f"{host}.test.example")
 rules = ("host retry.test.example proto quic -> upstream 10.2.0.2:4446\n"   # servers that send a Retry
          "host r.retry.tst proto quic -> upstream 10.2.0.2:4447\n") + rules
+if netlab.LINUX:
+    rules = "listener qb -> upstream 10.2.0.2:8447\n" + rules        # bursts to titer's own address
 rules += "host *.test.example proto quic alpn h3 -> allow log\n"
 open(RULES, "w").write(rules)
 _lines = [l for l in rules.splitlines() if l.strip() and not l.startswith("#")]
@@ -276,6 +310,7 @@ default deny
 log_level info
 drain_timeout 0
 """
+    + ("listen *:4438 quic name=qb\n" if netlab.LINUX else "")
     + ("admin 127.0.0.1:9901\nadmin_users none\naccount_max 100\n" if admin else "")
     + (f"events unix:{EVSOCK}\n" if "events" in FEATURES else ""))
 if netlab.OPENBSD:
@@ -672,6 +707,65 @@ check("an empty datagram is relayed both ways", r[1] == (b"", f"{SRV}:8443"), r)
 check("and the flow goes on after it", r[2] and r[2][0].startswith(b"echo:again"), r)
 udp([b""], SRV, 8443, port=40101, wait=0.2)
 udp([b"x"], "10.1.0.1", 8443, port=40102, wait=0.2)
+
+# ---- joined datagrams: a burst sent in one call (UDP_SEGMENT) arrives as the datagrams it was made of ------
+def bursts(size, n, port, dst=SRV, dport=8447):
+    """n bytes as datagrams of size bytes (the last one shorter), short headers, joined from the client to the server
+    and back; returns what the server saw and what the client got back, each as [sizes, hash], and what was sent"""
+    code = burst_code + (f"""
+v6 = {":" in dst}
+s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+s.bind(("fd01::2" if v6 else "10.1.0.2", {port}))
+s.settimeout(5)
+a = ("{dst}", {dport})
+d = b"".join(bytes([64, i // 256, i % 256]) + bytes([i % 251]) * {size - 3} for i in range({n // size + 1}))[:{n}]
+burst(s, d, {size}, a)
+s.sendto(b"end", a)
+print(s.recvfrom(65535)[0].decode())
+print(told(take(s, {n})[0]).decode())
+print(told([d[i:i + {size}] for i in range(0, {n}, {size})]).decode())
+""")
+    r = lab.client.run(sys.executable, "-I", "-c", code, check=False, timeout=30)
+    return r.stdout.splitlines() or [r.stderr[-300:]]
+
+
+def segments():
+    """whether this kernel takes a burst apart (UDP_SEGMENT, Linux 4.18)"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.setsockopt(17, 103, 1200)
+        except OSError:
+            return False
+    return True
+
+
+if not netlab.LINUX or not segments():
+    skip("joined datagrams (UDP_SEGMENT, UDP_GRO)", "Linux only, from 4.18 on")
+else:
+    for what, size, n, port in (("40 of 1200 bytes and one of 333", 1200, 40 * 1200 + 333, 40110),
+                                ("64 of 100 bytes", 100, 6400, 40111), ("two, the second of 1 byte", 1200, 1201, 40112)):
+        r = bursts(size, n, port)
+        check(f"a burst of datagrams, {what}: the server and the client get the same datagrams in the same order",
+              len(r) == 3 and r[0] == r[2] and r[1] == r[2], [x[:200] for x in r])
+    # over IPv6, and to titer's own address on a dual-stack listener, whose replies leave from the listener
+    for what, port, dst, dport in (("over IPv6", 40114, SRV6, 8447), ("to titer's own address", 40115, "10.1.0.10", 4438),
+                                   ("to titer's own IPv6 address", 40116, "fd01::10", 4438)):
+        r = bursts(1200, 20 * 1200 + 7, port, dst, dport)
+        check(f"a burst of datagrams {what}: the server and the client get the same datagrams in the same order",
+              len(r) == 3 and r[0] == r[2] and r[1] == r[2], [x[:200] for x in r])
+    # the client's link takes no datagram of this size whole: the kernel refuses to take a joined send apart there, and
+    # each datagram goes out in fragments, as one that came alone
+    netlab.sh("ip", "link", "set", "c0", "mtu", "1300")
+    r = bursts(1400, 10 * 1400 + 50, 40113)
+    netlab.sh("ip", "link", "set", "c0", "mtu", "1500")
+    check("a burst of datagrams above the MTU of the client's link: the same datagrams arrive, in fragments",
+          len(r) == 3 and r[0] == r[2] and r[1] == r[2], [x[:200] for x in r])
+    f = [wait_for(lambda: fields(port=p, result="closed"), 6) and fields(port=p, result="closed")[0]
+         for p in (40110, 40113)]
+    check("the bytes of the bursts are in the access log",
+          all(f) and [x[8] for x in f] == [f"up={40 * 1200 + 333 + 3}", f"up={10 * 1400 + 50 + 3}"] and
+          all(int(x[9].split("=")[1]) > int(x[8].split("=")[1]) for x in f), f)
 
 # ---- the access log, accounting and deny events --------------------------------------------------
 f = fields("blocked.test.example", "denied")

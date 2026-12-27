@@ -3,6 +3,9 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#ifdef __linux__
+#include <netinet/udp.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -46,6 +49,15 @@ enum { K_WAKE = 1, K_LISTEN, K_CLIENT, K_SERVER, K_DEAD };
 enum { F_HELLO, F_RELAY, F_DROP, F_RESOLVE };    /* F_RESOLVE: decided, waiting for a name's lookup */
 #ifndef QUIC_BUCKETS
 #define QUIC_BUCKETS 4096               /* test_quicrelay builds this file with 1: one chain for all flows */
+#endif
+#ifdef __linux__
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103                 /* Linux 4.18 */
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104                     /* Linux 5.0 */
+#endif
+#define JOINED 64                       /* datagrams in one send: the least UDP_MAX_SEGMENTS of any kernel */
 #endif
 
 typedef struct {
@@ -103,6 +115,9 @@ typedef struct flow {
     backend *be;                        /* the upstream chosen (leastconn counts it) */
     uint64_t up, down, start_ms, last_ms;
     uint64_t up_acct, down_acct;        /* of up and down, what accounting holds already */
+#ifdef __linux__
+    bool     apart[2];                  /* the kernel does not take joined datagrams on the way down [0], up [1] */
+#endif
     struct flow *anext, *aprev;         /* in the list of flows with bytes accounting does not hold yet (g_acc) */
     bool     adirty;                    /* in that list */
     uint64_t id;                        /* for titerctl, from the connections' counter */
@@ -683,6 +698,16 @@ static const char *reply_socket(flow *f)
 }
 #endif
 
+#ifdef __linux__
+/* Datagrams the kernel joined on their way in are read from fd in one call (read_joined). A kernel without UDP_GRO
+ * (before 5.0) hands over one at a time, and none are joined on their way out then: the error needs no answer. */
+static void take_joined(int fd)
+{
+    int one = 1;
+    setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+}
+#endif
+
 static const char *open_sockets(flow *f, const rule_t *r)
 {
     int fam = f->dst.ss_family;
@@ -727,6 +752,7 @@ static const char *open_sockets(flow *f, const rule_t *r)
         }
     }
 #else
+    take_joined(f->sfd);
     if (!to_titer(f)) {             /* replies from the original destination, as the client expects */
         int one = 1, cf = f->orig.ss_family;
         f->cfd = socket(cf, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -736,6 +762,7 @@ static const char *open_sockets(flow *f, const rule_t *r)
             bind(f->cfd, (const struct sockaddr *)&f->orig, sa_len(&f->orig)) != 0 ||
             connect(f->cfd, (const struct sockaddr *)&f->peer, sa_len(&f->peer)) != 0)
             return strerror(errno);
+        take_joined(f->cfd);
         if (!ep_add(f->cfd, &f->tc))
             return g_ep_why;
     }
@@ -1486,11 +1513,27 @@ static void listen_read(lsock *s)
     }
 }
 
+#ifdef __linux__
+/* m, which has room for it behind its control messages, sends datagrams of seg bytes each, the last one maybe shorter */
+static void add_segment(struct msghdr *m, size_t seg)
+{
+    uint16_t v = (uint16_t)seg;
+    struct cmsghdr *c = (struct cmsghdr *)((uint8_t *)m->msg_control + m->msg_controllen);
+    c->cmsg_level = IPPROTO_UDP;
+    c->cmsg_type = UDP_SEGMENT;
+    c->cmsg_len = CMSG_LEN(sizeof v);
+    memcpy(CMSG_DATA(c), &v, sizeof v);
+    m->msg_controllen += CMSG_SPACE(sizeof v);
+}
+#endif
+
 /* A reply for a flow sent to titer's own address: from that address, out of the listener (Linux; on FreeBSD every
- * relayed flow has its own socket). */
-static void reply_via_listener(flow *f, uint8_t *d, size_t n)
+ * relayed flow has its own socket). seg: 0, or several datagrams of that many bytes each (Linux, send_joined).
+ * Returns false when it was not sent. */
+static bool reply_via_listener(flow *f, uint8_t *d, size_t n, size_t seg)
 {
 #ifndef __linux__
+    (void)seg;
     /* FreeBSD: from the address pf's rdr-to delivered the flow to (key), which pf's state turns back into the
      * original destination; through the sandbox helper in capability mode (a destination address) */
     int fd = -1;
@@ -1498,7 +1541,7 @@ static void reply_via_listener(flow *f, uint8_t *d, size_t n)
         if (g_ls[i].li == f->li)
             fd = g_ls[i].fd;
     if (fd < 0)
-        return;
+        return false;
     union {
         uint8_t b[CMSG_SPACE(sizeof(struct in6_pktinfo))];
         struct cmsghdr align;
@@ -1535,8 +1578,10 @@ static void reply_via_listener(flow *f, uint8_t *d, size_t n)
     }
     m.msg_name = &to;
     m.msg_namelen = sa_len(&to);
-    if (sendmsg(fd, &m, 0) >= 0)
-        flow_moved(f, false, (uint64_t)n);
+    if (sendmsg(fd, &m, 0) < 0)
+        return false;
+    flow_moved(f, false, (uint64_t)n);
+    return true;
 }
 #else
     int fd = -1;
@@ -1544,9 +1589,9 @@ static void reply_via_listener(flow *f, uint8_t *d, size_t n)
         if (g_ls[i].li == f->li)
             fd = g_ls[i].fd;
     if (fd < 0)
-        return;                         /* drained */
+        return false;                   /* drained */
     union {
-        uint8_t b[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+        uint8_t b[CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))];
         struct cmsghdr align;
     } ctl;
     memset(&ctl, 0, sizeof ctl);
@@ -1579,25 +1624,113 @@ static void reply_via_listener(flow *f, uint8_t *d, size_t n)
     }
     m.msg_name = &to;
     m.msg_namelen = sa_len(&to);
-    if (sendmsg(fd, &m, 0) >= 0)
-        flow_moved(f, false, (uint64_t)n);
+    if (seg)
+        add_segment(&m, seg);
+    if (sendmsg(fd, &m, 0) < 0)
+        return false;
+    flow_moved(f, false, (uint64_t)n);
+    return true;
 }
 #endif
 
+static void to_client(flow *f, uint8_t *d, size_t n)
+{
+    if (f->cfd < 0)
+        reply_via_listener(f, d, n, 0);
+    else if (send(f->cfd, d, n, 0) >= 0)
+        flow_moved(f, false, (uint64_t)n);
+}
+
+/* What fd holds next, into g_buf: one datagram, or several the kernel joined (UDP_GRO), which are of one sender, in
+ * the order they came, *seg bytes each, the last one maybe shorter. *seg is never 0; g_buf holds the most the kernel
+ * joins (below 64 KiB, as one datagram). from: their sender, NULL when it is not asked for. */
+static ssize_t read_joined(int fd, struct sockaddr_storage *from, size_t *seg)
+{
+#ifdef __linux__
+    union {
+        uint8_t b[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctl;
+    struct iovec iov = { g_buf, sizeof g_buf };
+    struct msghdr m = { .msg_name = from, .msg_namelen = from ? sizeof *from : 0, .msg_iov = &iov, .msg_iovlen = 1,
+                        .msg_control = ctl.b, .msg_controllen = sizeof ctl.b };
+    ssize_t n = recvmsg(fd, &m, 0);
+    int joined = 0;
+    const struct cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&m) : NULL;
+    if (c && c->cmsg_level == IPPROTO_UDP && c->cmsg_type == UDP_GRO)
+        memcpy(&joined, CMSG_DATA(c), sizeof joined);
+    *seg = joined > 0 ? (size_t)joined : n > 0 ? (size_t)n : 1;
+#else
+    socklen_t fl = sizeof *from;
+    ssize_t n = recvfrom(fd, g_buf, sizeof g_buf, 0, (struct sockaddr *)from, from ? &fl : NULL);
+    *seg = n > 0 ? (size_t)n : 1;
+#endif
+    return n;
+}
+
+#ifdef __linux__
+/* Datagrams of seg bytes each (the last one maybe shorter), at most JOINED of them, sent in one call that the kernel
+ * takes apart (UDP_SEGMENT). Returns false when none of them was sent. The kernel refuses a route or an interface it
+ * cannot take them apart for (EIO), and a seg above the path's MTU (EINVAL or EMSGSIZE, by version), where a datagram
+ * alone goes out in fragments: from then on the flow's datagrams that way go one by one. */
+static bool send_joined(flow *f, bool up, uint8_t *d, size_t n, size_t seg)
+{
+    bool sent;
+    if (up || f->cfd >= 0) {
+        union {
+            uint8_t b[CMSG_SPACE(sizeof(uint16_t))];
+            struct cmsghdr align;
+        } ctl = { 0 };
+        struct iovec iov = { d, n };
+        struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl.b };
+        add_segment(&m, seg);
+        sent = sendmsg(up ? f->sfd : f->cfd, &m, 0) >= 0;
+        if (sent)
+            flow_moved(f, up, (uint64_t)n);
+    } else {
+        sent = reply_via_listener(f, d, n, seg);
+    }
+    if (!sent && (errno == EIO || errno == EINVAL || errno == EMSGSIZE))
+        f->apart[up] = true;
+    return sent;
+}
+#endif
+
+/* What read_joined gave sent on, up to the server or down to the client: the same datagrams in the same order. Those
+ * the kernel does not take joined, for whatever reason, go one by one, each with a result of its own. */
+static void send_on(flow *f, bool up, uint8_t *d, size_t n, size_t seg)
+{
+#ifdef __linux__
+    while (n > seg && !f->apart[up]) {
+        size_t k = n < seg * JOINED ? n : seg * JOINED;
+        if (!send_joined(f, up, d, k, seg))
+            break;
+        d += k;
+        if (!(n -= k))
+            return;
+    }
+#endif
+    for (size_t o = 0; !o || o < n; o += seg) {         /* an empty datagram is sent on too */
+        size_t len = n - o < seg ? n - o : seg;
+        if (up)
+            to_server(f, d + o, len);
+        else
+            to_client(f, d + o, len);
+    }
+}
+
 static void server_read(flow *f)
 {
-    for (int k = 0; k < 64; k++) {             /* only relayed flows have sockets */
-        ssize_t n = recv(f->sfd, g_buf, sizeof g_buf, 0);
-        if (n < 0)
+    for (int k = 0; k < 64;) {        /* only relayed flows have sockets */
+        size_t seg;
+        ssize_t r = read_joined(f->sfd, NULL, &seg);
+        if (r < 0)
             return;                     /* EAGAIN, or an ICMP error: the client's QUIC handles it */
+        size_t n = (size_t)r;
         f->last_ms = mono_ms();
-        retry_seen(f, g_buf, (size_t)n);
-        if (f->cfd >= 0) {
-            if (send(f->cfd, g_buf, (size_t)n, 0) >= 0)
-                flow_moved(f, false, (uint64_t)n);
-        } else {
-            reply_via_listener(f, g_buf, (size_t)n);
-        }
+        for (size_t o = 0; !o || o < n; o += seg, k++)
+            retry_seen(f, g_buf + o, n - o < seg ? n - o : seg);
+        send_on(f, false, g_buf, n, seg);
     }
 }
 
@@ -1606,15 +1739,31 @@ static void server_read(flow *f)
  * this client's: it is dropped (QUIC sends it again, to the listener then) */
 static void client_read(flow *f)
 {
-    for (int k = 0; k < 64; k++) {
+    for (int k = 0; k < 64;) {
         struct sockaddr_storage from;
-        socklen_t fl = sizeof from;
-        ssize_t n = recvfrom(f->cfd, g_buf, sizeof g_buf, 0, (struct sockaddr *)&from, &fl);
-        if (n < 0)
+        size_t seg;
+        ssize_t r = read_joined(f->cfd, &from, &seg);
+        if (r < 0)
             return;
-        if (!sockaddr_same(&from, &f->peer))
+        if (!sockaddr_same(&from, &f->peer)) {
+            k++;
             continue;
-        from_client(f, g_buf, (size_t)n);
+        }
+        /* on a relayed flow from_client only sends a datagram with a short header on: those go on together. Any other
+         * is a datagram for from_client by itself, after the ones before it were sent */
+        size_t n = (size_t)r, run = 0;
+        f->last_ms = mono_ms();
+        for (size_t o = 0; !o || o < n; o += seg, k++) {
+            if (n && f->state == F_RELAY && !(g_buf[o] & 0x80))
+                continue;
+            if (o > run)
+                send_on(f, true, g_buf + run, o - run, seg);
+            size_t len = n - o < seg ? n - o : seg;
+            from_client(f, g_buf + o, len);
+            run = o + len;
+        }
+        if (n > run)
+            send_on(f, true, g_buf + run, n - run, seg);
     }
 }
 

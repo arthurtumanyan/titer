@@ -184,7 +184,7 @@ listen 0.0.0.0:299 quic name=q
 listen [::]:299 quic name=q6
 ```
 
-IDs: F-QUIC-RELAY, F-CTL-QUIC. More: handbook chapter 7.
+IDs: F-QUIC-RELAY, F-QUIC-BATCH, F-CTL-QUIC. More: handbook chapter 7.
 
 ### The firewall of the listeners
 
