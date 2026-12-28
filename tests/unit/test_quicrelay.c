@@ -1006,15 +1006,10 @@ static bool answered(int ms)
 
 static void answer(bool found)
 {
-    qctl_req *r = atomic_exchange(&g_req, NULL);
+    ctl_ask *r = ctl_ask_take(&g_ask);
     CHECK(r && r->id == 42);
-    if (!r)
-        return;
-    pthread_mutex_lock(&g_req_lock);
-    r->found = found;
-    r->done = true;
-    pthread_cond_broadcast(&g_req_cond);
-    pthread_mutex_unlock(&g_req_lock);
+    if (r)
+        ctl_ask_answer(&g_ask, r, found);
 }
 
 static void thread_end(void)
@@ -1025,14 +1020,14 @@ static void thread_end(void)
     atomic_store(&g_stop, true);
     pthread_t th;
     CHECK(pthread_create(&th, NULL, quic_main, NULL) == 0 && pthread_join(th, NULL) == 0);
-    CHECK(atomic_load(&g_exited));                      /* the loop has ended: requests are refused */
+    CHECK(atomic_load(&g_ask.exited));                      /* the loop has ended: requests are refused */
     CHECK(!quic_kill(42));
     close(g_ep);
     evq_wake_close(g_wake);
     g_ep = -1;
     atomic_store(&g_stop, false);
-    atomic_store(&g_exited, false);
-    atomic_store(&g_alive, true);
+    atomic_store(&g_ask.exited, false);
+    atomic_store(&g_ask.alive, true);
     /* a thread slow to answer: the request waits for it (not only 100 ms) */
     atomic_store(&t_asked, false);
     CHECK(pthread_create(&th, NULL, asker, NULL) == 0);
@@ -1044,16 +1039,16 @@ static void thread_end(void)
     atomic_store(&t_asked, false);
     CHECK(pthread_create(&th, NULL, asker, NULL) == 0);
     struct timespec ts = { 0, 10000000 };
-    for (int i = 0; i < 100 && !atomic_load(&g_req); i++)
+    for (int i = 0; i < 100 && !atomic_load(&g_ask.req); i++)
         nanosleep(&ts, NULL);
-    atomic_store(&g_exited, true);
+    atomic_store(&g_ask.exited, true);
     bool back = answered(1000);
-    CHECK(back && !t_found && !atomic_load(&g_req));
+    CHECK(back && !t_found && !atomic_load(&g_ask.req));
     if (!back)
         answer(false);                                  /* let it end */
     pthread_join(th, NULL);
-    atomic_store(&g_alive, false);
-    atomic_store(&g_exited, false);
+    atomic_store(&g_ask.alive, false);
+    atomic_store(&g_ask.exited, false);
 }
 
 /* a flow's socket, bound before it is connected to its client: a datagram of another client queued on it in

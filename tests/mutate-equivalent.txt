@@ -791,9 +791,9 @@ src/quicrelay.c:expire:le->lt | return next <= now ? 0 : next - now > 1000 ? 100
 src/quicrelay.c:expire:gt->ge | return next <= now ? 0 : next - now > 1000 ? 1000 : (int)(next - now); | 1000 either way
 src/quicrelay.c:quic_start:false->true:3 | return false; | reached only when climit_new runs out of memory, which tests do not provoke
 src/quicrelay.c:quic_start:false->true:4 | return false; | reached only when epoll_create1 or eventfd fails, which tests do not provoke
-src/quicrelay.c:quic_start:false->true | atomic_store(&g_alive, false); | reached only when pthread_create fails; titer then stops without asking the thread anything
-src/quicrelay.c:request:false->true | return false; | without a thread nothing sets found: quic_kill returns false either way, and quic_conns does not use the result
-src/quicrelay.c:request:ge->gt | if (ts.tv_nsec >= 1000000000) { | only for tv_nsec exactly 10^9: pthread_cond_timedwait then fails with EINVAL at once and the loop waits again
+src/quicrelay.c:quic_start:false->true | atomic_store(&g_ask.alive, false); | reached only when pthread_create fails; titer then stops without asking the thread anything
+src/ctlask.c:ctl_ask_send:false->true | return false; | without a thread nothing sets found: quic_kill returns false either way, and quic_conns does not use the result
+src/ctlask.c:ctl_ask_send:ge->gt | if (ts.tv_nsec >= 1000000000) { | only for tv_nsec exactly 10^9: pthread_cond_timedwait then fails with EINVAL at once and the loop waits again
 src/dns.c:dns_main:ge->gt | if (atomic_load(&g_stop) || (g_drained && ((!g_pend && !g_clients) || (dl && now >= dl)))) | 1 ms later: the same deadline in practice
 src/dns.c:drain_wait:gt->ge | if (dl && (t < 0 || (uint64_t)t > dl - now)) | equal values: t is set to the same value
 src/dns.c:drain_wait:gt->ge | t = dl - now > 60000 ? 60000 : (int)(dl - now); | 60 s either way

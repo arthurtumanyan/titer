@@ -133,7 +133,7 @@ files_upgrade    := src/upgrade.c
 files_dns        := src/dns.c
 files_pages      := src/pages.c
 files_firewall   := src/syschange.c src/fwlog.c src/json.c src/vendor/sha256.c
-files_quic       := src/quic.c src/quicrelay.c src/opener.c src/vendor/aes128.c src/vendor/gcm.c src/vendor/hkdf.c src/vendor/sha256.c
+files_quic       := src/quic.c src/quicrelay.c src/ctlask.c src/opener.c src/vendor/aes128.c src/vendor/gcm.c src/vendor/hkdf.c src/vendor/sha256.c
 FEAT_FILES := $(foreach f,$(FULL_FEATURES),$(files_$(f)))
 FEAT_DEFS  := $(foreach f,$(FULL_FEATURES),-DFEAT_$(f)=$(if $(filter $(f),$(FEAT_ON)),1,0)) \
               -DTITER_FEATURES='"$(or $(FEAT_ON),minimal)"'

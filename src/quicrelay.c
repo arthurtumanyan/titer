@@ -22,6 +22,7 @@
 #include "account.h"
 #include "clientaddr.h"
 #include "climit.h"
+#include "ctlask.h"
 #include "egress.h"
 #include "events.h"
 #include "evq.h"
@@ -162,18 +163,7 @@ static atomic_uint_fast64_t g_m_kind[2];        /* flows ended: [0] quic, [1] ud
 static atomic_uint_fast64_t g_m_kact[2];        /* flows open by kind, as far as known: [0] quic, [1] udp */
 static atomic_uint_fast64_t g_m_up[2], g_m_down[2];     /* [0] quic flows, [1] udp */
 
-/* A titerctl request (quic_conns, quic_kill), served by the quic thread in its loop. */
-typedef struct {
-    uint64_t id;                        /* the flow to end; 0: list every flow into out */
-    sbuf    *out;
-    bool     found, done;               /* under g_req_lock */
-    bool     web;                       /* web target metadata for the JSON API */
-} qctl_req;
-static qctl_req *_Atomic g_req;
-static pthread_mutex_t g_req_one = PTHREAD_MUTEX_INITIALIZER;    /* one request at a time */
-static pthread_mutex_t g_req_lock = PTHREAD_MUTEX_INITIALIZER;   /* the answer to it */
-static pthread_cond_t g_req_cond = PTHREAD_COND_INITIALIZER;
-static atomic_bool g_alive, g_exited;    /* the thread was started; its loop has ended */
+static ctl_asked g_ask = CTL_ASKED_INIT;   /* titerctl's questions (quic_conns, quic_kill), answered in the thread's loop */
 static void serve_req(void);
 
 static uint64_t mono_ms(void)
@@ -1869,7 +1859,7 @@ static void *quic_main(void *arg)
             }
         }
     }
-    atomic_store(&g_exited, true);      /* a request stored from now on is taken back by its sender */
+    atomic_store(&g_ask.exited, true);      /* a request stored from now on is taken back by its sender */
     return NULL;
 }
 
@@ -1937,9 +1927,9 @@ bool quic_start(char *err, size_t errlen)
         snprintf(err, errlen, "quic: %s: %s", EVQ_CALL, strerror(errno));
         return false;
     }
-    atomic_store(&g_alive, true);
+    atomic_store(&g_ask.alive, true);
     if (pthread_create(&g_th, NULL, quic_main, NULL) != 0) {
-        atomic_store(&g_alive, false);
+        atomic_store(&g_ask.alive, false);
         snprintf(err, errlen, "quic: cannot start its thread");
         return false;
     }
@@ -2016,7 +2006,7 @@ static void flow_line(const flow *f, sbuf *b, bool web)
 /* On the quic thread: the request waiting, if any. */
 static void serve_req(void)
 {
-    qctl_req *r = atomic_exchange(&g_req, NULL);
+    ctl_ask *r = ctl_ask_take(&g_ask);
     if (!r)
         return;
     bool found = false;
@@ -2032,55 +2022,20 @@ static void serve_req(void)
             break;
         }
     }
-    pthread_mutex_lock(&g_req_lock);
-    r->found = found;
-    r->done = true;
-    pthread_cond_broadcast(&g_req_cond);
-    pthread_mutex_unlock(&g_req_lock);
-}
-
-/* Hand r to the quic thread and wait for its answer. False when there is no thread to answer
- * (none was started, or its loop has ended: no flow exists then). */
-static bool request(qctl_req *r)
-{
-    pthread_mutex_lock(&g_req_one);
-    if (!atomic_load(&g_alive) || atomic_load(&g_exited)) {
-        pthread_mutex_unlock(&g_req_one);
-        return false;
-    }
-    atomic_store(&g_req, r);
-    wake();
-    pthread_mutex_lock(&g_req_lock);
-    while (!r->done) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 100000000;
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&g_req_cond, &g_req_lock, &ts);
-        qctl_req *exp = r;              /* the loop ended without taking it: take it back (taken, it is answered) */
-        if (!r->done && atomic_load(&g_exited) && atomic_compare_exchange_strong(&g_req, &exp, NULL))
-            break;
-    }
-    bool done = r->done;
-    pthread_mutex_unlock(&g_req_lock);
-    pthread_mutex_unlock(&g_req_one);
-    return done;
+    ctl_ask_answer(&g_ask, r, found);
 }
 
 bool quic_conns(sbuf *out, bool web)
 {
-    qctl_req r = { .out = out, .web = web };
-    request(&r);
+    ctl_ask r = { .out = out, .web = web };
+    ctl_ask_send(&g_ask, &r, wake);
     return !out->failed;
 }
 
 bool quic_kill(uint64_t id)
 {
-    qctl_req r = { .id = id };
-    return request(&r) && r.found;
+    ctl_ask r = { .id = id };
+    return ctl_ask_send(&g_ask, &r, wake) && r.found;
 }
 
 size_t quic_stats(quic_listener_stats *out, size_t max)
