@@ -1542,6 +1542,18 @@ static int lowport_listener(const config *c)
     return -1;
 }
 
+/* whether firewall_interfaces names the interface, by itself or by a prefix */
+static bool if_name_match(const config *c, const char *name)
+{
+    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
+        const char *p = c->fw_ifaces[i];
+        size_t n = strlen(p);
+        if (n && p[n - 1] == '*' ? !strncmp(p, name, n - 1) : !strcmp(p, name))
+            return true;
+    }
+    return false;
+}
+
 bool sys_config_check(const config *c, const char *origin, char *err, size_t errlen)
 {
     for (uint32_t i = 0; i < c->n_listeners; i++) {
@@ -1556,6 +1568,17 @@ bool sys_config_check(const config *c, const char *origin, char *err, size_t err
         if (no)
             return fail(err, errlen, "%s: listener %s: handover needs %s", origin, l->name[0] ? l->name : a, no);
     }
+    bool handover = false;
+    for (uint32_t i = 0; i < c->n_listeners; i++)
+        handover |= c->listeners[i].handover;
+    if (c->n_fw_flow && !handover)
+        return fail(err, errlen, "%s: firewall_flowtable needs a listener with the option handover: it carries the "
+                    "connections handed over, and no others", origin);
+    for (uint32_t i = 0; i < c->n_fw_flow; i++)
+        if (c->fw_any_iface || if_name_match(c, c->fw_flow[i]))
+            return fail(err, errlen, "%s: firewall_flowtable '%s' is one of firewall_interfaces: it takes the uplink's "
+                        "interfaces alone (what clients send has to pass titer's chains, or a new connection on the "
+                        "addresses of an open one would not be seen)", origin, c->fw_flow[i]);
     if (!c->firewall)
         return true;
     plan p;
@@ -2215,18 +2238,40 @@ static void handover_syn(sbuf *b, const config *c, const plan *p)
  * accepted. Between them nothing with data passes but by titer's verdict; without titer it is dropped (no bypass). An
  * ICMP error about the connection carries nothing of it and is needed at once (path MTU discovery of a large hello). A
  * client's bare acknowledgement tells titer nothing and is not worth a verdict: IP without options, TCP with none or
- * with the timestamps alone, no data. */
-static void handover_chain(sbuf *b)
+ * with the timestamps alone, no data. With firewall_flowtable a released connection also goes into the kernel's
+ * flowtable, but only the uplink's devices hand their packets to it: the server's packets go to the client ahead of every
+ * chain, the client's come through here. A flowtable passes a SYN on the addresses of a connection it has, and there are
+ * ways to end one that it does not notice (a reset in fragments), so nothing a client sends may take it. */
+static void handover_chain(sbuf *b, const config *c)
 {
     static const struct { const char *ip; int doff; } BARE[] = {
         { "ip hdrlength 5 ip length 52", 8 }, { "ip hdrlength 5 ip length 40", 5 },
         { "ip6 nexthdr tcp ip6 length 32", 8 }, { "ip6 nexthdr tcp ip6 length 20", 5 } };
+    char flow[200] = "";
+    if (c->n_fw_flow) {
+        sbuf_printf(b, "\tflowtable handover {\n\t\thook ingress priority filter\n\t\tdevices = {");
+        for (uint32_t i = 0; i < c->n_fw_flow; i++)
+            sbuf_printf(b, "%s \"%s\"", i ? "," : "", c->fw_flow[i]);
+        sbuf_printf(b, " }\n\t\tcounter\n\t}\n");
+        /* a connection the flowtable gives back (at the server's FIN) counts as an open one again for the kernel, which
+         * then forgets its end for minutes: it is kept in two labels (handover.c, on_entry), and with either the
+         * connection does not enter again */
+        snprintf(flow, sizeof flow,
+                 "\t\tct label %d tcp flags & (fin | rst) != 0 jump handover_end\n"
+                 "\t\tct label %d accept\n\t\tct label %d accept\n"
+                 "\t\tct label %d flow add @handover\n", CTL_RELEASED, CTL_ENDED, CTL_ENDED + 1, CTL_RELEASED);
+        sbuf_printf(b, "\tchain handover_end {\n");
+        for (int i = 0; i < 2; i++)
+            sbuf_printf(b, "\t\ttcp flags & rst != 0 ct label set %d\n\t\tct direction %s ct label set %d\n",
+                        CTL_ENDED + i, i ? "reply" : "original", CTL_ENDED + i);
+        sbuf_printf(b, "\t}\n");
+    }
     sbuf_printf(b, "\tchain handover {\n"
                    "\t\tmeta l4proto { icmp, ipv6-icmp } accept\n"
-                   "\t\tct label %d reject with tcp reset\n"
+                   "\t\tct label %d reject with tcp reset\n%s"
                    "\t\tct label %d accept\n"
                    "\t\tct direction original tcp flags syn / fin,syn,rst,ack accept\n"
-                   "\t\ttcp flags rst / syn,rst accept\n", CTL_REFUSED, CTL_RELEASED);
+                   "\t\ttcp flags rst / syn,rst accept\n", CTL_REFUSED, flow, CTL_RELEASED);
     for (size_t i = 0; i < sizeof BARE / sizeof BARE[0]; i++)
         sbuf_printf(b, "\t\tct direction original %s tcp doff %d tcp flags ack / fin,syn,rst,psh,ack,urg accept\n",
                     BARE[i].ip, BARE[i].doff);
@@ -2360,7 +2405,7 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
         any |= tcp[f] || udp[f];
     }
     if (handover)
-        handover_chain(b);
+        handover_chain(b, c);
     if (any || c->fw_forward_deny) {
         sbuf_printf(b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n");
         if (handover)
@@ -3036,17 +3081,6 @@ static bool not_wanted(const change *c, const void *arg)
 static bool titer_runtime(const change *c, const void *arg)
 {
     return c->owner == O_TITER && c->boot[0] && !strcmp(c->src, (const char *)arg);
-}
-
-static bool if_name_match(const config *c, const char *name)
-{
-    for (uint32_t i = 0; i < c->n_fw_ifaces; i++) {
-        const char *p = c->fw_ifaces[i];
-        size_t n = strlen(p);
-        if (n && p[n - 1] == '*' ? !strncmp(p, name, n - 1) : !strcmp(p, name))
-            return true;
-    }
-    return false;
 }
 
 static bool port_in(const uint16_t *list, uint32_t n, uint16_t port)

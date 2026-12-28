@@ -114,15 +114,16 @@ IDs: F-PROXY-TPROXY, F-PROXY-KEEPCLIENT, F-PROXY-UNSUPPORTED. More: handbook cha
 
 ### handover
 
-**What.** With the listen option `handover` titer decides a TCP connection by its first bytes and leaves it to the Linux kernel's forwarding from then on. Nothing reaches the server before the decision, and without titer nothing passes. Rules that only a relay can follow (`upstream`, `via`, `ratelimit`, `header` and others) keep the connections they may match on the listener. Linux only, off by default. **Why.** A router whose processor should not touch every packet of every download.
+**What.** With the listen option `handover` titer decides a TCP connection by its first bytes and leaves it to the Linux kernel's forwarding from then on; with `firewall_flowtable` what the server sends goes from the uplink's card to the client ahead of the kernel's own chains. Nothing reaches the server before the decision, and without titer nothing passes. Rules that only a relay can follow (`upstream`, `via`, `ratelimit`, `header` and others) keep the connections they may match on the listener. Linux only, off by default. **Why.** A router whose processor should not touch every packet of every download.
 
 ```titer-conf
 listen 0.0.0.0:299 transparent handover name=lan
 firewall yes
 firewall_interfaces eth1
+firewall_flowtable eth0
 ```
 
-IDs: F-HANDOVER, F-HANDOVER-FIRSTBYTES, F-HANDOVER-RELAY, F-HANDOVER-FAILCLOSED, F-HANDOVER-CUT, F-HANDOVER-UPGRADE. More: handbook chapter 6.
+IDs: F-HANDOVER, F-HANDOVER-FIRSTBYTES, F-HANDOVER-RELAY, F-HANDOVER-FAILCLOSED, F-HANDOVER-CUT, F-HANDOVER-UPGRADE, F-HANDOVER-FLOWTABLE. More: handbook chapter 6.
 
 ### reverse
 

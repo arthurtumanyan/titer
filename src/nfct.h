@@ -35,8 +35,9 @@ static inline const struct nlattr *nla_find(const void *p, int len, unsigned sho
 #define NLA_LEN(a) ((int)(a)->nla_len - NLA_HDRLEN)
 
 /* The connection tracking labels of table inet titer (ct label; nftables bit numbers). ASKED makes the kernel give the
- * entry room for labels before titer sees it; the others are titer's answers. */
-enum { CTL_ASKED = 124, CTL_INLINE = 125, CTL_RELEASED = 126, CTL_REFUSED = 127 };
+ * entry room for labels before titer sees it; ENDED and the one behind it say that the client and the server have closed
+ * their side (set by nftables, with a flowtable); the others are titer's answers. */
+enum { CTL_ENDED = 122, CTL_ASKED = 124, CTL_INLINE = 125, CTL_RELEASED = 126, CTL_REFUSED = 127 };
 typedef struct { unsigned long w[128 / (8 * sizeof(unsigned long))]; } ct_labels;     /* as the kernel holds them */
 static inline bool ct_label_test(const ct_labels *l, unsigned bit)
 {

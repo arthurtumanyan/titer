@@ -67,7 +67,7 @@ packaging/board-smoke.sh runs a release binary on a real board, as an unprivileg
 | `dns` | `listen ... dns`, `dns_upstream`, `dns_access_log` | dns.c | |
 | `quic` | `listen ... quic` (QUIC and UDP flows by TPROXY) and the QUIC client Initial reader | quic.c, quicrelay.c, vendor/aes128.c, vendor/gcm.c, vendor/hkdf.c, vendor/sha256.c | |
 | `firewall` | the system changes and their journal: `firewall`, `firewall_interfaces`, `firewall_ports`, `firewall_quic_ports`, `firewall_mark`, `firewall_table`, `forwarding`, `titer system`, `titerctl changes`, `titerctl undo` ("System changes" below); without it `titer system apply`, `undo` and `status` do nothing and exit 0, so that the packaged units and package scripts run with any build | syschange.c, json.c | |
-| `handover` | the listen option `handover` (Linux only) | handover.c, nfct.c, firstbytes.c, ctlask.c | firewall |
+| `handover` | the listen option `handover`, `firewall_flowtable` (Linux only) | handover.c, nfct.c, firstbytes.c, ctlask.c | firewall |
 | `pages` | `pages_host`: the router's own pages under a name of its own (`/`, `/denied`, `/sign-in`, further paths through a callback) | pages.c | |
 
 How it works: the Makefile builds the files of the features it was given and, for each one left out, `src/off/NAME.c`, which has stand-ins for the functions the core calls. It passes `-DFEAT_name=0/1` (`src/feature.h`). Code tests those with a plain `if`, never `#if`, so every build compiles all the code, and the compiler leaves out what can only run for an absent feature. The configuration and rule parsers refuse the words of an absent feature: `'via': this titer was built without via (make FEATURES=...)`. A changed feature set rebuilds everything (a stamp file in `build/`).

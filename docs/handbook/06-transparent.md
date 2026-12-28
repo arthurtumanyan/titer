@@ -489,16 +489,17 @@ service titer restart
 
 ### Leaving the traffic to the kernel
 
-On Linux the listen option `handover` has titer read only the first bytes of each connection; the kernel forwards an allowed one by itself, as it would without titer, and a denied one gets a reset. The processor then works for each new connection, and no longer for each packet of a download. The listener with the option:
+On Linux the listen option `handover` has titer read only the first bytes of each connection; the kernel forwards an allowed one by itself, as it would without titer, and a denied one gets a reset. The processor then works for each new connection, and no longer for each packet of a download. With `firewall_flowtable`, which names the uplink's interface, what the server sends goes from there to the client ahead of the router's own chains as well:
 
 ```titer-conf
 listen 0.0.0.0:299 transparent handover name=lan
 firewall yes
 firewall_interfaces eth1
+firewall_flowtable eth0
 forwarding ipv4
 ```
 
-What changes for these connections: the server sees the client's address, so the router has to masquerade as it does for its other traffic; a denied HTTP request gets no page; a rule that relays (`upstream`, `via`, `ratelimit`, `header` and the like) keeps the connections it may match on the listener, so such rules are best given their `client`, `listener` or `dst` conditions. New rules apply to open connections within about a second: those they deny are cut. If titer is not running, nothing new gets through.
+What changes for these connections: the server sees the client's address, so the router has to masquerade as it does for its other traffic; a denied HTTP request gets no page; a rule that relays (`upstream`, `via`, `ratelimit`, `header` and the like) keeps the connections it may match on the listener, so such rules are best given their `client`, `listener` or `dst` conditions; and shaping by the router's own tools does not see the downloads with a flowtable. New rules apply to open connections within about a second: those they deny are cut. If titer is not running, nothing new gets through.
 
 The router's own flow offloading has to be off (OpenWrt: `uci set firewall.@defaults[0].flow_offloading=0`). It would send a connection past titer before its first bytes are read. As long as any other table has a flowtable the listener therefore takes every connection, and titer's log says so (`table fw4 has a flowtable`).
 

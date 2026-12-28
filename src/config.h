@@ -159,6 +159,9 @@ typedef struct {
     bool      fw_forward_strict;    /* firewall_forward deny strict: every IP protocol but ICMP, ICMPv6 dropped too */
     fw_bypass_t fw_bypass[CFG_MAX_FW_BYPASS];   /* firewall_bypass: forwarded past titer, never taken nor dropped */
     uint32_t  n_fw_bypass;
+    char      fw_flow[CFG_MAX_FW_IFACES][16];   /* firewall_flowtable: the uplink's interfaces, whose packets of released
+                                                * connections go through the kernel's flowtable */
+    uint32_t  n_fw_flow;
     uint32_t  fw_mark;              /* the packet mark of TPROXY (default 0x7469) */
     uint32_t  fw_table;             /* the policy routing table of TPROXY (default 29801) */
     uint8_t   forwarding;           /* bit 0: net.ipv4.ip_forward=1, bit 1: net.ipv6.conf.all.forwarding=1 */

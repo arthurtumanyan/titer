@@ -14,7 +14,7 @@ The entries are those of the DIRECTIVES section of man/titer.conf.5; whether a r
 
 ## Entries
 
-66 directives, in the order of titer.conf(5).
+67 directives, in the order of titer.conf(5).
 
 ### listen
 
@@ -520,6 +520,13 @@ Build feature firewall: the packet mark of TPROXY, 1 to 0xffffffff, decimal or 0
 Applied by a reload.
 
 Build feature firewall: the policy routing table of TPROXY, 1 to 4294967295 other than 253, 254 and 255 (default 29801). A table with routes titer did not make, or a rule fwmark MARK lookup TABLE of another program, makes titer system apply fail (it takes nothing over). On FreeBSD and OpenBSD the table is read and not used: pf delivers to the listener without one, and a pf rtable on the capture rules would route into that table the replies of the taken connections (FreeBSD: the syncache answers through that FIB; FIBs are 0 to net.fibs - 1, so the default names none) or the kernel's refusals while titer is not running (OpenBSD: TCP resets, ICMP port unreachable), where they do not reach the clients.
+
+### firewall_flowtable
+
+`firewall_flowtable INTERFACE...`  
+Applied by a reload.
+
+Build feature handover: the uplink's interfaces, 1 to 16, none of them one of firewall\_interfaces (which cannot be any then), nor a prefix (eth\*). A connection of a listener with the option handover also goes into the kernel's flowtable once titer has released it, and what the server sends then goes from these interfaces to the client ahead of the chains of every table and of routing, which costs less for each packet of a download. What the client sends keeps passing the chains, by which titer sees every new connection. The interfaces exist when titer system apply runs, or it fails. The rules of the router's other tables, and counters and traffic shaping that see each forwarded packet, do not see the server's packets of these connections, but at the connection's end. One that is cut stops within about a second. Default: no flowtable.
 
 ### forwarding
 

@@ -964,6 +964,12 @@ static void on_entry(const ct_info *i)
     }
     f->sweep = g_sweep;
     g_uncounted |= !i->counted;
+    if (i->counted && i->bytes[0] == f->up && i->bytes[1] == f->down && ct_label_test(&i->labels, CTL_ENDED) &&
+        ct_label_test(&i->labels, CTL_ENDED + 1)) {     /* both sides closed, and quiet since the last sweep */
+        cut(&i->t, i->id);
+        flow_end(f, HR_OK);
+        return;
+    }
     counted(f, i);
     account_flow(f, false, false);
 }

@@ -426,6 +426,7 @@ integ: titer
 	python3 tests/integ/test_fw_forward.py ./titer $(SKIP77)
 	python3 tests/integ/test_fw_strict.py ./titer $(SKIP77)
 	python3 tests/integ/test_handover.py ./titer || [ $$? = 77 ]
+	python3 tests/integ/test_handover.py --flowtable ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_balance.py ./titer $(SKIP77)
 	python3 tests/integ/test_reload.py ./titer $(SKIP77)
 	python3 tests/integ/test_conf_reload.py ./titer $(SKIP77)
@@ -466,6 +467,7 @@ integ-quick: check
 	python3 tests/integ/test_fw_forward.py ./titer
 	python3 tests/integ/test_fw_strict.py ./titer
 	python3 tests/integ/test_handover.py ./titer || [ $$? = 77 ]
+	python3 tests/integ/test_handover.py --flowtable ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_balance.py ./titer
 	python3 tests/integ/test_reload.py ./titer
 	python3 tests/integ/test_conf_reload.py ./titer

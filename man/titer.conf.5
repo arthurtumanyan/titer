@@ -2268,6 +2268,21 @@ on the capture rules would route into that table the replies of the taken connec
 answers through that FIB; FIBs are 0 to net.fibs \- 1, so the default names none) or the kernel's refusals while
 titer is not running (OpenBSD: TCP resets, ICMP port unreachable), where they do not reach the clients.
 .TP
+.BR firewall_flowtable " INTERFACE..."
+Build feature handover: the uplink's interfaces, 1 to 16, none of them one of
+.B firewall_interfaces
+(which cannot be
+.B any
+then), nor a prefix (eth*). A connection of a listener with the option
+.B handover
+also goes into the kernel's flowtable once titer has released it, and what the server sends then goes from these
+interfaces to the client ahead of the chains of every table and of routing, which costs less for each packet of a
+download. What the client sends keeps passing the chains, by which titer sees every new connection. The interfaces exist when
+.B titer system apply
+runs, or it fails. The rules of the router's other tables, and counters and traffic shaping that see each forwarded packet,
+do not see the server's packets of these connections, but at the connection's end. One that is cut stops within about a
+second. Default: no flowtable.
+.TP
 .BR forwarding " no|ipv4|ipv6|yes"
 Build feature firewall: IP forwarding for the clients of a router, set by
 .B titer system apply

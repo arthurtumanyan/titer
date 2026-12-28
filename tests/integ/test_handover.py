@@ -15,10 +15,11 @@ the server's name; a second connection on the addresses of a released one. Then 
 titer reloads, stops, is killed, starts again or is replaced by an upgrade, and to new ones while nothing reads the
 queues.
 
+With --flowtable the same with firewall_flowtable: the server's packets go on through the kernel's flowtable.
 
 Needs a kernel with nftables' queue statement and connection tracking in its messages (CONFIG_NFT_QUEUE,
-CONFIG_NETFILTER_NETLINK_GLUE_CT). usage: tests/integ/test_handover.py [path/to/titer]     (exit 77 = skipped)
-proves: F-HANDOVER F-HANDOVER-FIRSTBYTES F-HANDOVER-RELAY F-HANDOVER-FAILCLOSED F-HANDOVER-CUT F-HANDOVER-UPGRADE
+CONFIG_NETFILTER_NETLINK_GLUE_CT). usage: tests/integ/test_handover.py [path/to/titer] [--flowtable]     (exit 77 = skipped)
+proves: F-HANDOVER F-HANDOVER-FIRSTBYTES F-HANDOVER-RELAY F-HANDOVER-FAILCLOSED F-HANDOVER-CUT F-HANDOVER-UPGRADE F-HANDOVER-FLOWTABLE
 """
 import atexit, json, os, random, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 
@@ -29,6 +30,7 @@ netlab.reexec_in_namespace()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
+FLOW = "firewall_flowtable s0\n" if "--flowtable" in sys.argv else ""
 TITER = os.path.abspath(args[0] if args else os.path.join(ROOT, "titer"))
 if " handover" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout:
     print("SKIP: titer without the feature handover")
@@ -243,7 +245,7 @@ def write(path, text):
 def config(more="", mode="transparent", listen=None):
     write(conf, (listen or f"listen 0.0.0.0:299 {mode} handover name=lan\nlisten [::]:299 {mode} handover name=lan6\n") +
           f"firewall yes\nfirewall_interfaces c0\nfirewall_ports 80 443 25\nrules {rules}\naccess_log {alog}\n"
-          f"admin_socket {ctl}\nhello_timeout 2s\nlandlock no\nworkers 1\nlog_level info\n{more}")
+          f"admin_socket {ctl}\nhello_timeout 2s\nlandlock no\nworkers 1\nlog_level info\n{FLOW}{more}")
 
 
 shutil.copy(TITER, os.path.join(work, "titer"))
@@ -345,6 +347,9 @@ for name, dst, peer in (("IPv4", S4, C4), ("IPv6", S6, C6)):
         do("send", id=1, d=b"PUSH 32".hex())
         b = do("recv", id=1, n=32 * 65536, t=20)
         check(f"{name} {kind}: 2 MB come back through the kernel", b["ok"] and b["n"] >= 32 * 65536, b)
+        if FLOW and shutil.which("conntrack"):
+            ct = subprocess.run(["conntrack", "-L", "-f", "ipv6" if peer == C6 else "ipv4", "-p", "tcp", "--sport", str(p)], capture_output=True, text=True).stdout
+            check(f"{name} {kind}: in the flowtable", "[OFFLOAD]" in ct, ct)
         do("close", id=1)
         x = result(p, 16)
         check(f"{name} {kind}: its end is logged with its bytes", " ok " in x and "good.test" in x and
