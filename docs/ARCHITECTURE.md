@@ -22,6 +22,7 @@ titer is one process. Its threads, and when each exists:
 | health | 1 | checks the upstreams of lists | with `health_check` not `off` |
 | dns | 1 | serves every dns listener, UDP and TCP, and forwards queries | with a dns listener |
 | quic | 1 | serves every quic listener: reads Initials, decides, relays flows | with a quic listener |
+| handover | 1 | reads the first packets of handed-over connections from nftables' queues, decides them, follows them in the kernel's connection tracking to their end (src/handover.c) | with a listener with `handover` |
 | fwlog | 1 | reads and counts the drops of `firewall_forward deny` (NFLOG group 29801, src/fwlog.c); while it has no group bound it looks every second whether the configuration in use asks for deny; it also writes the per-flow refusal lines (the summaries due, once a second) (binding then needs `CAP_NET_ADMIN`, which titer keeps only for a quic or tproxy listener); a binary upgrade hands the bound socket over | with the build feature firewall |
 
 The workers never wait on another thread: names, classifier answers and titerctl requests come back to a worker through a queue and its eventfd. Every thread but the main one blocks all signals except SIGSYS (`thread_signals`), so the process's signals reach only the main thread.
@@ -68,6 +69,28 @@ All timers of a worker are in one binary heap keyed by deadline. The idle deadli
 
 A connection's memory is released only after the epoll batch that closed it, because a later event of the same batch may refer to it.
 
+## A connection the kernel carries
+
+With the listen option `handover` a client's TCP connection does not end at titer. nftables' queue statement hands titer the packets the decision needs, titer answers each with a verdict, and a label in the connection's tracking entry (`ct label`, bits 124 to 127: src/nfct.h) tells the chains of table inet titer what titer decided. Marks are left alone: they belong to policy routing, VPNs and other firewalls of the same router.
+
+| step | where | titer's answer |
+|---|---|---|
+| the client's SYN | chain `handover_syn`, before the chains that redirect; queue 29801 | the label inline: the connection stays in the forwarding path; no label: it goes to the listener, as without the option |
+| the client's data | chain `handover`, jumped to from `forward`; queue 29802 | the packets wait in the queue until the first bytes are read and decided |
+| the server's SYN/ACK, data and acknowledgements | the same chain; queue 29803 | data waits until the decision; the acknowledgement of every byte decided by gets the label released |
+| everything after | the same chain | none: nftables accepts by the label |
+| a refusal | the same chain | the label refused on one waiting packet, which goes through the chain again (`NF_REPEAT`): nftables answers it, and all that follow, with a reset |
+
+**What the decision rests on.** The stream starts at the sequence number behind the SYN titer saw. `fb_add` (src/firstbytes.c) takes bytes in order only: a segment past a gap is dropped (the client sends it again), and a byte sent twice has to be the same, since a server may keep either copy. `hello_read_bytes` (src/hello.c), the function the relay reads with, says what the bytes are. IP fragments are put together by connection tracking, segments with a wrong checksum do not get through it. A segment titer sees may still never reach the server (a short TTL, an old timestamp, a lost packet); a client could send a permitted hello that way and then another one. The connection is therefore released only by the server's acknowledgement of the whole hello, on the interface its bytes left through; until then each byte is compared with those decided by. Whether the server has this connection at all is known by its SYN/ACK, seen on that same interface: one forged by the client could otherwise put titer's count of the bytes apart from the server's. Where the server's packets take another way than the client's, the connection is refused and the client's next ones go to the listener.
+
+**Which connections.** A rule only a relay can follow (`rule_needs_relay`, src/rules.c) must never decide a connection the kernel carries, and the way cannot change once the server has seen the client's SYN. `rules_may_relay` therefore asks at the SYN whether such a rule may match with what is known then; if so, the listener takes the connection. A decision that lands on such a rule all the same (a reload in between) is a refusal, and the client's next connection goes to the listener. The server acknowledges nothing before titer lets the hello go, so a client that sends it in more than its first flight waits for ever: it is refused as `hello-stalled`, and its next connections to that destination go to the listener for an hour.
+
+**Other flowtables.** A `flow add` in another table takes effect as soon as the handshake is over: the hello then goes from card to card without passing titer's chains. A table cannot keep a connection out of another table's flowtable. The thread therefore asks the kernel for the flowtables of all tables at its start and every 10 s, and hears of new ones in between (nftables' netlink group). While there is one outside `inet titer`, and as long as the kernel has not answered, the listener takes every connection, and those handed over are cut. A connection whose handshake ends in the moment such a table is loaded can still get through.
+
+**After the release.** The thread learns of a connection's end from connection tracking (destroy events), and reads the whole table every 1 to 30 s, at most a fiftieth of the time: byte counts, `idle_timeout`, ends whose event was lost, and entries with titer's label that this process does not know, which are cut. To cut is to delete the tracking entry: the next packet is tracked anew and meets the guard of the forward chain, which resets it. A reload decides every released connection again from the facts kept of its hello.
+
+**Without titer** nobody reads the queues. The rule for the SYN has the flag bypass: the connection goes on to the redirect, to a port where nothing listens, and is refused. The rules for data have not: the packets are dropped. Released connections go on after a crash until titer starts again; a stop cuts them. A binary upgrade gives the new process the socket of the queues with the packets that wait in them, and every connection through a pipe.
+
 ## Destination
 
 Each connection has two addresses: `orig`, where the client wanted to go, and `dst`, where titer connects.
@@ -112,6 +135,7 @@ Each limit bounds what one client, one peer or one mistake can make titer hold.
 |---|---|---|
 | `max_connections` | 65536 (configurable) | descriptors and memory; the open-file limit is raised to match (6 per connection: 2 sockets, 2 pipes; plus 64 per worker for its kept pipes, `PROXY_PIPE_POOL`) |
 | `max_connections_per_client` | off (configurable) | one client cannot take every slot |
+| connections of `handover` not decided yet | 4096, 256 per client (`HANDOVER_PENDING`, `HANDOVER_PENDING_CLIENT`); 48 packets of each side waiting, 64 MiB of first bytes in all | the memory of packets that wait in the kernel's queue and of titer's copies; past it the listener relays |
 | `hello_timeout` | 5 s (configurable) | silent connections are decided or closed, not kept |
 | `hello_max` | 16704 bytes (1k to 64k) | bytes buffered before a decision; a ClientHello of `TLS_HELLO_MAX_MSG` bytes in its records fits |
 | ClientHello | 16 KiB message, 128 extensions, 512 cipher suites, 128 signature algorithms, 512 bytes of ALPN kept | bounds the parser's work; real clients are far below; a larger hello is refused (`bad-hello`), never passed undecided |

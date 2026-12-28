@@ -57,6 +57,7 @@ typedef struct {
     uint32_t  backlog;
     bool      dual_stack;           /* "*:PORT": IPv4 and IPv6 on one socket */
     bool      keep_client_ip;       /* tproxy, quic: connect from the client's own address */
+    bool      handover;             /* transparent, tproxy: the kernel carries what titer approved (src/handover.h) */
     bool      elite;                /* rewritten HTTP request heads carry no Via and no client trace */
     uint8_t   n_answer4, n_answer6; /* dns: answer=IP,...; none = the address the query came to */
     struct in_addr  answer4[CFG_MAX_ANSWERS];

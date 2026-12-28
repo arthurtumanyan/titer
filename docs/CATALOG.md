@@ -112,6 +112,18 @@ listen 0.0.0.0:9443 tproxy keep_client_ip name=guests
 
 IDs: F-PROXY-TPROXY, F-PROXY-KEEPCLIENT, F-PROXY-UNSUPPORTED. More: handbook chapter 7.
 
+### handover
+
+**What.** With the listen option `handover` titer decides a TCP connection by its first bytes and leaves it to the Linux kernel's forwarding from then on. Nothing reaches the server before the decision, and without titer nothing passes. Rules that only a relay can follow (`upstream`, `via`, `ratelimit`, `header` and others) keep the connections they may match on the listener. Linux only, off by default. **Why.** A router whose processor should not touch every packet of every download.
+
+```titer-conf
+listen 0.0.0.0:299 transparent handover name=lan
+firewall yes
+firewall_interfaces eth1
+```
+
+IDs: F-HANDOVER, F-HANDOVER-FIRSTBYTES, F-HANDOVER-RELAY, F-HANDOVER-FAILCLOSED, F-HANDOVER-CUT, F-HANDOVER-UPGRADE. More: handbook chapter 6.
+
 ### reverse
 
 **What.** A public listener whose destination comes from the deciding rule's `upstream`; a connection no upstream rule covers is closed. **Why.** Several TLS sites on one address, each to its own servers, without holding their keys.

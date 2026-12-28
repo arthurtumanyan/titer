@@ -1036,7 +1036,9 @@ if "quic" in FEATURES6:
                                    "resolve-timeout": 0, "drained": 0, "stopped": 0, "killed": 1}}] and js["quic"]["bytes"] == {"quic": {"up": 0, "down": 0}, "udp": {"up": 20, "down": 0}},
           (rc, out, er, got, {k: v for k, v in m.items() if "quic" in k or "bytes" in k}, js.get("quic")))
     paths, doc = stats_paths(js), documented_stats_keys()
-    # the forward drops with the feature firewall; their list is empty without firewall_forward deny
+    # the forward drops with the feature firewall; their list is empty without firewall_forward deny. No listener here has
+    # the option handover (its keys: test_handover.py)
+    doc = {k for k in doc if not k.startswith("handover.")}
     doc = {k for k in doc if not k.startswith("forward_drops.") or ("firewall" in FEATURES6 and
                                                                      ("[]" not in k or k in paths))}
     paths -= {"forward_drops.dropped", "forward_drops.top"}     # empty lists without refusals

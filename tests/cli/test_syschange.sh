@@ -14,7 +14,7 @@
 # a usage error; titer -t refuses inconsistent firewall directives; titerctl changes
 # and titerctl undo. Exit 77 without unshare, nft or ip, or a titer without the feature firewall.
 #   tests/cli/test_syschange.sh [TITER]
-# proves: F-SYSCHANGE
+# proves: F-SYSCHANGE F-HANDOVER
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BIN=$(realpath "${1:-$ROOT/titer}")
@@ -716,6 +716,20 @@ if ! tconf 'listen 0.0.0.0:8443 transparent\nlisten 0.0.0.0:9443 tproxy\nfirewal
 if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces eth1 any\n' && grep -q 'any stands alone' "$T/t.out"; then ok; else bad "any with names"; fi
 if ! tconf 'listen 0.0.0.0:8443 transparent\nfirewall yes\nfirewall_interfaces "eth1"\n' && grep -q 'expected an interface name' "$T/t.out"; then ok; else bad "a quoted interface name"; fi
 if ! tconf 'firewall_table 254\n' && grep -q 'other than 253, 254 and 255' "$T/t.out"; then ok; else bad "the main table"; fi
+# the listen option handover: what it needs, and its rules; none of them without the option
+if "$BIN" -V | grep -q '^features:.* handover'; then
+    HL='listen 0.0.0.0:299 transparent handover name=lan\nlisten [::]:299 transparent handover name=lan6\n' HF='firewall yes\nfirewall_interfaces eth1\n'
+    if ! tconf 'listen 0.0.0.0:299 transparent handover\n' && grep -q 'handover needs firewall yes' "$T/t.out"; then ok; else bad "handover without firewall yes"; fi
+    if ! tconf "listen 0.0.0.0:299 proxy handover\n$HF" && grep -q 'handover needs listen mode transparent or tproxy' "$T/t.out"; then ok; else bad "handover on a proxy listener"; fi
+    if ! tconf "listen 0.0.0.0:299 transparent handover proxy_protocol\n$HF" && grep -q 'handover needs' "$T/t.out"; then ok; else bad "handover with proxy_protocol"; fi
+    if ! tconf 'listen 127.0.0.1:299 transparent handover\nfirewall yes\n' && grep -q 'handover needs' "$T/t.out"; then ok; else bad "handover on loopback"; fi
+    show() { "$BIN" system show -c "$T/t.conf" > "$T/show.$1"; }
+    if tconf "$HL$HF" && show ho && [ "$(grep -c 'queue flags bypass to 29801$' "$T/show.ho")" = 2 ] &&
+       grep -q 'ct label 125 jump handover$' "$T/show.ho" && grep -q 'nf_conntrack_acct=1' "$T/show.ho" && grep -q 'icmp, ipv6-icmp } accept$' "$T/show.ho"; then ok; else bad "the rules of handover"; fi
+    if tconf "$(printf '%s' "$HL" | sed 's/ handover//g')$HF" && show no && ! grep -q 'handover\|queue\|ct label\|acct' "$T/show.no"; then ok; else bad "rules of handover without the option"; fi
+else
+    if ! tconf 'listen 0.0.0.0:299 transparent handover\nfirewall yes\nfirewall_interfaces eth1\n' && grep -q "built without the feature handover" "$T/t.out"; then ok; else bad "handover in a titer without it"; fi
+fi
 if ! tconf 'forwarding maybe\n' && grep -q 'expected no, ipv4, ipv6 or yes' "$T/t.out"; then ok; else bad "forwarding value"; fi
 # A listener the firewall sends connections to (transparent, tproxy, quic) on a port of 1024 or above
 # is refused by titer -t and at the start, naming the listener and a port below 1024 (any local user may bind the port

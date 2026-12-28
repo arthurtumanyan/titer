@@ -1323,9 +1323,55 @@ static void early(void)
     rules_free(rs);
 }
 
+/* the line of the rule that may need the relay for a connection from 10.0.0.9 to dst on listener lan; 0: none */
+static int relay_line(const char *text, const char *dst, uint8_t protos)
+{
+    ruleset *rs = R(text);
+    CHECK(rs != NULL);
+    if (!rs)
+        return -1;
+    conn_facts f = { .family = AF_INET, .client = { 10, 0, 0, 9 }, .listener = "lan", .early = true };
+    set_dst(&f, dst);
+    const rule_t *r = rules_may_relay(rs, &f, protos);
+    int line = r ? (int)r->line : 0;
+    rules_free(rs);
+    return line;
+}
+
+/* Which connections a rule set can only relay, known at their SYN. proves: F-HANDOVER-RELAY */
+static void may_relay(void)
+{
+    static const char *const ACT[] = { "upstream 192.0.2.1:443", "via socks5://192.0.2.1:1080", "bind 192.0.2.1", "mark 7",
+                                       "proxy_protocol v2", "ratelimit 10mbit", "header set X-A=b" };
+    char t[256];
+    for (size_t i = 0; i < sizeof ACT / sizeof ACT[0]; i++) {
+        snprintf(t, sizeof t, "* -> deny\nhost a.com -> %s\n", ACT[i]);
+        CHECK_EQ(relay_line(t, "11.0.0.1", P_TLS | P_HTTP), 0);        /* a deny of everything comes first */
+        snprintf(t, sizeof t, "host b.com -> deny\nhost a.com -> %s\n* -> allow\n", ACT[i]);
+        CHECK_EQ(relay_line(t, "11.0.0.1", P_TLS | P_HTTP), 2);
+        snprintf(t, sizeof t, "client 10.0.0.0/24 -> allow\nhost a.com -> %s\n", ACT[i]);
+        CHECK_EQ(relay_line(t, "11.0.0.1", P_TLS | P_HTTP), 0);
+        snprintf(t, sizeof t, "client 10.0.1.0/24 -> allow\nhost a.com -> %s\n", ACT[i]);
+        CHECK_EQ(relay_line(t, "11.0.0.1", P_TLS | P_HTTP), 2);
+        snprintf(t, sizeof t, "* -> %s\n", ACT[i]);
+        CHECK_EQ(relay_line(t, "11.0.0.1", P_TLS | P_HTTP), 1);
+    }
+    CHECK_EQ(relay_line("* -> allow\nhost a.com -> deny\n", "11.0.0.1", P_TLS | P_HTTP), 0);
+    CHECK_EQ(relay_line("dst 11.0.0.0/8 -> mark 7\n* -> allow\n", "11.0.0.1", P_TLS | P_HTTP), 1);
+    CHECK_EQ(relay_line("dst 11.0.0.0/8 -> mark 7\n* -> allow\n", "12.0.0.1", P_TLS | P_HTTP), 0);
+    CHECK_EQ(relay_line("listener wan -> mark 7\n* -> allow\n", "11.0.0.1", P_TLS | P_HTTP), 0);
+    /* a condition on the hello neither ends the search nor rules a rule out */
+    CHECK_EQ(relay_line("alpn h2 -> allow\nproto tls -> mark 7\n", "11.0.0.1", P_TLS | P_HTTP), 2);
+    CHECK_EQ(relay_line("proto quic -> mark 7\n* -> allow\n", "11.0.0.1", P_TLS | P_HTTP), 0);
+    CHECK_EQ(relay_line("proto quic -> mark 7\n* -> allow\n", "11.0.0.1", P_QUIC | P_UDP), 1);
+    CHECK_EQ(relay_line("nohost -> allow\nhost a.com -> mark 7\n", "11.0.0.1", P_TLS | P_HTTP), 2);
+    CHECK_EQ(relay_line("", "11.0.0.1", P_TLS | P_HTTP), 0);
+}
+
 int main(void)
 {
     early();
+    may_relay();
     mismatch();
     show();
     footprint();

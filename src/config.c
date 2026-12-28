@@ -276,6 +276,12 @@ static bool parse_listen(char **a, int n, config *c, char *err, size_t errlen)
             if (l->mode != LM_TPROXY && l->mode != LM_QUIC)
                 return fail(err, errlen, "keep_client_ip needs listen mode tproxy or quic");
             l->keep_client_ip = true;
+        } else if (!strcmp(a[i], "handover")) {
+            if (!FEAT_handover)
+                return fail(err, errlen, "listen option 'handover': %s", FEAT_MISSING("handover"));
+            if (l->mode != LM_TRANSPARENT && l->mode != LM_TPROXY)
+                return fail(err, errlen, "handover needs listen mode transparent or tproxy");
+            l->handover = true;
         } else if (!strcmp(a[i], "elite")) {
             if (l->mode == LM_DNS || l->mode == LM_QUIC)
                 return fail(err, errlen, "elite is not supported on dns and quic listeners (no HTTP passes them)");

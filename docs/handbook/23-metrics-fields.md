@@ -61,6 +61,11 @@ From [MONITORING.md "/metrics"](../MONITORING.md#metrics):
 | `titer_bytes_total{direction,proto}` | counter | with a quic listener: the bytes of its flows as they move, `proto` `quic` or `udp`; the samples without `proto` stay the TCP connections' |
 | `titer_quic_flows_total{listener,result}` | counter | with a quic listener: flows ended, per listener (its name, or its address) and access-log result (`closed`, `denied`, `refused`, `loop`, `no-destination`, `bad-hello`, `hello-timeout`, `resolve-failed`, `resolve-timeout`, `drained`, `stopped`, `killed`) |
 | `titer_quic_flows_active{listener}` | gauge | flows open now, per quic listener |
+| `titer_bytes_total{direction,proto="handover"}` | counter | with a listener with `handover`: the bytes of the connections the kernel carries, IP and TCP headers included, as connection tracking counts them (read every 1 to 30 s) |
+| `titer_handover_active` | gauge | with a listener with `handover`: connections the kernel carries now |
+| `titer_handover_pending` | gauge | with a listener with `handover`: connections not decided yet, or whose first bytes the server has not acknowledged yet |
+| `titer_handover_relayed_total` | counter | with a listener with `handover`: connections left to the listener at their SYN (a rule may need the relay, a drain, or no room) |
+| `titer_handover_ended_total{result}` | counter | with a listener with `handover`: handed-over connections ended, per access-log result (the list under "Access log") |
 | `titer_forward_dropped_total{proto,port}` | counter | with feature firewall and `firewall_forward deny` (titer.conf(5)): forwarded packets of the clients of `firewall_interfaces` that titer did not take, dropped by the chain `forward_deny`, per protocol (`tcp` or `udp`, and with `firewall_forward deny strict` every other protocol but ICMP and ICMPv6: `gre`, `esp`, `sctp`, `ipv6` for IPv6 in IPv4, ... or the number) and destination port (a later IP fragment counts as port `0`); 128 protocol and port pairs apart, the rest of each protocol as `port="other"`; counted through NFLOG, at most 1000 drops a second (more are dropped but not counted) |
 | `titer_forward_drop_log{reason}` | gauge | 1 while titer reads the drops (NFLOG group 29801 bound, `reason="counting"`), 0 when it cannot: `restart_needed` (started without `CAP_NET_ADMIN`, or deny turned on by a reload: the group is bound only at a start, before the user switch, or handed over by a binary upgrade), `busy` (the group held by another process), `module_missing` (the kernel module nfnetlink_log is not loaded: `titer system apply` loads it; a titer that kept `CAP_NET_ADMIN` binds the group within a second, any other at its next restart), `sandbox` (a sandbox refuses netlink sockets: a unit's `RestrictAddressFamilies=` without `AF_NETLINK`), `error`, `off` (deny no longer asked for); present with `firewall yes` and `firewall_forward deny`, or after drops were counted |
 | `titer_forward_drop_log_lost_total` | counter | times the kernel discarded drop messages because titer read them too slowly (the drops themselves still happened) |
@@ -134,6 +139,12 @@ From [MONITORING.md "/stats"](../MONITORING.md#stats):
 | `quic.flows[].listener` | string | a quic listener: its name, or its address without one |
 | `quic.flows[].active` | number | flows of that listener open now |
 | `quic.flows[].total.{closed,denied,refused,loop,no-destination,bad-hello,hello-timeout,resolve-failed,resolve-timeout,drained,stopped,killed}` | number | flows of that listener ended, per access-log result |
+| `handover` | object or null | the connections of listeners with `handover`; null without one |
+| `handover.active` | number | connections the kernel carries now |
+| `handover.pending` | number | not decided yet, or not acknowledged by the server yet |
+| `handover.relayed` | number | left to the listener at their SYN |
+| `handover.{up,down}` | number | their bytes, IP and TCP headers included |
+| `handover.total.{ok,client-closed,denied,bad-hello,malformed-http,internal-page,refused,connect-timeout,idle-timeout,hello-stalled,rules-changed,killed,drained,stopped}` | number | ended, per access-log result |
 | `accounting` | boolean | accounting is on (`account_max` is not 0) |
 | `account_clients` | boolean | the per-client table is kept (`account_clients yes`) |
 | `hosts[].host` | string | a host name; for a connection without one its destination's address (or the name its client looked up for that address through a dns listener of this titer), `(none)` without a destination, `(other)` for names beyond `account_max` |

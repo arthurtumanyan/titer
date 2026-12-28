@@ -291,7 +291,8 @@ static uint64_t caps_needed(const config *c, const ruleset *rs)
 {
     uint64_t m = 0;
     for (uint32_t i = 0; i < c->n_listeners; i++)
-        if (c->listeners[i].keep_client_ip || c->listeners[i].mode == LM_QUIC)   /* quic: IP_TRANSPARENT per flow */
+        /* quic: IP_TRANSPARENT per flow; handover: the queues' verdicts and connection tracking */
+        if (c->listeners[i].keep_client_ip || c->listeners[i].mode == LM_QUIC || c->listeners[i].handover)
             m |= 1ULL << CAP_NET_ADMIN;
     for (size_t i = 0; rs && i < rules_count(rs); i++) {
         const rule_t *r = rules_get(rs, i);

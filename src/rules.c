@@ -64,6 +64,8 @@ struct ruleset {
     uint32_t  n_cm_rules;       /* connection rules with a connect_mismatch condition */
     uint32_t  first_host_allow; /* the first connection rule with a host condition that may allow; n: none
                                  * (rules_match_early without a host) */
+    uint32_t *relay_ids;        /* rules only a relayed connection can follow (rule_needs_relay), in order */
+    uint32_t  n_relay;
 };
 
 static uint64_t fnv1a(const char *s)
@@ -747,6 +749,7 @@ void rules_free(ruleset *rs)
     free(rs->tab);
     free(rs->nohost_ids);
     free(rs->anyhost_ids);
+    free(rs->relay_ids);
     for (uint32_t i = 0; rs->rt && i < rs->n_rt; i++)
         free(rs->rt[i].wsched);
     for (uint32_t i = 0; i < rs->n_lists; i++)
@@ -932,6 +935,12 @@ static bool needs_rt(const rule_t *r)
     return r->n_upstreams > 1 || (r->ratelimit && r->rl_scope == RL_RULE);
 }
 
+bool rule_needs_relay(const rule_t *r)
+{
+    return r->verdict == V_ALLOW && (r->n_upstreams || r->via_kind || r->has_bind || r->bind_classifier || r->has_mark ||
+                                     r->dev[0] || r->proxy_protocol || r->ratelimit || r->hdr);
+}
+
 bool rules_finish(ruleset *rs, char *err, size_t errlen)
 {
     /* nothing is added after this: give back the growth slack (up to half the array) */
@@ -946,7 +955,7 @@ bool rules_finish(ruleset *rs, char *err, size_t errlen)
         return false;
     if (!build_index(rs))
         return fail(err, errlen, "out of memory while indexing rules");
-    uint32_t k = 0;
+    uint32_t k = 0, cap_relay = 0;
     rs->n_dst_rules = 0;
     rs->n_cm_rules = 0;
     rs->first_host_allow = rs->n;
@@ -957,6 +966,8 @@ bool rules_finish(ruleset *rs, char *err, size_t errlen)
         k += needs_rt(&rs->rules[i]);
         rs->n_dst_rules += rs->rules[i].n_dsts > 0;
         rs->n_cm_rules += rs->rules[i].cmismatch >= 0;
+        if (rule_needs_relay(r) && !push_id(&rs->relay_ids, &rs->n_relay, &cap_relay, i))
+            return fail(err, errlen, "out of memory");
     }
     if (k) {
         if (!(rs->rt = calloc(k, sizeof *rs->rt)))
@@ -1212,6 +1223,22 @@ const rule_t *rules_match_dst(const ruleset *rs, const conn_facts *f, bool *need
 const rule_t *rules_match_early(const ruleset *rs, const conn_facts *f, bool *need_dst, bool *need_hello)
 {
     return match(rs, f, need_dst, need_hello);
+}
+
+const rule_t *rules_may_relay(const ruleset *rs, const conn_facts *f, uint8_t protos)
+{
+    if (!rs->n_relay)
+        return NULL;
+    uint32_t last = rs->n;              /* the first rule that matches whatever the hello says: none after it can */
+    for (uint32_t i = 0; i < rs->n_nohost && rs->nohost_ids[i] < last; i++)
+        if (rest_matches(&rs->rules[rs->nohost_ids[i]], f) > 0)
+            last = rs->nohost_ids[i];
+    for (uint32_t i = 0; i < rs->n_relay && rs->relay_ids[i] <= last; i++) {
+        const rule_t *r = &rs->rules[rs->relay_ids[i]];
+        if ((!r->protos || (r->protos & protos)) && rest_matches(r, f))
+            return r;
+    }
+    return NULL;
 }
 
 size_t rules_count(const ruleset *rs) { return rs->n; }

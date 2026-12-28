@@ -43,7 +43,7 @@ Numbers may also be written in hexadecimal with a
 .B 0x
 prefix.
 .TP
-.BI listen " ADDRESS:PORT MODE " "[name=" NAME "] [proxy_protocol] [keep_client_ip] [elite] [backlog=" N "] [answer=" IP ",...] [ttl=" N "] [deny_answer=titer|unspecified]"
+.BI listen " ADDRESS:PORT MODE " "[name=" NAME "] [proxy_protocol] [keep_client_ip] [handover] [elite] [backlog=" N "] [answer=" IP ",...] [ttl=" N "] [deny_answer=titer|unspecified]"
 Accept connections (a
 .B dns
 listener: queries). May be given up to 32 times.
@@ -447,6 +447,60 @@ listener on any address (0.0.0.0, ::,
 gets no diverted connection, and
 .B titer \-t
 and the start warn for it.
+.IP
+.B handover
+(build feature handover, Linux; only with
+.B transparent
+and
+.BR tproxy ,
+with
+.B firewall yes
+and without
+.BR proxy_protocol )
+leaves an allowed connection to the kernel. The packets of a client's TCP connection come to titer through nftables'
+queue statement until its first bytes are read: none of them reaches the server, and nothing the server says reaches the
+client, before the rules have decided. The kernel then forwards an allowed connection as the router's other traffic
+(its firewall, masquerading and routes apply), between the client's own address and the server's, and titer sees no
+further packet of it; a denied one gets a reset in place of the page or the alert. The connection is released when the
+server has acknowledged the bytes titer decided by, so that a hello that never reached the server cannot stand for
+another one. Bytes sent twice have to be the same, urgent data is refused, and so is a hello that is not whole within
+.BR hello_timeout .
+.IP
+A connection the kernel carries counts for
+.B max_connections_per_client
+and
+.B idle_timeout
+(looked at every 1 to 30 seconds), and is in the access log and in
+.B titerctl conns
+with the kernel's byte counts, IP and TCP headers included. After a reload it is decided again within about a second, and
+cut when the new rules deny it. A stop of titer cuts it, a binary upgrade hands it to the new process, and after a crash it
+goes on until titer starts again.
+.B keepalive
+and
+.B connect_timeout
+do not apply to it: the two ends keep their own.
+.IP
+The listener relays, as without this option: every connection that a rule with
+.BR upstream ,
+.BR via ,
+.BR bind ,
+.BR mark ,
+.BR dev ,
+.BR proxy_protocol ,
+.BR ratelimit ,
+.B header
+or
+.B response
+may match, as far as the client, the listener, the destination address and the time tell when it begins; one that the rules
+deny whatever it sends; the later connections of a client to a destination where its hello did not come in one go (that
+connection is refused with the result
+.BR hello\-stalled );
+connections past 4096 undecided ones, or 256 of one client; and every connection while a table of nftables other than
+titer's has a flowtable (OpenWrt's flow_offloading), which can carry a connection past titer from the end of its handshake
+on: titer cuts what it has handed over, says so in its log, and hands over again once the flowtable is gone. Without titer nothing passes: a new connection finds no
+listener, the packets of an undecided one are dropped. Needs CAP_NET_ADMIN, and a kernel with nftables' queue statement and
+the connection tracking entries in its messages (nfnetlink_queue, nf_conntrack_netlink).
+.IP
 .B elite
 (not on
 .B dns

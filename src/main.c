@@ -21,6 +21,7 @@
 #include "inthost.h"
 #include "ctl.h"
 #include "dns.h"
+#include "handover.h"
 #include "quicrelay.h"
 #include "egress.h"
 #include "events.h"
@@ -342,7 +343,7 @@ int main(int argc, char **argv)
     size_t n_handed;
     bool listening = sysd_listen_fds(&cfg, &handed, &n_handed, err, sizeof err) &&
                      proxy_listen(&cfg, handed, n_handed, err, sizeof err) && dns_open(&cfg, err, sizeof err) &&
-                     quic_open(&cfg, err, sizeof err);
+                     quic_open(&cfg, err, sizeof err) && handover_open(&cfg, err, sizeof err);
     free(handed);
     if (!listening) {
         fprintf(stderr, "titer: %s\n", err);
@@ -409,11 +410,12 @@ int main(int argc, char **argv)
 #endif
     rules_release(now);
     if (!dropped || !events_start(&cfg, err, sizeof err) || !dns_start(err, sizeof err) ||
-        !quic_start(err, sizeof err)) {
+        !quic_start(err, sizeof err) || !handover_start(err, sizeof err)) {
         landlock_explain(err, sizeof err);              /* the new titer of an upgrade: the old one's rules */
         fprintf(stderr, "titer: %s\n", err);
         dns_stop();
         quic_stop();
+        handover_stop();
         events_stop();
         admin_stop();
         rules_shutdown();
@@ -436,6 +438,7 @@ int main(int argc, char **argv)
         admin_stop();
         dns_stop();
         quic_stop();
+        handover_stop();
         events_stop();
         rules_shutdown();
         return 1;
@@ -445,6 +448,7 @@ int main(int argc, char **argv)
         sources_stop();
         dns_stop();
         quic_stop();
+        handover_stop();
         events_stop();
         rules_shutdown();
         return 1;
@@ -458,6 +462,7 @@ int main(int argc, char **argv)
     admin_stop();
     dns_stop();
     quic_stop();
+    handover_stop();
     sources_stop();
     proxy_free();                               /* after the last reload could reconfigure the limits */
     events_stop();

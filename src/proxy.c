@@ -66,6 +66,7 @@
 #include "events.h"
 #include "evq.h"
 #include "fetch.h"
+#include "handover.h"
 #include "headers.h"
 #include "health.h"
 #include "hello.h"
@@ -502,33 +503,6 @@ static const char *proto_name(uint8_t p)
 
 static uint16_t port_of(const struct sockaddr_storage *ss);
 
-/* the offered ALPN protocols as text, joined by ',' and cut at a protocol boundary */
-static void alpn_text(const uint8_t *w, uint16_t len, char *out, size_t cap)
-{
-    size_t n = 0;
-    out[0] = 0;
-    for (size_t i = 0; i < len;) {
-        size_t l = w[i++];
-        if (i + l > len || n + (n ? 1 : 0) + l >= cap)
-            break;
-        if (n)
-            out[n++] = ',';
-        memcpy(out + n, w + i, l);
-        n += l;
-        out[n] = 0;
-        i += l;
-    }
-}
-
-static const char *tls_ver_text(uint16_t v, char b[8])
-{
-    if (v >= 0x0301 && v <= 0x0304)
-        snprintf(b, 8, "1.%u", (unsigned)(v - 0x0301));
-    else
-        snprintf(b, 8, "%04x", v);
-    return b;
-}
-
 /* The record of a finished connection in the fields of fmt: the access-log line, and for denied
  * connections the event. json: one JSON object (with a newline when nl). Returns its length, 0 on
  * failure. */
@@ -546,7 +520,7 @@ static size_t record(const conn *c, const char *result, const logfmt *fmt, bool 
     logrec r = {
         .time = when, .listener = g_cfg->listeners[c->listener].name, .client = cl, .client_ip = ip, .dst = ds,
         .host = c->host, .proto = proto_name(c->proto), .result = result, .user = user, .alpn = c->alpn,
-        .ja4 = c->ja4, .tls = c->tls_ver ? tls_ver_text(c->tls_ver, tv) : NULL, .ech = c->tls_ver ? c->ech : -1,
+        .ja4 = c->ja4, .tls = c->tls_ver ? hello_tls_text(c->tls_ver, tv) : NULL, .ech = c->tls_ver ? c->ech : -1,
         .socks = c->sk_ver ? (const char *const[]){ "4", "4a", "5" }[c->sk_ver - 1] : NULL,
         /* the port only where the address is written whole: with truncate or hash it would single the
          * client out again */
@@ -1324,7 +1298,7 @@ static void decide(worker *w, conn *c, const tls_hello *th, const http_req *hr)
         c->ech = th->has_ech;
         c->tls_ver = th->best_version;
         if (th->has_alpn)
-            alpn_text(th->alpn, th->alpn_len, c->alpn, sizeof c->alpn);
+            hello_alpn_text(th->alpn, th->alpn_len, c->alpn, sizeof c->alpn);
     } else if (hr && hr->host_valid) {
         memcpy(c->host, hr->host, strlen(hr->host) + 1);
         f->host = c->host;
@@ -4749,6 +4723,16 @@ uint32_t proxy_revoke_users(const px_users *users)
 static atomic_uint_fast64_t g_id_ceiling;   /* the old process of an upgrade: the new one's first id (0: none) */
 static atomic_int_fast64_t g_started;        /* when the service started (seconds since the epoch), 0: not yet read */
 
+bool proxy_client_acquire(const uint8_t addr[16], bool *counted)
+{
+    return climit_acquire(g_climit, addr, counted);
+}
+
+void proxy_client_release(const uint8_t addr[16])
+{
+    climit_release(g_climit, addr);
+}
+
 uint64_t proxy_next_id(void)
 {
     uint64_t id = atomic_fetch_add(&g_next_id, 1) + 1, ceil = atomic_load(&g_id_ceiling);
@@ -4796,6 +4780,7 @@ void proxy_drain(uint64_t timeout_ms)
              timeout_ms ? " or at the deadline" : "");
     dns_drain(atomic_load(&g_drain_deadline));
     quic_drain(atomic_load(&g_drain_deadline));
+    handover_drain(atomic_load(&g_drain_deadline));
     pthread_mutex_lock(&g_ctl_one);
     for (uint32_t i = 0; g_w && i < g_nw; i++) {
         evq_wake(g_w[i].wake);
@@ -5330,6 +5315,7 @@ bool proxy_term(void)
     atomic_store(&g_drain_deadline, dl);
     dns_drain(dl);
     quic_drain(dl);
+    handover_drain(dl);
     atomic_store(&g_term_note, dl > now ? dl - now : 1);
     for (uint32_t i = 0; i < g_nw; i++)         /* each worker sees the deadline at once */
         if (g_w && g_w[i].wake >= 0) {
@@ -5344,6 +5330,7 @@ void proxy_stop(void)
     atomic_store(&g_stop, true);
     dns_halt();
     quic_halt();
+    handover_halt();
     for (uint32_t i = 0; i < g_nw; i++)
         if (g_w && g_w[i].wake >= 0) {
             evq_wake(g_w[i].wake);

@@ -38,6 +38,7 @@
 #include "log.h"
 #include "metrics.h"
 #include "proxy.h"
+#include "handover.h"
 #include "quicrelay.h"
 #include "sources.h"
 #include "upgrade.h"
@@ -151,7 +152,8 @@ bool admin_command(const char *line, sbuf *out)
         }
         top_text(out, t, cnt, by);
     } else if (!strcmp(c, "conns") && n == 1) {
-        if (!proxy_conns(out, false) || !quic_conns(out, false)) { /* the workers' connections, then the QUIC flows */
+        /* the workers' connections, then the QUIC flows and those the kernel carries */
+        if (!proxy_conns(out, false) || !quic_conns(out, false) || !handover_conns(out)) {
             sbuf_printf(out, "cannot list the connections");
             return false;
         }
@@ -160,7 +162,7 @@ bool admin_command(const char *line, sbuf *out)
             sbuf_printf(out, "kill: expected a connection ID (see conns)");
             return false;
         }
-        if (!proxy_kill(v) && !quic_kill(v)) {              /* one counter: the id is in one place at most */
+        if (!proxy_kill(v) && !quic_kill(v) && !handover_kill(v)) {              /* one counter: the id is in one place at most */
             sbuf_printf(out, "no connection %llu", (unsigned long long)v);
             return false;
         }

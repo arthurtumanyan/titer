@@ -95,6 +95,12 @@ void proxy_drain(uint64_t timeout_ms);
  * any end, a second SIGTERM) false, and the caller stops (proxy_stop). Async-signal-safe. */
 bool proxy_term(void);
 
+/* The proxy's count of open connections per client address (max_connections_per_client), for a connection it does not
+ * see (src/handover.c): climit_acquire and climit_release on its table, between proxy_listen and proxy_free. Any
+ * thread. */
+bool proxy_client_acquire(const uint8_t addr[16], bool *counted);
+void proxy_client_release(const uint8_t addr[16]);
+
 /* The next connection id (from 1). QUIC flows take theirs here too, so that every id titerctl
  * shows is unique. The count goes on across a binary upgrade (proxy_ids_handover, proxy_ids_continue) and
  * starts at 1 again only when the service starts again. Any thread. */

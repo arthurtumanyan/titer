@@ -15,6 +15,7 @@
 #include "fwlog.h"
 #endif
 #include "proxy.h"
+#include "handover.h"
 #include "quicrelay.h"
 #include "rules.h"
 #include "titer.h"
@@ -159,6 +160,47 @@ static void json_quic(sbuf *b)
     sbuf_add(b, "]}", 2);
 }
 
+/* The connections the kernel carries (nothing without a handover listener) */
+static void prom_handover(sbuf *b)
+{
+    handover_stats h;
+    handover_get_stats(&h);
+    if (!h.on)
+        return;
+    sbuf_printf(b, "titer_bytes_total{direction=\"up\",proto=\"handover\"} %llu\n"
+                   "titer_bytes_total{direction=\"down\",proto=\"handover\"} %llu\n", (unsigned long long)h.up,
+                (unsigned long long)h.down);
+    prom_head(b, "titer_handover_active", "gauge", "Connections the kernel carries now.");
+    sbuf_printf(b, "titer_handover_active %llu\n", (unsigned long long)h.active);
+    prom_head(b, "titer_handover_pending", "gauge", "Connections the kernel is to carry, not decided or not acknowledged yet.");
+    sbuf_printf(b, "titer_handover_pending %llu\n", (unsigned long long)h.pending);
+    prom_head(b, "titer_handover_relayed_total", "counter",
+              "Connections of a handover listener left to its relay: a rule may need it, or no room.");
+    sbuf_printf(b, "titer_handover_relayed_total %llu\n", (unsigned long long)h.relayed);
+    prom_head(b, "titer_handover_ended_total", "counter", "Connections the kernel carried or was to carry, ended, per result.");
+    for (int r = 0; r < HR_COUNT; r++)
+        sbuf_printf(b, "titer_handover_ended_total{result=\"%s\"} %llu\n", handover_result_name[r],
+                    (unsigned long long)h.total[r]);
+}
+
+/* The same for /stats: "handover":{"active","pending","relayed","up","down","total":{result: count...}}; null without a
+ * handover listener. */
+static void json_handover(sbuf *b)
+{
+    handover_stats h;
+    handover_get_stats(&h);
+    if (!h.on) {
+        sbuf_printf(b, ",\"handover\":null");
+        return;
+    }
+    sbuf_printf(b, ",\"handover\":{\"active\":%llu,\"pending\":%llu,\"relayed\":%llu,\"up\":%llu,\"down\":%llu,\"total\":{",
+                (unsigned long long)h.active, (unsigned long long)h.pending, (unsigned long long)h.relayed,
+                (unsigned long long)h.up, (unsigned long long)h.down);
+    for (int r = 0; r < HR_COUNT; r++)
+        sbuf_printf(b, "%s\"%s\":%llu", r ? "," : "", handover_result_name[r], (unsigned long long)h.total[r]);
+    sbuf_add(b, "}}", 2);
+}
+
 void metrics_prometheus(sbuf *b)
 {
     proxy_stats s;
@@ -216,6 +258,7 @@ void metrics_prometheus(sbuf *b)
     sbuf_printf(b, "titer_bytes_total{direction=\"up\"} %llu\ntiter_bytes_total{direction=\"down\"} %llu\n",
                 (unsigned long long)s.bytes_up, (unsigned long long)s.bytes_down);
     prom_quic(b);
+    prom_handover(b);
 #if FEAT_firewall
     fwlog_prometheus(b);
 #endif
@@ -335,6 +378,7 @@ void metrics_json(sbuf *b, size_t top)
     fwlog_json(b);
 #endif
     json_quic(b);
+    json_handover(b);
     sbuf_printf(b, ",\"accounting\":%s,\"account_clients\":%s", account_enabled() ? "true" : "false",
                 account_clients_enabled() ? "true" : "false");
     json_rows(b, ACC_HOSTS, "hosts", top);

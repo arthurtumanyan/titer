@@ -34,4 +34,9 @@ typedef struct {
  * of a refusal is logged. */
 enum hello_kind hello_read_bytes(const uint8_t *b, size_t len, size_t max, bool done, bool eof, hello_info *h);
 
+/* The offered ALPN protocols (len bytes at w, as in the hello) joined by ',', cut at cap; "" for none. */
+void hello_alpn_text(const uint8_t *w, uint16_t len, char *out, size_t cap);
+/* A TLS version (0x0301 to 0x0304) as the records name it: "1.0" to "1.3"; another one in hexadecimal. */
+const char *hello_tls_text(uint16_t v, char b[8]);
+
 #endif

@@ -63,6 +63,12 @@ printf 'listen 127.0.0.1:18443 transparent proxy_protocol\n' > "$tmp/c.conf"
 out=$("$T" -t -c "$tmp/c.conf" 2>&1); rc=$?
 if [[ $BUILT == *" proxyproto "* ]]; then [ $rc -eq 0 ] && ok || bad "listen proxy_protocol refused: $out"
 else [[ $rc -eq 1 && $out == *"built without proxyproto"* ]] && ok || bad "listen proxy_protocol: $out"; fi
+# listen option handover: the first bytes read while the kernel forwards the connection
+printf 'listen 0.0.0.0:299 transparent handover\n' > "$tmp/c.conf"
+[[ $BUILT == *" firewall "* ]] && printf 'firewall yes\nfirewall_interfaces lan0\n' >> "$tmp/c.conf"
+out=$("$T" -t -c "$tmp/c.conf" 2>&1); rc=$?
+if [[ $BUILT == *" handover "* ]]; then [ $rc -eq 0 ] && ok || bad "listen handover refused: $out"
+else [[ $rc -eq 1 && $out == *"built without handover"* ]] && ok || bad "listen handover: $out"; fi
 # listen mode proxy
 printf 'listen 127.0.0.1:18443 proxy\n' > "$tmp/c.conf"
 out=$("$T" -t -c "$tmp/c.conf" 2>&1); rc=$?

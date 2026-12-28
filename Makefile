@@ -86,19 +86,19 @@ endif
 # A feature that is not built is replaced by src/off/NAME.c (stubs);
 # its configuration lines are refused with "built without NAME". titer -V lists what was built.
 FULL_FEATURES := ja4 lists netsrc classifier balance via ratelimit proxyproto account admin events httpproxy socks headers \
-                 upgrade dns quic firewall pages
+                 upgrade dns quic firewall handover pages
 PRESET_forward := httpproxy headers lists via
 # Linux-only features: OpenBSD and FreeBSD build without them (full there means the others), and refuse them by name;
 # FreeBSD has firewall (titer system apply: the pf anchor titer) and quic (pf rdr-to of UDP, the original destination
-# from pf's state); upgrade is built on both, made through titer-supervise (src/supervise/titer-supervise.c)
-LINUX_FEATURES := quic firewall
+# from pf's state), not handover (its packets come through nftables' queue statement); upgrade is built on both, made through titer-supervise (src/supervise/titer-supervise.c)
+LINUX_FEATURES := quic firewall handover
 ifeq ($(UNAME_S),FreeBSD)
-LINUX_FEATURES :=
+LINUX_FEATURES := handover
 endif
 # OpenBSD has firewall (titer system apply: the pf anchor titer with divert-to) and quic (pf divert-to of UDP, the
 # original destination in each datagram's ancillary data, the replies' sockets made by titer-opener)
 ifeq ($(UNAME_S),OpenBSD)
-LINUX_FEATURES :=
+LINUX_FEATURES := handover
 endif
 ifneq ($(BSD_OS),)
   SYS_FEATURES := $(filter-out $(LINUX_FEATURES),$(FULL_FEATURES))
@@ -115,6 +115,7 @@ $(if $(filter-out $(FULL_FEATURES),$(FEATURES)),$(error unknown feature(s): $(fi
 $(if $(and $(filter events,$(FEAT_ON)),$(if $(filter netsrc,$(FEAT_ON)),,x)),$(error feature events needs netsrc))
 $(if $(and $(filter httpproxy,$(FEAT_ON)),$(if $(filter headers,$(FEAT_ON)),,x)),$(error feature httpproxy needs headers))
 $(if $(and $(filter admin,$(FEAT_ON)),$(if $(filter account,$(FEAT_ON)),,x)),$(error feature admin needs account))
+$(if $(and $(filter handover,$(FEAT_ON)),$(if $(filter firewall,$(FEAT_ON)),,x)),$(error feature handover needs firewall))
 files_ja4        := src/ja4.c src/vendor/sha256.c
 files_lists      := src/hostset.c
 files_netsrc     := src/fetch.c
@@ -133,6 +134,7 @@ files_upgrade    := src/upgrade.c
 files_dns        := src/dns.c
 files_pages      := src/pages.c
 files_firewall   := src/syschange.c src/fwlog.c src/json.c src/vendor/sha256.c
+files_handover   := src/handover.c src/nfct.c src/firstbytes.c src/ctlask.c
 files_quic       := src/quic.c src/quicrelay.c src/ctlask.c src/opener.c src/vendor/aes128.c src/vendor/gcm.c src/vendor/hkdf.c src/vendor/sha256.c
 FEAT_FILES := $(foreach f,$(FULL_FEATURES),$(files_$(f)))
 FEAT_DEFS  := $(foreach f,$(FULL_FEATURES),-DFEAT_$(f)=$(if $(filter $(f),$(FEAT_ON)),1,0)) \
@@ -191,6 +193,8 @@ needs_test_quic       := quic
 needs_test_quicrelay  := quic
 needs_test_fwlog      := firewall
 needs_test_journal_json := firewall
+needs_test_nfct       := handover
+needs_test_firstbytes := handover
 needs_test_pfrules    := firewall
 needs_test_oom        := $(SYS_FEATURES)
 needs_test_rules      := $(FULL_FEATURES)
@@ -343,9 +347,9 @@ test: titer $(TESTS:%=$(TESTDIR)/%)
 # passes the feature test (~2 min)
 features-matrix:
 	@set -e; for f in $(FULL_FEATURES); do \
-	  only="$$f"; case $$f in events) only="netsrc events";; admin) only="account admin";; httpproxy) only="headers httpproxy";; esac; \
+	  only="$$f"; case $$f in events) only="netsrc events";; admin) only="account admin";; handover) only="firewall handover";; httpproxy) only="headers httpproxy";; esac; \
 	  but=" $(FULL_FEATURES) "; but="$${but/ $$f / }"; \
-	  case $$f in netsrc) but="$${but/ events / }";; account) but="$${but/ admin / }";; headers) but="$${but/ httpproxy / }";; esac; \
+	  case $$f in netsrc) but="$${but/ events / }";; account) but="$${but/ admin / }";; headers) but="$${but/ httpproxy / }";; firewall) but="$${but/ handover / }";; esac; \
 	  for set in "$$only" "$$but"; do \
 	    $(MAKE) -s clean; $(MAKE) -s -j$$(nproc) FEATURES="$$set" WERROR=-Werror titer || exit 1; \
 	    tests/cli/test_features.sh ./titer "$$set" | tail -1; test "$${PIPESTATUS[0]}" -eq 0; \
@@ -421,6 +425,7 @@ integ: titer
 	python3 tests/integ/test_fw_failclosed.py ./titer $(SKIP77)
 	python3 tests/integ/test_fw_forward.py ./titer $(SKIP77)
 	python3 tests/integ/test_fw_strict.py ./titer $(SKIP77)
+	python3 tests/integ/test_handover.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_balance.py ./titer $(SKIP77)
 	python3 tests/integ/test_reload.py ./titer $(SKIP77)
 	python3 tests/integ/test_conf_reload.py ./titer $(SKIP77)
@@ -460,6 +465,7 @@ integ-quick: check
 	python3 tests/integ/test_fw_failclosed.py ./titer
 	python3 tests/integ/test_fw_forward.py ./titer
 	python3 tests/integ/test_fw_strict.py ./titer
+	python3 tests/integ/test_handover.py ./titer || [ $$? = 77 ]
 	python3 tests/integ/test_balance.py ./titer
 	python3 tests/integ/test_reload.py ./titer
 	python3 tests/integ/test_conf_reload.py ./titer

@@ -42,9 +42,6 @@
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
 #include <linux/netlink.h>
-/* NLMSG_OK with a signed length: a length NLMSG_NEXT took below zero (NLMSG_ALIGN past the last message) ends the walk
- * instead of reading as a huge unsigned value */
-#define NL_OK(h, len) ((len) >= (int)sizeof(struct nlmsghdr) && NLMSG_OK((h), (unsigned)(len)))
 #include <linux/rtnetlink.h>
 #include <linux/sock_diag.h>
 #else                                       /* FreeBSD and OpenBSD: the pf anchor titer, sysctl(3) */
@@ -93,6 +90,10 @@
 #include "sbuf.h"
 #include "syschange.h"
 #include "capsicum.h"
+#ifdef __linux__
+#include "handover.h"
+#include "nfct.h"
+#endif
 
 #define DEFAULT_CONFIG TITER_CONF_DEFAULT
 #define IPFW_SET "30"                  /* FreeBSD, keep_client_ip: titer's ipfw rules (ipfw_text) */
@@ -113,8 +114,10 @@ static const char *const OWNER[O_N] = { "titer" };
 #define FW_MODULE_TEXT "# titer: firewall_forward deny hands its drops to titer through NFLOG (titer system apply)\n" \
                        FW_MODULE "\n"
 #ifdef __linux__
-/* the sysctl keys titer changes (forwarding); nothing else is read or written under /proc/sys */
-static const char *const SYSCTL[] = { "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding" };
+#define CT_ACCT "net.netfilter.nf_conntrack_acct"
+/* the sysctl keys titer changes (forwarding; with a handover listener the byte counts of connection tracking); nothing
+ * else is read or written under /proc/sys */
+static const char *const SYSCTL[] = { "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding", CT_ACCT };
 #else
 /* the sysctl(3) keys titer changes (forwarding, as gateway_enable and ipv6_gateway_enable of rc.conf set them at
  * boot); nothing else is written */
@@ -1541,6 +1544,18 @@ static int lowport_listener(const config *c)
 
 bool sys_config_check(const config *c, const char *origin, char *err, size_t errlen)
 {
+    for (uint32_t i = 0; i < c->n_listeners; i++) {
+        const listener_cfg *l = &c->listeners[i];
+        const char *no = !l->handover ? NULL
+                         : !c->firewall ? "firewall yes (titer system apply sends titer the packets it decides by)"
+                         : l->proxy_protocol ? "a listener without proxy_protocol (the kernel forwards the client's bytes as they are)"
+                         : is_loopback(&l->addr) ? "a listener for the LAN, not one on a loopback address (this machine's own "
+                                                   "connections are not forwarded)" : NULL;
+        char a[64];
+        sockaddr_format(&l->addr, a, sizeof a);
+        if (no)
+            return fail(err, errlen, "%s: listener %s: handover needs %s", origin, l->name[0] ? l->name : a, no);
+    }
     if (!c->firewall)
         return true;
     plan p;
@@ -2158,6 +2173,67 @@ static void pf_ruleset(const config *c, const plan *p, uid_t uid, sbuf *b)
 }
 #endif
 
+#ifdef __linux__
+/* the listener of family f (0 IPv4, 1 IPv6) whose connections the kernel carries once titer approved them, or NULL */
+static const listener_cfg *handed_over(const plan *p, int f)
+{
+    const listener_cfg *l = p->l[P_NAT][f] ? p->l[P_NAT][f] : p->l[P_TPROXY][f];
+    return l && l->handover ? l : NULL;
+}
+
+/* Listen option handover (src/handover.h): the SYN of a connection the listener would get goes to titer first. With
+ * titer's label INLINE it stays in the kernel's forwarding (the chains that redirect let it pass), where the chain
+ * handover holds what titer has to see; without it, or without titer (bypass), it goes to the listener. The connection's
+ * entry gets room for labels by the first label set here, and is given up soon after its end, which is when titer counts
+ * and logs it. */
+static void handover_syn(sbuf *b, const config *c, const plan *p)
+{
+    static const char *const ip[2] = { "ip", "ip6" };
+    for (int f = 0; f < 2; f++)
+        if (handed_over(p, f))
+            sbuf_printf(b, "\tct timeout handover_%s {\n\t\tprotocol tcp\n\t\tl3proto %s\n"
+                           "\t\tpolicy = { close : 2s, time_wait : 2s }\n\t}\n", ip[f], ip[f]);
+    sbuf_printf(b, "\tchain handover_syn {\n\t\ttype filter hook prerouting priority mangle - 1; policy accept;\n");
+    for (int f = 0; f < 2; f++) {
+        if (!handed_over(p, f))
+            continue;
+        char r[1024];
+        sbuf t;
+        sbuf_init(&t, sizeof r);
+        sbuf_printf(&t, "%s meta nfproto ipv%d ", lan_daddr(c, false), f ? 6 : 4);
+        taken(&t, c, false, "dport");
+        sbuf_printf(&t, " tcp flags syn / fin,syn,rst,ack ct timeout set \"handover_%s\" ct label set %d "
+                        "queue flags bypass to %d", ip[f], CTL_ASKED, HQ_SYN);
+        snprintf(r, sizeof r, "%s", t.p ? t.p : "");
+        sbuf_free(&t);
+        per_iface(b, c, r);
+    }
+    sbuf_printf(b, "\t}\n");
+}
+
+/* The connections titer reads while the kernel forwards them. Refused: a reset, to whichever side sends. Released:
+ * accepted. Between them nothing with data passes but by titer's verdict; without titer it is dropped (no bypass). An
+ * ICMP error about the connection carries nothing of it and is needed at once (path MTU discovery of a large hello). A
+ * client's bare acknowledgement tells titer nothing and is not worth a verdict: IP without options, TCP with none or
+ * with the timestamps alone, no data. */
+static void handover_chain(sbuf *b)
+{
+    static const struct { const char *ip; int doff; } BARE[] = {
+        { "ip hdrlength 5 ip length 52", 8 }, { "ip hdrlength 5 ip length 40", 5 },
+        { "ip6 nexthdr tcp ip6 length 32", 8 }, { "ip6 nexthdr tcp ip6 length 20", 5 } };
+    sbuf_printf(b, "\tchain handover {\n"
+                   "\t\tmeta l4proto { icmp, ipv6-icmp } accept\n"
+                   "\t\tct label %d reject with tcp reset\n"
+                   "\t\tct label %d accept\n"
+                   "\t\tct direction original tcp flags syn / fin,syn,rst,ack accept\n"
+                   "\t\ttcp flags rst / syn,rst accept\n", CTL_REFUSED, CTL_RELEASED);
+    for (size_t i = 0; i < sizeof BARE / sizeof BARE[0]; i++)
+        sbuf_printf(b, "\t\tct direction original %s tcp doff %d tcp flags ack / fin,syn,rst,psh,ack,urg accept\n",
+                    BARE[i].ip, BARE[i].doff);
+    sbuf_printf(b, "\t\tct direction original queue to %d\n\t\tqueue to %d\n\t}\n", HQ_CLIENT, HQ_SERVER);
+}
+#endif
+
 /* the ruleset of table inet titer (empty when the configuration has no firewall); the families TPROXY's policy
  * routing is needed for in *route (bit 0 IPv4, bit 1 IPv6). FreeBSD: the rules of the pf anchor titer */
 static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned *route)
@@ -2202,8 +2278,15 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
         }
         sbuf_printf(b, " }\n\t}\n");
     }
+    bool handover = handed_over(p, 0) || handed_over(p, 1);
+    char inline_ok[40] = "";
+    if (handover) {
+        handover_syn(b, c, p);
+        snprintf(inline_ok, sizeof inline_ok, "\t\tct label %d accept\n", CTL_INLINE);
+    }
     if (p->l[P_NAT][0] || p->l[P_NAT][1]) {
-        sbuf_printf(b, "\tchain nat_prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n");
+        sbuf_printf(b, "\tchain nat_prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n%s",
+                    inline_ok);
         for (int f = 0; f < 2; f++) {
             const listener_cfg *l = p->l[P_NAT][f];
             if (!l)
@@ -2236,8 +2319,8 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
         sbuf_printf(b, "\t}\n");
     }
     if (p->l[P_TPROXY][0] || p->l[P_TPROXY][1] || p->l[P_QUIC][0] || p->l[P_QUIC][1]) {
-        sbuf_printf(b, "\tchain tproxy_prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n"
-                       "\t\tsocket transparent 1 meta mark set 0x%x accept\n", c->fw_mark);
+        sbuf_printf(b, "\tchain tproxy_prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n%s"
+                       "\t\tsocket transparent 1 meta mark set 0x%x accept\n", inline_ok, c->fw_mark);
         for (int k = P_TPROXY; k <= P_QUIC; k++)
             for (int f = 0; f < 2; f++) {
                 const listener_cfg *l = p->l[k][f];
@@ -2276,9 +2359,13 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
         udp[f] = p->l[P_QUIC][f] != NULL;
         any |= tcp[f] || udp[f];
     }
+    if (handover)
+        handover_chain(b);
     if (any || c->fw_forward_deny) {
-        sbuf_printf(b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n"
-                    "\t\tct status dnat accept\n");
+        sbuf_printf(b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n");
+        if (handover)
+            sbuf_printf(b, "\t\tct label %d jump handover\n", CTL_INLINE);
+        sbuf_printf(b, "\t\tct status dnat accept\n");
         /* with both families one rule serves both (reject picks the ICMP of the packet's family): the ruleset of
          * 16 interfaces and 29 ports of each kind stays below the 60000 bytes nft is given */
         for (int u = 0; u < 2; u++)
@@ -2369,6 +2456,15 @@ static unsigned wanted(const config *c, const plan *p, unsigned route, const cha
             snprintf(w[n].value, sizeof w[n].value, "1");
             n++;
         }
+#ifdef __linux__
+    if (c->firewall && (handed_over(p, 0) || handed_over(p, 1))) {
+        memset(&w[n], 0, sizeof w[n]);
+        w[n].kind = K_SYSCTL;                   /* the bytes and the idle time of what the kernel carries */
+        snprintf(w[n].name, sizeof w[n].name, "%s", CT_ACCT);
+        snprintf(w[n].value, sizeof w[n].value, "1");
+        n++;
+    }
+#endif
     for (int f = 0; f < 2; f++)
         if (route & (1u << f)) {
             memset(&w[n], 0, sizeof w[n]);
@@ -2758,7 +2854,7 @@ static int cmd_show(const char *conf)
         sbuf_free(&b);
         return 1;
     }
-    change w[8];
+    change w[9];
     unsigned n = wanted(&c, &p, route, conf, w);
     if (!n) {
         printf("# %s asks for no system change\n", conf);
@@ -2985,7 +3081,7 @@ typedef struct { long gone, left; int err; } ct_result;
  * not count). A lookup that fails decides nothing and the entry is deleted: a connection deleted wrongly is only
  * tracked anew. Deleting an entry ends its flowtable entry too; the connection's
  * next packet is tracked anew and meets the table (redirected, or rejected by the guard). */
-typedef struct { bool tcp[2], udp[2]; const config *c; int rt, diag; bool diag_tcp, diag_udp; } ct_match;
+typedef struct { bool tcp[2], udp[2], handover; const config *c; int rt, diag; bool diag_tcp, diag_udp; } ct_match;
 
 /* the route to addr (family AF_INET or AF_INET6): its type and output interface; false without one */
 static bool ct_route(int fd, int family, const unsigned char *addr, unsigned char *type, unsigned *oif)
@@ -3114,22 +3210,6 @@ static bool ct_diag_has(int fd, unsigned char proto)
     }
 }
 
-/* the attribute of type t among the attributes at p (len bytes), or NULL */
-static const struct nlattr *nla_find(const void *p, int len, unsigned short t)
-{
-    const struct nlattr *a = p;
-    while (len >= (int)sizeof *a && a->nla_len >= sizeof *a && a->nla_len <= len) {
-        if ((a->nla_type & NLA_TYPE_MASK) == t)
-            return a;
-        int step = NLA_ALIGN(a->nla_len);
-        len -= step;
-        a = (const struct nlattr *)((const char *)a + step);
-    }
-    return NULL;
-}
-#define NLA_DATA(a) ((const void *)((const char *)(a) + NLA_HDRLEN))
-#define NLA_LEN(a) ((int)(a)->nla_len - NLA_HDRLEN)
-
 /* whether titer takes TCP (u: UDP) to port: one of firewall_ports (firewall_quic_ports), with all any but those
  * excluded() names */
 
@@ -3146,6 +3226,12 @@ static bool ct_wanted(const ct_match *cm, int f, const struct nlmsghdr *h)
     memcpy(&status, NLA_DATA(st), 4);
     if (ntohl(status) & IPS_DST_NAT)
         return false;
+    const struct nlattr *lb = nla_find(p, len, CTA_LABELS);
+    ct_labels labels;
+    if (cm->handover && lb && NLA_LEN(lb) == (int)sizeof labels &&
+        ct_label_test(memcpy(&labels, NLA_DATA(lb), sizeof labels), CTL_INLINE))
+        return false;                       /* titer's decision goes with it (chain handover); a titer that starts cuts
+                                             * those of one before it */
     const struct nlattr *ip = nla_find(NLA_DATA(orig), NLA_LEN(orig), CTA_TUPLE_IP),
                         *pr = nla_find(NLA_DATA(orig), NLA_LEN(orig), CTA_TUPLE_PROTO);
     if (!ip || !pr)
@@ -3239,6 +3325,7 @@ static ct_result ct_flush(const config *c, const plan *p)
     for (int f = 0; f < 2; f++) {
         cm.tcp[f] = p->l[P_NAT][f] || p->l[P_TPROXY][f];
         cm.udp[f] = p->l[P_QUIC][f] != NULL;
+        cm.handover |= handed_over(p, f) != NULL;
         any |= cm.tcp[f] || cm.udp[f];
     }
     if (!any && !c->fw_forward_deny)
@@ -4582,7 +4669,7 @@ static int apply_text(const char *text, const char *real, unsigned *made, char *
         sbuf_free(&b);
         return 1;
     }
-    change w[8];
+    change w[9];
     unsigned n = wanted(&c, &p, route, real, w);
     *made = n;
     if (!held)

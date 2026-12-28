@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan */
+#include <stdio.h>
+#include <string.h>
+
 #include "hello.h"
 #include "log.h"
 #include "rules.h"
@@ -70,4 +73,30 @@ enum hello_kind hello_read_bytes(const uint8_t *b, size_t len, size_t max, bool 
     /* neither TLS nor HTTP, or nothing within hello_timeout (server-first protocols):
      * decide without a hostname */
     return HELLO_OTHER;
+}
+
+void hello_alpn_text(const uint8_t *w, uint16_t len, char *out, size_t cap)
+{
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < len;) {
+        size_t l = w[i++];
+        if (i + l > len || n + (n ? 1 : 0) + l >= cap)
+            break;
+        if (n)
+            out[n++] = ',';
+        memcpy(out + n, w + i, l);
+        n += l;
+        out[n] = 0;
+        i += l;
+    }
+}
+
+const char *hello_tls_text(uint16_t v, char b[8])
+{
+    if (v >= 0x0301 && v <= 0x0304)
+        snprintf(b, 8, "1.%u", (unsigned)(v - 0x0301));
+    else
+        snprintf(b, 8, "%04x", v);
+    return b;
 }

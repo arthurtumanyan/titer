@@ -183,6 +183,14 @@ const rule_t *rules_match_dst(const ruleset *rs, const conn_facts *f, bool *need
  * allow is confirmed by the decision on the tunnel's first bytes. */
 const rule_t *rules_match_early(const ruleset *rs, const conn_facts *f, bool *need_dst, bool *need_hello);
 
+/* Can only a connection titer relays follow the rule? True for an allow that chooses the way to the server or its
+ * socket (upstream, via, bind, mark, dev), sends a PROXY header, limits the rate or rewrites heads. */
+bool rule_needs_relay(const rule_t *r);
+/* The first such rule that may match a connection of which only the SYN is known (f->early, f->host NULL, the
+ * destination known), whatever its first bytes will say; protos: the kinds of connection it can turn out to be (enum
+ * proto_mask bits). NULL: none can, by this rule set and at this time. */
+const rule_t *rules_may_relay(const ruleset *rs, const conn_facts *f, uint8_t protos);
+
 /* Does the ruleset have a rule with a 'dst' condition? */
 bool rules_have_dst(const ruleset *rs);
 /* Does the ruleset have a rule with a connect_mismatch condition? */

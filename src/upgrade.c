@@ -25,6 +25,7 @@
 #if FEAT_firewall
 #include "fwlog.h"
 #endif
+#include "handover.h"
 #include "log.h"
 #include "proxy.h"
 #include "sysd.h"
@@ -274,7 +275,7 @@ void upgrade_start(const config *c, const int *fds, size_t n)
         return;
     }
 #endif
-    int more[6];
+    int more[8];
     size_t nm = admin_fds(more);
     if (access_log_fd() >= 0)
         more[nm++] = access_log_fd();
@@ -284,6 +285,7 @@ void upgrade_start(const config *c, const int *fds, size_t n)
     if (fwlog_fd() >= 0)                            /* the NFLOG group stays bound: no capability needed again */
         more[nm++] = fwlog_fd();
 #endif
+    nm += handover_upgrade_fds(more + nm);          /* behind the NFLOG socket: a titer without handover takes the first */
     size_t ne = 0, len = (n + nm) * 12 + 16;
     while (environ[ne])
         ne++;
@@ -406,6 +408,7 @@ void upgrade_check(const config *c)
 #if FEAT_firewall
         fwlog_handover();
 #endif
+        handover_give();
         g_handed = true;
         proxy_drain(c->drain_timeout_ms);
         return;
