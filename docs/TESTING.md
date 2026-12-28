@@ -18,6 +18,7 @@
 |---|---|
 | `test_tls_hello.c` | 30 golden hellos against Wireshark JA4/SNI, prefixes, record re-splitting, hostile inputs; record versions other than 3.x that Go's crypto/tls (below 0x1000) or s2n-tls (any) reads, and first records from 0x1000 up that hold no ClientHello (tests/integ/test_transparent.py sends a hello in records of version 2.1 and 0x4747 and checks that the server never sees them, and a 0x4747 record without a hello that is passed on at once) |
 | `test_tls_bounds.c` | every ClientHello field and limit at its boundary, built with a small hello builder |
+| `test_hello.c` | the first bytes of a connection read in one function: every prefix of a ClientHello and of a request head stays undecided, what is refused and with which result, what is decided without a name when the time is over or the client ended its stream |
 | `test_http_host.c` | HTTP Host extraction and smuggling-shaped inputs; request lines with a tab or other whitespace as a separator or before the method, with versions other than HTTP/1.x and in the HTTP/0.9 form taken as HTTP, the HTTP/2 preface and text protocols not (tests/integ/test_transparent.py sends four of them and checks that the server never sees them) |
 | `test_sha256.c` | NIST vectors and 207 lengths × 6 update patterns against Python `hashlib`; no bytes from a NULL buffer (an empty salt) hash nothing, under UBSan without a report |
 | `test_util.c` | value parsers at every documented limit; exhaustive small ranges |

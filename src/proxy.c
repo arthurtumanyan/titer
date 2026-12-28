@@ -68,6 +68,7 @@
 #include "fetch.h"
 #include "headers.h"
 #include "health.h"
+#include "hello.h"
 #if FEAT_firewall
 #include "fwlog.h"
 #endif
@@ -4281,82 +4282,29 @@ static void hello_parse(worker *w, conn *c, bool timed_out)
             return;
         /* "done" stays as it was: removing the header only shortened the buffer */
     }
-    tls_hello th;
-    http_req hr;
-    /* 0x15 and 0x14: an alert or change_cipher_spec record that some TLS stacks skip before
-     * the ClientHello (refused by tls_hello_parse) */
-    if (c->blen && (c->buf[0] == 0x16 || c->buf[0] == 0x15 || c->buf[0] == 0x14)) {
-        int rc = tls_hello_parse(c->buf, c->blen, &th);
-        if (rc == TLS_HELLO_MORE && !done)
-            return;
-        if (rc != TLS_HELLO_NOT_TLS || c->buf[0] == 0x16)
-            c->proto = P_TLS;
-        if (rc == TLS_HELLO_OK) {
-            unsigned ik = th.sni_valid ? inthost_kind(c->cfg, th.sni) : 0;
-            if (ik || intunnel(c)) {
-                internal_tls(w, c, ik, &th);
-                return;
-            }
-            decide(w, c, &th, NULL);
-            return;
-        }
-        if (rc != TLS_HELLO_NOT_TLS && !(rc == TLS_HELLO_MORE && c->eof_c)) {
-            /* a TLS handshake titer cannot read (too large, malformed, unfinished within
-             * hello_timeout) may still be read by the server: deciding it without its name would
-             * let a crafted hello pass rules on names, ALPN or JA4. One cut short by the client's
-             * end of stream cannot be completed for the server either: it is passed on. */
-            log_info("refusing a TLS ClientHello titer cannot read: %s", tls_hello_strerror(rc));
-            conn_free(w, c, "bad-hello", false, false);
-            return;
-        }
-        log_debug("TLS hello not usable: %s", tls_hello_strerror(rc));
-    } else if (c->blen && c->buf[0] >= 'A' && c->buf[0] <= 'Z') {
-        int rc = http_host_parse(c->buf, c->blen, c->cfg->hello_max, &hr);
-        if (rc == HTTP_HOST_MORE && !done)
-            return;
-        if (rc == HTTP_HOST_OK || rc == HTTP_HOST_MALFORMED) {
-            c->proto = P_HTTP;
-            /* a target naming one host and a Host naming another: the rules would see the
-             * target, a backend routing by Host the other name */
-            if (rc == HTTP_HOST_MALFORMED || hr.host_differs) {
-                /* do not guess the host of an ambiguous request */
-                log_info("refusing malformed HTTP request (possible request smuggling)");
-                conn_free(w, c, "malformed-http", false, false);
-                return;
-            }
-            unsigned ik = hr.host_valid ? inthost_kind(c->cfg, hr.host) : 0;
-            if (ik || intunnel(c)) {
-                internal_http(w, c, ik);
-                return;
-            }
-            decide(w, c, NULL, &hr);
-            return;
-        }
-        if (rc == HTTP_HOST_MORE && c->eof_c) {
-            /* An incomplete request followed by FIN cannot be completed at the server. */
-            decide(w, c, NULL, NULL);
-            return;
-        }
-        if (rc == HTTP_HOST_MORE || rc == HTTP_HOST_TOO_BIG) {
-            c->proto = P_HTTP;
-            log_info("refusing an HTTP request head titer cannot read: %s",
-                     rc == HTTP_HOST_TOO_BIG ? "longer than hello_max" : "unfinished within hello_timeout");
-            conn_free(w, c, "bad-hello", false, false);
-            return;
-        }
-    }
-    int like = http_request_like(c->buf, c->blen);
-    if (like == HTTP_LIKE_MAYBE && !done)
+    hello_info h;
+    enum hello_kind k = hello_read_bytes(c->buf, c->blen, c->cfg->hello_max, done, c->eof_c, &h);
+    if (k == HELLO_MORE)
         return;
-    if (like == HTTP_LIKE_YES || (like == HTTP_LIKE_MAYBE && !c->eof_c)) {
-        c->proto = P_HTTP;
-        log_info("refusing an unreadable HTTP request line");
-        conn_free(w, c, like == HTTP_LIKE_YES ? "malformed-http" : "bad-hello", false, false);
-        return;
+    if (h.proto)
+        c->proto = h.proto;
+    if (k == HELLO_REFUSED) {
+        conn_free(w, c, h.result, false, false);
+    } else if (k == HELLO_TLS) {
+        unsigned ik = h.th.sni_valid ? inthost_kind(c->cfg, h.th.sni) : 0;
+        if (ik || intunnel(c))
+            internal_tls(w, c, ik, &h.th);
+        else
+            decide(w, c, &h.th, NULL);
+    } else if (k == HELLO_HTTP) {
+        unsigned ik = h.hr.host_valid ? inthost_kind(c->cfg, h.hr.host) : 0;
+        if (ik || intunnel(c))
+            internal_http(w, c, ik);
+        else
+            decide(w, c, NULL, &h.hr);
+    } else {
+        decide(w, c, NULL, NULL);
     }
-    /* neither TLS nor HTTP, or nothing within hello_timeout (server-first protocols):
-     * decide without a hostname */
-    decide(w, c, NULL, NULL);
 }
 
 /* ---- accepting ---------------------------------------------------------- */
