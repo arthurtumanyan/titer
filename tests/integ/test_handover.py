@@ -23,7 +23,7 @@ With --flowtable the same with firewall_flowtable: the server's packets go on th
 
 Needs a kernel with nftables' queue statement and connection tracking in its messages (CONFIG_NFT_QUEUE,
 CONFIG_NETFILTER_NETLINK_GLUE_CT). usage: tests/integ/test_handover.py [path/to/titer] [--flowtable]     (exit 77 = skipped)
-proves: F-HANDOVER F-HANDOVER-FIRSTBYTES F-HANDOVER-RELAY F-HANDOVER-FAILCLOSED F-HANDOVER-CUT F-HANDOVER-UPGRADE F-HANDOVER-FLOWTABLE F-HANDOVER-QUIC
+proves: F-HANDOVER F-HANDOVER-FIRSTBYTES F-HANDOVER-RELAY F-HANDOVER-FAILCLOSED F-HANDOVER-CUT F-HANDOVER-UPGRADE F-HANDOVER-FLOWTABLE F-HANDOVER-TRUST F-HANDOVER-QUIC
 """
 import atexit, json, os, random, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 
@@ -882,6 +882,43 @@ def again():
     do("close", id=1)
     return k
 check("the table gone, the kernel carries connections again", wait_for(again, 25), control("conns"))
+
+# the same with a table that leaves titer's connections alone, and with one that says so and does not
+def box(rule):
+    netlab.sh("nft", "-f", "-", input="table inet box\ndelete table inet box\ntable inet box {\n flowtable ft {\n hook ingress priority 0; devices = { c0, s0 }\n }\n chain forward {\n"
+              f" type filter hook forward priority 10; policy accept;\n {rule}\n meta l4proto {{ tcp, udp }} flow add @ft\n }}\n}}\n")
+
+
+config("firewall_flowtable_trust box\nidle_timeout 6s\n")
+control("reload")
+box("ct label 125 accept")
+time.sleep(0.5)
+p, a = direct(443, GOOD)
+check("a table of firewall_flowtable_trust: connections are handed over", a == b"echo:" + GOOD and in_kernel(p), (a[:40], control("conns")))
+time.sleep(3)                   # past a sweep
+do("send", id=1, d=b"more".hex())
+a = do("recv", id=1, t=3)
+check("and go on", a["ok"] and bytes.fromhex(a["d"]) == b"echo:more" and in_kernel(p, 0.5), (a, control("conns")))
+do("close", id=1)
+p, a = direct(443, BAD)
+check("a denied one is refused", a == b"ConnectionResetError" and got(p, C4) == b"", a)
+do("close", id=1)
+box("")
+o = do("open", id=1, dst=S4, port=443)
+wait_for(lambda: "are not trusted until the next reload" in open(terr).read(), 10)
+check("one that takes titer's connections is found out", "are not trusted until the next reload" in open(terr).read(), open(terr).read()[-800:])
+do("close", id=1)
+time.sleep(0.5)
+o = do("open", id=1, dst=S4, port=443)
+time.sleep(0.2)
+do("send", id=1, d=BAD.hex())
+do("recv", id=1, t=3)
+check("and nothing is handed over any more", got(o["sport"]) == b"" and " denied " in result(o["sport"]), (got(o["sport"])[:40], result(o["sport"], 0)))
+do("close", id=1)
+netlab.sh("nft", "delete", "table", "inet", "box")
+config()
+control("reload")
+check("without it and after a reload they are again", wait_for(again, 25), control("conns"))
 
 # ---- titerctl, the limits, the metrics ------------------------------------------------------------------------------
 p, a = direct(443, GOOD)

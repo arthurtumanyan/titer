@@ -530,6 +530,13 @@ Applied by a reload.
 
 Build feature handover: the uplink's interfaces, 1 to 16, none of them one of firewall\_interfaces (which cannot be any then), nor a prefix (eth\*). A connection of a listener with the option handover also goes into the kernel's flowtable once titer has released it, and what the server sends then goes from these interfaces to the client ahead of the chains of every table and of routing, which costs less for each packet of a download. What the client sends keeps passing the chains, by which titer sees every new connection. The interfaces exist when titer system apply runs, or it fails. The rules of the router's other tables, and counters and traffic shaping that see each forwarded packet, do not see the server's packets of these connections, but at the connection's end. One that is cut stops within about a second. Default: no flowtable.
 
+### firewall_flowtable_trust
+
+`firewall_flowtable_trust TABLE...`  
+Applied by a reload.
+
+Build feature handover: 1 to 8 tables of nftables, by name without the family, whose flowtables titer leaves alone. As a rule nothing is handed over while a table other than titer's has a flowtable (see handover), since its rules can send a connection past titer before its first bytes are read. A table named here is one whose rules do not: ahead of each flow add of its chains stands ct label 125 accept, 125 being the label of the connections titer reads or has handed over. The router's other traffic then goes on through that flowtable. titer checks it now and then: when it finds a connection of its own there, it logs so, cuts what it has handed over and trusts no table until the next reload. Default: none.
+
 ### forwarding
 
 `forwarding no|ipv4|ipv6|yes`  

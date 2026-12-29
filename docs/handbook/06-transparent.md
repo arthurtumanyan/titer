@@ -503,6 +503,24 @@ What changes for these connections: the server sees the client's address, so the
 
 The router's own flow offloading has to be off (OpenWrt: `uci set firewall.@defaults[0].flow_offloading=0`). It would send a connection past titer before its first bytes are read. As long as any other table has a flowtable the listener therefore takes every connection, and titer's log says so (`table fw4 has a flowtable`).
 
+A firewall of one's own can keep its flowtable for the traffic titer does not take. Its rules leave titer's connections out, by their label, and titer.conf names the table with `firewall_flowtable_trust box`:
+
+```nft
+table inet box {
+	flowtable fast {
+		hook ingress priority filter
+		devices = { eth0, eth1 }
+	}
+	chain forward {
+		type filter hook forward priority filter + 10
+		ct label 125 accept
+		ct state established tcp dport != { 80, 443 } tcp sport != { 80, 443 } flow add @fast
+	}
+}
+```
+
+The ports stay excluded as well: a connection to them that was opened while titer was stopped has to meet titer's table again once it runs.
+
 | what | value |
 |---|---|
 | connections of `handover` not decided yet | 4096, 256 per client; past it the listener relays the next ones |

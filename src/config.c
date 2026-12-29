@@ -349,7 +349,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         "dns_access_log", "admin_users", "access_log_format", "events_format", "log_user",
         "deny_page", "error_page", "auth_page", "limit_page", "firewall", "firewall_interfaces", "firewall_ports",
         "firewall_quic_ports", "firewall_mark", "firewall_table", "forwarding", "firewall_forward",
-        "firewall_bypass", "firewall_flowtable" };
+        "firewall_bypass", "firewall_flowtable", "firewall_flowtable_trust" };
     _Static_assert(sizeof once / sizeof once[0] <= 128, "the once mask has 128 bits");
     const char *k = a[0];
     /* keys of features this titer was built without */
@@ -365,7 +365,7 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
         { "proxy_users_max", false, FEAT_explicit, "httpproxy and socks" },
         { "upgrade_timeout", false, FEAT_upgrade, "upgrade" }, { "dns_upstream", false, FEAT_dns, "dns" },
         { "dns_access_log", false, FEAT_dns, "dns" },
-        { "firewall_flowtable", false, FEAT_handover, "handover" },
+        { "firewall_flowtable", true, FEAT_handover, "handover" },
         { "firewall", true, FEAT_firewall, "firewall" }, { "forwarding", false, FEAT_firewall, "firewall" },
     };
     for (size_t i = 0; i < sizeof F / sizeof F[0]; i++)
@@ -434,6 +434,16 @@ static bool directive(char **a, int n, config *c, uint64_t seen[2], char *err, s
                 if (!strcmp(c->fw_flow[j], a[i]))
                     return fail(err, errlen, "firewall_flowtable '%.64s' given twice", a[i]);
             str_copy(c->fw_flow[c->n_fw_flow++], a[i]);
+        }
+    } else if (!strcmp(k, "firewall_flowtable_trust")) {
+        if (n < 2 || n - 1 > CFG_MAX_FW_TRUST)
+            return fail(err, errlen, "firewall_flowtable_trust: expected 1-%d names of nftables tables", CFG_MAX_FW_TRUST);
+        for (int i = 1; i < n; i++) {
+            size_t l = strlen(a[i]);
+            if (l >= sizeof c->fw_trust[0] || strspn(a[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/\\_.") != l)
+                return fail(err, errlen, "firewall_flowtable_trust '%.64s': expected a table's name, without its family (at "
+                            "most %d characters)", a[i], (int)sizeof c->fw_trust[0] - 1);
+            memcpy(c->fw_trust[c->n_fw_trust++], a[i], l + 1);
         }
     } else if (!strcmp(k, "firewall_ports") || !strcmp(k, "firewall_quic_ports")) {
         bool q = k[9] == 'q';

@@ -1575,6 +1575,8 @@ bool sys_config_check(const config *c, const char *origin, char *err, size_t err
     if (c->n_fw_flow && !handover)
         return fail(err, errlen, "%s: firewall_flowtable needs a listener with the option handover: it carries the "
                     "connections handed over, and no others", origin);
+    if (c->n_fw_trust && !handover)
+        return fail(err, errlen, "%s: firewall_flowtable_trust needs a listener with the option handover", origin);
     for (uint32_t i = 0; i < c->n_fw_flow; i++)
         if (c->fw_any_iface || if_name_match(c, c->fw_flow[i]))
             return fail(err, errlen, "%s: firewall_flowtable '%s' is one of firewall_interfaces: it takes the uplink's "

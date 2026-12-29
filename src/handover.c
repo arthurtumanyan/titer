@@ -136,6 +136,8 @@ static bool g_sweeping, g_swept, g_uncounted;
  * an answer under way */
 static bool g_foreign = true, g_ft_said, g_ft_seen, g_ft_asked;
 static uint64_t g_ft_ms;                /* when it was asked for */
+static bool g_betrayed;                 /* a table of firewall_flowtable_trust took a connection of titer's */
+static uint64_t g_betrayed_live;        /* the configuration it was named in: another one may trust again */
 static uint64_t g_sweep_at, g_sweep_ms, g_tick_at, g_full_logged_ms;
 static uint64_t g_rules, g_live;        /* the versions the released connections were decided by */
 static struct { uint64_t key, until_ms; } g_stalls[STALLS];
@@ -233,8 +235,21 @@ static void ft_ask(void)
     g_ft_asked = nft_put_flowtables(b, sizeof b, &n, SEQ_FT) && nl_send(g_ev, b, n);
 }
 
+/* firewall_flowtable_trust: the administrator's word that the table's rules leave titer's connections out */
+static bool ft_trusted(const char *table)
+{
+    const config *lc = live_acquire();
+    bool yes = false;
+    for (uint32_t i = 0; lc && i < lc->n_fw_trust; i++)
+        yes |= !strcmp(lc->fw_trust[i], table);
+    live_release(lc);
+    return yes && !(g_betrayed && g_betrayed_live == live_version());
+}
+
 static void ft_told(const char *table)
 {
+    if (ft_trusted(table))
+        return;
     if (!g_ft_said)
         log_warn("handover: table %s has a flowtable (flow offloading), which can carry a connection past titer: the listener "
                  "takes every connection until it is gone", table);
@@ -1291,6 +1306,17 @@ static void on_entry(const ct_info *i)
         return;
     }
     f->sweep = g_sweep;
+    if (i->status & IPS_OFFLOAD && (f->p || is_udp(f) || !g_c->n_fw_flow)) {    /* not by titer's own flowtable */
+        log_warn("handover: the flowtable of another table has taken a connection of titer's: the tables of "
+                 "firewall_flowtable_trust are not trusted until the next reload (their rules need ct label %d accept ahead "
+                 "of flow add)", CTL_INLINE);
+        g_betrayed = true;
+        g_betrayed_live = live_version();
+        cut(&i->t, i->id);
+        flow_end(f, HR_REFUSED);
+        ft_ask();
+        return;
+    }
     g_uncounted |= !i->counted;
     if (i->counted && i->bytes[0] == f->up && i->bytes[1] == f->down && ct_label_test(&i->labels, CTL_ENDED) &&
         ct_label_test(&i->labels, CTL_ENDED + 1)) {     /* both sides closed, and quiet since the last sweep */

@@ -29,6 +29,7 @@
 #define CFG_PWKEY_MAX 640          /* "redis[s]://USER@HOST:PORT?password_file=PATH" */
 #define CFG_FILE_MAX (256u << 20)      /* largest file read: 256 MiB */
 #define CFG_MAX_FW_IFACES 16           /* firewall_interfaces */
+#define CFG_MAX_FW_TRUST 8
 #define DRAIN_TIMEOUT_DEFAULT 30000u   /* drain_timeout when titer.conf has none (ms): an old process after an upgrade exits */
 #define CFG_MAX_FW_PORTS 32            /* firewall_ports, firewall_quic_ports */
 #define CFG_MAX_FW_BYPASS 32           /* firewall_bypass */
@@ -162,6 +163,8 @@ typedef struct {
     char      fw_flow[CFG_MAX_FW_IFACES][16];   /* firewall_flowtable: the uplink's interfaces, whose packets of released
                                                 * connections go through the kernel's flowtable */
     uint32_t  n_fw_flow;
+    char      fw_trust[CFG_MAX_FW_TRUST][32];   /* firewall_flowtable_trust: tables whose flowtables leave titer's alone */
+    uint32_t  n_fw_trust;
     uint32_t  fw_mark;              /* the packet mark of TPROXY (default 0x7469) */
     uint32_t  fw_table;             /* the policy routing table of TPROXY (default 29801) */
     uint8_t   forwarding;           /* bit 0: net.ipv4.ip_forward=1, bit 1: net.ipv6.conf.all.forwarding=1 */

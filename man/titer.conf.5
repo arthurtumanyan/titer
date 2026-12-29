@@ -2306,6 +2306,19 @@ runs, or it fails. The rules of the router's other tables, and counters and traf
 do not see the server's packets of these connections, but at the connection's end. One that is cut stops within about a
 second. Default: no flowtable.
 .TP
+.BR firewall_flowtable_trust " TABLE..."
+Build feature handover: 1 to 8 tables of nftables, by name without the family, whose flowtables titer leaves alone. As a rule
+nothing is handed over while a table other than titer's has a flowtable (see
+.BR handover ),
+since its rules can send a connection past titer before its first bytes are read. A table named here is one whose rules do not:
+ahead of each
+.B flow add
+of its chains stands
+.BR "ct label 125 accept" ,
+125 being the label of the connections titer reads or has handed over. The router's other traffic then goes on through that
+flowtable. titer checks it now and then: when it finds a connection of its own there, it logs so, cuts what it has handed over
+and trusts no table until the next reload. Default: none.
+.TP
 .BR forwarding " no|ipv4|ipv6|yes"
 Build feature firewall: IP forwarding for the clients of a router, set by
 .B titer system apply

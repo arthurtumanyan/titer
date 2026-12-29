@@ -727,6 +727,9 @@ if "$BIN" -V | grep -q '^features:.* handover'; then
     if ! tconf "$HL${HF}firewall_flowtable eth0 eth1\n" && grep -q "'eth1' is one of firewall_interfaces" "$T/t.out"; then ok; else bad "a flowtable of the LAN's interface"; fi
     if ! tconf "${HL}firewall yes\nfirewall_interfaces br-lan*\nfirewall_flowtable br-lan0\n" && grep -q "'br-lan0' is one of firewall_interfaces" "$T/t.out"; then ok; else bad "a flowtable of an interface a prefix covers"; fi
     if ! tconf "${HL}firewall yes\nfirewall_interfaces any\nfirewall_flowtable eth0\n" && grep -q "'eth0' is one of firewall_interfaces" "$T/t.out"; then ok; else bad "a flowtable with any"; fi
+    if tconf "$HL${HF}firewall_flowtable_trust box fw4\n"; then ok; else bad "firewall_flowtable_trust"; fi
+    if ! tconf "$HL${HF}firewall_flowtable_trust inet:box\n" && grep -q "firewall_flowtable_trust 'inet:box': expected a table's name" "$T/t.out"; then ok; else bad "a table to trust with its family"; fi
+    if ! tconf "listen 0.0.0.0:299 transparent\n${HF}firewall_flowtable_trust box\n" && grep -q 'firewall_flowtable_trust needs a listener' "$T/t.out"; then ok; else bad "a table to trust without handover"; fi
     if ! tconf "$HL${HF}firewall_flowtable eth*\n"; then ok; else bad "a flowtable of a prefix"; fi
     show() { "$BIN" system show -c "$T/t.conf" > "$T/show.$1"; }
     if tconf "$HL$HF" && show ho && [ "$(grep -c 'queue flags bypass to 29801$' "$T/show.ho")" = 2 ] &&
