@@ -969,6 +969,30 @@ static void after_the_hello(void)
     }
 }
 
+/* an Initial in a datagram, by the headers alone */
+static void has_initial(void)
+{
+    /* proves: F-QUIC-RELAY */
+    uint8_t d[4096], fr[8] = { 1 };
+    for (int v = 0; v < 2; v++) {
+        uint32_t ver = v ? QUIC_V2 : QUIC_V1;
+        size_t n = build(d, ver, NULL, 0, 0, 1, fr, 1);
+        CHECK(quic_has_initial(d, n) && !quic_has_initial(d, 0) && !quic_has_initial(d, 5));
+        memset(d + n, 0, 20);
+        CHECK(quic_has_initial(d, n + 20));
+        d[1] ^= 0x80;                                      /* another version */
+        CHECK(!quic_has_initial(d, n));
+        size_t h1 = header(d, v ? 0xf0 : 0xe0, ver, DCID, sizeof DCID, 50);     /* Handshake, 0-RTT */
+        h1 += header(d + h1, v ? 0xe0 : 0xd0, ver, DCID, sizeof DCID, 30);
+        CHECK(!quic_has_initial(d, h1));
+        n = build(d + h1, ver, (const uint8_t *)"another1", 8, 0, 1, fr, 1);
+        CHECK(quic_has_initial(d, h1 + n));
+        h1 = header(d, v ? 0xc0 : 0xf0, ver, DCID, sizeof DCID, 50);            /* a Retry: nothing behind it */
+        build(d + h1, ver, NULL, 0, 0, 1, fr, 1);
+        CHECK(!quic_has_initial(d, h1 + n));
+    }
+}
+
 /* an Initial under a connection ID that a server chose: of any length, read when the caller says so */
 static void short_id(void)
 {
@@ -997,6 +1021,7 @@ int main(void)
     retries();
     crypto_edges();
     after_the_hello();
+    has_initial();
     short_id();
     return T_DONE();
 }

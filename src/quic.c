@@ -203,7 +203,6 @@ void quic_hello_init(quic_hello_state *s)
     s->dcid_len = 0;
     s->need = 0;
     s->pns = 0;
-    s->small = false;
     memset(s->seen, 0, sizeof s->seen);
 }
 
@@ -253,7 +252,6 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
     if (s->result != QUIC_MORE)
         return s->result;
     bool first = s->version == 0, used = false, small = false;
-    s->small = false;
     const uint8_t *fdcid = NULL;     /* the connection ID of the datagram's first packet */
     size_t fdcid_len = 0;
     rd_t r = rd_init(dgram, len);
@@ -288,7 +286,7 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
          * ClientHellos: Initials in datagrams below 1200 bytes, a packet number used before
          * (numbers from 64 on are not expected before the hello is complete: refused below) */
         if (len < QUIC_MIN_DGRAM) {
-            small = s->small = true;
+            small = true;
             continue;
         }
         if (!s->version)
@@ -365,6 +363,16 @@ int quic_hello_again(quic_hello_state *s, quic_hello_state *second, const uint8_
         if (seen(second, i))            /* came before it: nothing follows a second ClientHello */
             rc = QUIC_MALFORMED;
     return finish(second, rc);
+}
+
+bool quic_has_initial(const uint8_t *dgram, size_t len)
+{
+    rd_t r = rd_init(dgram, len);
+    packet k;
+    while (rd_left(&r) && next_packet(&r, &k) == P_READ)
+        if (k.initial)
+            return true;
+    return false;
 }
 
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len)

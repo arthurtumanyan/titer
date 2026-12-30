@@ -815,5 +815,5 @@ src/account.c:account_top:gt->ge | for (size_t k = have; k > 1; k--) {     /* he
 src/util.c:addr_is_local:false->true:2 | return false; | reached only when socket() fails (no descriptors), which tests do not provoke
 src/sysd.c:listen_fds:lt->le | while (k < c->n_listeners && !((c->listeners[k].mode == LM_DNS || c->listeners[k].mode == LM_QUIC) && | the entry after the last listener is zero (no address: no match); with all 32 the read past the array reaches n_listeners in the place of the address family, a count of 32 that is no family of a socket from systemd
 src/quic.c:crypto_same:lt->le | size_t in = off < s->need ? s->need - (size_t)off : 0; | at off == need both give 0: nothing is compared
-src/quic.c:crypto_same:lt->le | return memcmp(s->buf + (in ? off : 0), d, n < in ? n : in) == 0 ? QUIC_MORE : QUIC_MALFORMED; | n == in and in are the same length
+src/quic.c:crypto_same:lt->le | if (memcmp(s->buf + (in ? off : 0), d, n < in ? n : in) != 0) | n == in and in are the same length
 src/quicrelay.c:decide_on:false->true | return false; | reached only when malloc() fails, which tests do not provoke

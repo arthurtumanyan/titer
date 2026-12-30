@@ -138,7 +138,7 @@ static climit *g_climit, *g_hellos;
 static uint32_t g_climit_max, g_climit_cap;     /* what g_climit was set to */
 static uint8_t g_buf[65536], g_scratch[65536];
 static res_done_q g_resq = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = -1 };    /* names resolved for flows */
-static quic_hello_state g_probe;          /* new_connection(): a reader for one datagram */
+static quic_hello_state g_probe;          /* new_connection(): the hello decided on */
 
 /* The counters for the metrics: written by the quic thread, read by the admin thread. */
 const char *const quic_result_name[QR_COUNT] = { "closed", "denied", "refused", "loop", "no-destination", "bad-hello",
@@ -1277,9 +1277,10 @@ static bool same_request(const flow *f, const tls_hello *th)
  * versions or DCIDs (coalesced_alike). Datagrams below 1200 bytes are read like the others: a server that does not
  * discard them (RFC 9000 section 14.1) would read a hello titer skipped.
  *
- * On a flow decided as plain UDP any Initial that authenticates under its own DCID is a connection (a datagram of junk
- * first would otherwise let any QUIC hello through a 'proto udp' rule). A DCID of any length is read: the one a server
- * chose for its Retry may be shorter than 8 bytes. */
+ * On a flow decided as plain UDP every Initial of version 1 or 2 is dropped, the first datagram's included: a datagram
+ * of junk first would otherwise let any QUIC hello through a 'proto udp' rule. It need not open: one with the keys of a
+ * connection on another flow, under the connection ID the server gave the client there, opens for that server alone and
+ * may bring it the part of a hello it is missing. */
 static bool new_connection(flow *f, const uint8_t *d, size_t n)
 {
     static tls_hello th;
@@ -1301,12 +1302,7 @@ static bool new_connection(flow *f, const uint8_t *d, size_t n)
             rc = f->hello2->result = QUIC_MALFORMED;
         return rc < 0;
     }
-    quic_hello_init(&g_probe);
-    g_probe.any_dcid = true;
-    int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
-    if (rc == QUIC_IGNORED)             /* authenticated in a datagram below 1200 bytes: skipped by */
-        return g_probe.small;           /* the reader as by a conforming server, still another one */
-    return rc != QUIC_NOT_QUIC && rc != QUIC_UNKNOWN_VER;
+    return quic_has_initial(d, n);
 }
 
 /* A server's Retry on a relayed QUIC flow: the client's next Initials come under the Retry's

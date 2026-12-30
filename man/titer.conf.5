@@ -296,6 +296,9 @@ The later Initials of the connection decided on, also those under the connection
 they repeat the ClientHello titer read; one that the keys of the connection do not open is dropped.
 A second ClientHello, which a server asks for with a TLS HelloRetryRequest, is relayed when it has the server name, the
 ALPN protocols and the ECH extension (or none) of the first one, and dropped otherwise.
+A flow decided as
+.B proto udp
+relays no Initial of version 1 or 2, whether titer can open it or not.
 On a flow decided as QUIC, a long-header datagram of a version titer does not read (draft-29, gQUIC, any other) is
 dropped the same way, under any Destination Connection ID, the one decided on included: its hello cannot be read.
 So is a datagram that coalesces, behind its first packet, a packet of another version or Destination Connection ID.

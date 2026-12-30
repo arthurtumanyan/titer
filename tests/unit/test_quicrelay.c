@@ -416,6 +416,53 @@ static void server_id(void)
     }
 }
 
+/* A flow decided as plain UDP: no Initial of version 1 or 2 goes on, whether titer can open it or not. One under the
+ * connection ID a server gave the client on another flow, with that connection's keys, would give the server a part
+ * of a hello no rule saw. */
+static void udp_initials(void)
+{
+    /* proves: F-QUIC-RELAY */
+    static const uint8_t sid[20] = { 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 };
+    static uint8_t o[1200], junk[1200], fr[64];
+    int sp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+    flow *f = calloc(1, sizeof *f);
+    f->sfd = sp[0];
+    f->state = F_RELAY;
+    f->proto = P_UDP;
+    size_t fl = crypto_fr(fr, 200, (const uint8_t *)"badsite.com", 11);
+    static const uint8_t idl[] = { 0, 1, 8, 20 };
+    for (int v = 0; v < 2; v++)
+        for (int i = 0; i < 4; i++) {
+            initial_keyed(o, v ? QUIC_V2 : QUIC_V1, t_id, 8, sid, idl[i], 1, fr, fl, sizeof o);
+            CHECK(!goes_on(f, sp[1], o, sizeof o));
+            size_t n = initial_keyed(o, v ? QUIC_V2 : QUIC_V1, t_id, 8, sid, idl[i], 1, fr, fl, 0);
+            CHECK(n < 100 && !goes_on(f, sp[1], o, n));     /* a small datagram */
+        }
+    /* behind a Handshake packet */
+    size_t h = long_head(o, 0xe0, sid, 8);
+    o[h++] = 0;                                         /* SCID length, length 32 */
+    o[h++] = 0x40;
+    o[h++] = 32;
+    memset(o + h, 0x33, 32);
+    h += 32;
+    CHECK(goes_on(f, sp[1], o, h));                     /* alone: it carries no hello */
+    size_t n = initial_keyed(o + h, QUIC_V1, t_id, 8, sid, 8, 1, fr, fl, 0);
+    CHECK(!goes_on(f, sp[1], o, h + n));
+    /* what is no Initial goes on: other data, a short header, one cut short, another version */
+    memset(junk, 0x5a, sizeof junk);
+    CHECK(goes_on(f, sp[1], junk, sizeof junk));
+    memset(junk, 0xff, sizeof junk);
+    CHECK(goes_on(f, sp[1], junk, sizeof junk));
+    n = initial_keyed(o, QUIC_V1, t_id, 8, sid, 8, 1, fr, fl, 0);
+    CHECK(goes_on(f, sp[1], o, n - 1));
+    o[1] = 0xff;
+    CHECK(goes_on(f, sp[1], o, n));
+    close(sp[0]);
+    close(sp[1]);
+    free(f);
+}
+
 /* An Initial under the DCID and version decided on: relayed while it repeats the hello decided on, dropped when it
  * carries another one or does not open; from the client on a relayed flow, among what was held until the decision, and
  * under a Retry's connection ID. */
@@ -1270,6 +1317,7 @@ int main(void)
     other_connection();
     same_id();
     server_id();
+    udp_initials();
     retries();
     holds();
     decision();

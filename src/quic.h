@@ -43,8 +43,6 @@ typedef struct {
     uint8_t    iv[12];
     uint32_t   need;                 /* 0 until the handshake header is in, then 4 + body length */
     uint64_t   pns;                  /* packet numbers 0..63 already used (RFC 9000 section 12.3) */
-    bool       small;                /* the last feed authenticated an Initial in a datagram below
-                                      * QUIC_MIN_DGRAM and skipped it */
     uint8_t    seen[QUIC_HELLO_MAX / 8];
     uint8_t    buf[QUIC_HELLO_MAX];
 } quic_hello_state;
@@ -77,6 +75,10 @@ void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid
  *   below 0        it could give the server a ClientHello that was not read */
 int quic_hello_again(quic_hello_state *s, quic_hello_state *second, const uint8_t *dgram, size_t len, uint8_t *scratch,
                      tls_hello *h);
+
+/* Does a datagram hold an Initial of version 1 or 2, as a server would find it (also behind another packet)? Only the
+ * headers are read. */
+bool quic_has_initial(const uint8_t *dgram, size_t len);
 
 /* Version of a long-header datagram, 0 for a short header or a datagram too short. */
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len);
