@@ -1271,7 +1271,9 @@ static bool same_request(const flow *f, const tls_hello *th)
  * client's packets in the negotiated version carry the server's connection ID. A long header of any other version
  * (draft-29, gQUIC) is dropped, since its hello cannot be read, and so is a datagram that coalesces packets of several
  * versions or DCIDs (coalesced_alike). Datagrams below 1200 bytes are read like the others: a server that does not
- * discard them (RFC 9000 section 14.1) would read a hello titer skipped.
+ * discard them (RFC 9000 section 14.1) would read a hello titer skipped. A header of
+ * version 1 or 2 that cannot be read (cut short, a connection ID of more than 20 bytes, a Length beyond the datagram)
+ * has its datagram dropped on both kinds of flow: a conforming server discards the packet, titer cannot read on behind it.
  *
  * On a flow decided as plain UDP every Initial of version 1 or 2 is dropped, the first datagram's included: a datagram
  * of junk first would otherwise let any QUIC hello through a 'proto udp' rule. It need not open: one with the keys of a

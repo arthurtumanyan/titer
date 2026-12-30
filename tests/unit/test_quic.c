@@ -962,10 +962,12 @@ static void after_the_hello(void)
         n += 1200;
         quic_hello_init(&st);
         CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);
-        /* a header cut anywhere, or a Length beyond the datagram: no packet, for a server neither */
+        /* a header cut behind the version, or a Length beyond the datagram: refused, a server could read what there is */
         n = build(d, ver, NULL, 0, 0, 2, fr, fl);
-        for (size_t i = 0; i < n; i++)
-            CHECK(again(d, i));
+        for (size_t i = 0; i < n; i++) {
+            CHECK_EQ(again(d, i), i < 5);
+            CHECK_EQ(quic_has_initial(d, i), i >= 5);
+        }
     }
 }
 
@@ -977,7 +979,7 @@ static void has_initial(void)
     for (int v = 0; v < 2; v++) {
         uint32_t ver = v ? QUIC_V2 : QUIC_V1;
         size_t n = build(d, ver, NULL, 0, 0, 1, fr, 1);
-        CHECK(quic_has_initial(d, n) && !quic_has_initial(d, 0) && !quic_has_initial(d, 5));
+        CHECK(quic_has_initial(d, n) && !quic_has_initial(d, 0) && !quic_has_initial(d, 4));
         memset(d + n, 0, 20);
         CHECK(quic_has_initial(d, n + 20));
         d[1] ^= 0x80;                                      /* another version */
@@ -1012,6 +1014,58 @@ static void short_id(void)
     }
 }
 
+/* a connection ID of more than 20 bytes: a server has to discard the packet (RFC 9000 section 17.2), one that does not reads
+ * on where titer cannot, so the datagram is refused */
+static void long_id(void)
+{
+    /* proves: F-QUIC-RELAY */
+    static const uint8_t id[21] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    uint8_t fr[512], d[4096], other[512];
+    get_hello();
+    memcpy(other, hello, hello_len);
+    other[hello_len - 1] ^= 1;
+    for (int v = 0; v < 2; v++) {
+        uint32_t ver = v ? QUIC_V2 : QUIC_V1;
+        uint8_t hs = v ? 0xf0 : 0xe0;
+        size_t fl = crypto_frame(fr, 0, hello, hello_len), n = build(d, ver, NULL, 0, 0, 2, fr, fl), h1;
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_OK);
+        quic_hello_whole(&st2, st.version, st.dcid, st.dcid_len, st.buf, st.need);
+        /* the source connection ID, on the Initial itself */
+        for (scid_len = 20; scid_len <= 21; scid_len++) {
+            n = build(d, ver, NULL, 0, 1, 2, fr, fl);
+            CHECK_EQ(again(d, n), scid_len == 20);
+            CHECK(quic_has_initial(d, n));
+            quic_hello_init(&st);                          /* a flow's first datagram: decided as plain UDP */
+            CHECK_EQ(feed(&st, d, n), scid_len == 20 ? QUIC_OK : QUIC_NOT_QUIC);
+        }
+        scid_len = 3;
+        /* the destination connection ID, on a packet before an Initial with another hello */
+        for (size_t len = 20; len <= 21; len++) {
+            h1 = header(d, hs, ver, id, len, 50);
+            CHECK_EQ(again(d, h1), len == 20);
+            CHECK_EQ(quic_has_initial(d, h1), len == 21);
+            n = build(d + h1, ver, NULL, 0, 1, 2, fr, crypto_frame(fr, 0, other, hello_len));
+            CHECK(!again(d, h1 + n));
+            CHECK(quic_has_initial(d, h1 + n));
+        }
+        /* behind the Initial that is read first, and in a later datagram before the hello is whole */
+        fl = crypto_frame(fr, 0, hello, hello_len);
+        n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+        h1 = header(d + n, hs, ver, id, 21, 1200);
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n + h1), QUIC_MALFORMED);
+        n = build(d, ver, NULL, 0, 0, 2, fr, crypto_frame(fr, 0, hello, 100));
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_MORE);
+        h1 = header(d, hs, ver, id, 21, 1200);
+        CHECK_EQ(feed(&st, d, h1), QUIC_MALFORMED);
+        /* another version: its IDs may be longer */
+        d[1] ^= 0x80;
+        CHECK(!quic_has_initial(d, h1));
+    }
+}
+
 int main(void)
 {
     crypto_vectors();
@@ -1023,5 +1077,6 @@ int main(void)
     after_the_hello();
     has_initial();
     short_id();
+    long_id();
     return T_DONE();
 }

@@ -298,7 +298,10 @@ A second ClientHello, which a server asks for with a TLS HelloRetryRequest, is r
 ALPN protocols and the ECH extension (or none) of the first one, and dropped otherwise.
 A flow decided as
 .B proto udp
-relays no Initial of version 1 or 2, whether titer can open it or not.
+relays no Initial of version 1 or 2, whether titer can open it or not, except one behind a packet of another version.
+A datagram with a packet of version 1 or 2 whose header cannot be read (cut short, a connection ID of more than 20 bytes,
+a length beyond the datagram) is dropped on both kinds of flow, with the same exception: a conforming server discards
+that packet, one that does not could read a hello in it or behind it.
 On a flow decided as QUIC, a long-header datagram of a version titer does not read (draft-29, gQUIC, any other) is
 dropped the same way, under any Destination Connection ID, the one decided on included: its hello cannot be read.
 So is a datagram that coalesces, behind its first packet, a packet of another version or Destination Connection ID.

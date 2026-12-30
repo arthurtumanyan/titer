@@ -41,7 +41,7 @@ static void expand_label(const uint8_t secret[SHA256_DIGEST_LEN], const char *la
 void quic_initial_keys(quic_hello_state *s, uint32_t version, const uint8_t *dcid, size_t dcid_len)
 {
     s->dcid_len = (uint8_t)dcid_len;
-    memcpy(s->dcid, dcid, dcid_len);
+    memmove(s->dcid, dcid, dcid_len);  /* dcid may be s->dcid (quic_hello_again) */
     bool v2 = version == QUIC_V2;
     uint8_t init[SHA256_DIGEST_LEN], client[SHA256_DIGEST_LEN], k[AES128_KEY_LEN];
     hkdf_extract(v2 ? salt_v2 : salt_v1, sizeof salt_v1, s->dcid, s->dcid_len, init);
@@ -208,6 +208,8 @@ void quic_hello_init(quic_hello_state *s)
 
 static int finish(quic_hello_state *s, int rc)
 {
+    if (!s->version)
+        s->dcid_len = 0;              /* no Initial authenticated: the flow has no connection ID */
     s->result = rc;
     return rc;
 }
@@ -221,8 +223,10 @@ typedef struct {
     rd_t     dcid, body;                /* body: from the packet number on */
 } packet;
 /* P_END: a short header, which runs to the datagram's end, a Retry (no Length field: nothing after it can be found)
- * or what does not parse */
-enum { P_END, P_READ, P_OTHER_VER };
+ * or no version. P_BAD: a header of version 1 or 2 that cannot be read: cut short, a connection ID of more than
+ * QUIC_CID_MAX bytes, a token or a Length beyond the datagram. A conforming server discards the packet, but one that
+ * does not reads what titer cannot, in it or behind it */
+enum { P_END, P_READ, P_OTHER_VER, P_BAD };
 
 static int next_packet(rd_t *r, packet *k)
 {
@@ -234,17 +238,17 @@ static int next_packet(rd_t *r, packet *k)
     if (k->ver != QUIC_V1 && k->ver != QUIC_V2)
         return P_OTHER_VER;
     if (!rd_vec8(r, &k->dcid) || k->dcid.len > QUIC_CID_MAX || !rd_vec8(r, &scid) || scid.len > QUIC_CID_MAX)
-        return P_END;
+        return P_BAD;
     unsigned type = k->b0 >> 4 & 3, retry = k->ver == QUIC_V2 ? 0 : 3;
     k->initial = type == (k->ver == QUIC_V2 ? 1u : 0u);
     if (type == retry)
         return P_END;
     if (k->initial && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen)))
-        return P_END;
+        return P_BAD;
     if (!rd_varint(r, &plen) || plen > rd_left(r))
-        return P_END;
+        return P_BAD;
     k->hlen = r->pos - k->start;
-    return rd_sub(r, (size_t)plen, &k->body) ? P_READ : P_END;
+    return rd_sub(r, (size_t)plen, &k->body) ? P_READ : P_BAD;
 }
 
 int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch, tls_hello *h)
@@ -262,6 +266,8 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
                 return finish(s, QUIC_UNKNOWN_VER);
             break;
         }
+        if (got == P_BAD)               /* a flow's first packet: no QUIC, as whatever else does not parse */
+            return finish(s, first && k.start == 0 ? QUIC_NOT_QUIC : QUIC_MALFORMED);
         const rd_t dcid = k.dcid;
         if (!fdcid) {
             fdcid = rd_ptr(&dcid);
@@ -339,6 +345,8 @@ int quic_hello_again(quic_hello_state *s, quic_hello_state *second, const uint8_
         uint64_t pn;
         if (got == P_OTHER_VER)
             return QUIC_UNKNOWN_VER;
+        if (got == P_BAD)
+            return QUIC_MALFORMED;
         if (!k.initial)
             continue;
         if (k.ver != s->version)
@@ -369,8 +377,8 @@ bool quic_has_initial(const uint8_t *dgram, size_t len)
 {
     rd_t r = rd_init(dgram, len);
     packet k;
-    while (rd_left(&r) && next_packet(&r, &k) == P_READ)
-        if (k.initial)
+    for (int got; rd_left(&r) && ((got = next_packet(&r, &k)) == P_READ || got == P_BAD);)
+        if (got == P_BAD || k.initial)
             return true;
     return false;
 }

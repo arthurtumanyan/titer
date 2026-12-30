@@ -76,8 +76,9 @@ void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid
 int quic_hello_again(quic_hello_state *s, quic_hello_state *second, const uint8_t *dgram, size_t len, uint8_t *scratch,
                      tls_hello *h);
 
-/* Does a datagram hold an Initial of version 1 or 2, as a server would find it (also behind another packet)? Only the
- * headers are read. */
+/* Does a datagram hold an Initial of version 1 or 2, also behind other packets of these versions? Only the headers are
+ * read; the walk ends at a packet of another version, whose length is not known. True also for a header of these versions
+ * that cannot be read (cut short, a connection ID of more than QUIC_CID_MAX bytes, a Length beyond the datagram). */
 bool quic_has_initial(const uint8_t *dgram, size_t len);
 
 /* Version of a long-header datagram, 0 for a short header or a datagram too short. */

@@ -449,13 +449,18 @@ static void udp_initials(void)
     CHECK(goes_on(f, sp[1], o, h));                     /* alone: it carries no hello */
     size_t n = initial_keyed(o + h, QUIC_V1, t_id, 8, sid, 8, 1, fr, fl, 0);
     CHECK(!goes_on(f, sp[1], o, h + n));
-    /* what is no Initial goes on: other data, a short header, one cut short, another version */
+    /* behind one with a connection ID of 21 bytes, which titer does not read past */
+    static const uint8_t id21[21] = { 0x91 };
+    h = long_head(o, 0xe0, id21, 21);
+    memset(o + h, 0, 60);
+    CHECK(!goes_on(f, sp[1], o, h + 60));
+    /* what is no Initial goes on: other data, a short header, another version; one cut short does not */
     memset(junk, 0x5a, sizeof junk);
     CHECK(goes_on(f, sp[1], junk, sizeof junk));
     memset(junk, 0xff, sizeof junk);
     CHECK(goes_on(f, sp[1], junk, sizeof junk));
     n = initial_keyed(o, QUIC_V1, t_id, 8, sid, 8, 1, fr, fl, 0);
-    CHECK(goes_on(f, sp[1], o, n - 1));
+    CHECK(!goes_on(f, sp[1], o, n - 1));
     o[1] = 0xff;
     CHECK(goes_on(f, sp[1], o, n));
     close(sp[0]);
@@ -984,6 +989,29 @@ static void decision(void)
         f->dst = sa;
         f->state = F_RESOLVE;
         same_id_held(f, srv);
+        flow_free(f, NULL);
+        free_dead();
+    }
+    /* no Initial that opens, then a header that cannot be read: plain UDP, whose flow keeps no connection ID and drops
+     * an Initial with those keys too */
+    f = flow_new(1, &p, &o, &o);
+    CHECK(f != NULL);
+    if (f) {
+        static const uint8_t id21[21] = { 0x91 }, sid[8] = { 0x92 };
+        static uint8_t d[1300], fr[64];
+        uint8_t got[2048];
+        tls_hello th;
+        size_t fl = crypto_fr(fr, 200, (const uint8_t *)"badsite.com", 11), n = initial(d, cid, 8, 0, fr, fl, 1200);
+        d[n - 1] ^= 1;
+        n += long_head(d + n, 0xe0, id21, 21);
+        CHECK(quic_hello_feed(f->qs, d, n, g_scratch, &th) < 0 && !f->qs->version && !f->qs->dcid_len);
+        f->proto = P_UDP;
+        f->dst = sa;
+        decided(f, NULL);
+        CHECK(f->state == F_RELAY && !f->dcid_len);
+        n = initial_keyed(d, QUIC_V1, cid, 8, sid, 8, 1, fr, fl, 0);
+        from_client(f, d, n);
+        CHECK(recv_wait(srv, got, sizeof got, 100) < 0);
         flow_free(f, NULL);
         free_dead();
     }

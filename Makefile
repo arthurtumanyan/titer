@@ -371,7 +371,7 @@ features-labs:
 # every CPU)
 SIZES_JOBS ?= -j$(shell nproc)
 sizes-measure:
-	@set -e; : > build/sizes.new; for p in minimal: "forward:$(PRESET_forward)" "full:$(FULL_FEATURES)"; do set=$${p%%:*}; \
+	@set -e; mkdir -p build; : > build/sizes.new; for p in minimal: "forward:$(PRESET_forward)" "full:$(FULL_FEATURES)"; do set=$${p%%:*}; \
 	  d=build/size-$$set; $(MAKE) -s $(SIZES_JOBS) FEATURES=$$set SMALL=1 WERROR=-Werror OBJDIR=$$d BIN=$$d/titer $$d/titer; \
 	  strip -o build/titer-$$set $$d/titer; feat="$$(build/titer-$$set -V | sed -n 's/^features: //p')"; \
 	  tests/cli/test_features.sh build/titer-$$set "$${p#*:}" | tail -1; test $${PIPESTATUS[0]} -eq 0; \
