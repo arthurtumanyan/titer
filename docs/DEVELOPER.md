@@ -212,7 +212,7 @@ titer is free software under the GNU Affero General Public License, version 3 on
 | `src/titer.h` | version and shared macros |
 | `src/rd.h` | bounds-checked big-endian reader used by every wire parser |
 | `src/hostname.c` | hostname validation and normalization |
-| `src/tls_hello.c` | TLS ClientHello parser (record reassembly, SNI, ALPN, versions, ECH, sigalgs) |
+| `src/tls_hello.c` | TLS ClientHello parser (record reassembly, SNI, ALPN, versions, ECH, sigalgs); `tls_again_feed()`: the hellos after the first on a relayed connection, looked at in both directions until the server's ServerHello other than a HelloRetryRequest (`conn.again` of proxy.c, freed there; `pump` looks at the bytes with MSG_PEEK before splice(2), in its buffer where there is no pipe, and SO_SPLICE begins after it) |
 | `src/ja4.c` | JA4 fingerprint |
 | `src/http_host.c` | HTTP/1.x request-line and Host header parser; Via: titer's own name found, the entries collected; `target_auth` marks a request addressed to a proxy (CONNECT, absolute-form), whose `port` is the target's: the port of a request a transparent listener catches on its way to another proxy |
 | `src/vendor/sha256.c` | SHA-256 (FIPS 180-4) |

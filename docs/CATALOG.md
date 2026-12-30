@@ -42,7 +42,7 @@ host new.example tls 1.3 ech yes => 2
 host web.example alpn h2,http/1.1 => 3
 ```
 
-IDs: F-TLS-ALPN, F-TLS-VERSION, F-TLS-ECH, F-TLS-REASSEMBLY, F-TLS-LIMITS, F-TLS-STRICT, F-TLS-SSL2, F-TLS-MORE. More: DEVELOPER.md "Parsers".
+IDs: F-TLS-ALPN, F-TLS-VERSION, F-TLS-ECH, F-TLS-REASSEMBLY, F-TLS-LIMITS, F-TLS-STRICT, F-TLS-SSL2, F-TLS-MORE, F-TLS-AGAIN. More: DEVELOPER.md "Parsers".
 
 ### JA4 fingerprints
 

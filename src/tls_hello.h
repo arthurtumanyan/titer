@@ -64,6 +64,39 @@ const uint8_t *tls_hello_alpn_first(const tls_hello *h, size_t *n);
 /* Does the ALPN list contain proto? */
 bool tls_hello_alpn_has(const tls_hello *h, const char *proto);
 
+/* Whether a second hello asks for what the first one did, as RFC 8446 section 4.1.2 requires of the hello after a
+ * HelloRetryRequest: the same server name and ALPN list, an ECH extension in both or in neither. */
+bool tls_hello_same(const tls_hello *a, const tls_hello *b);
+
+/* A TLS connection decided by its first ClientHello, followed until no other hello can reach the server: until the
+ * server's ServerHello other than a HelloRetryRequest. Every handshake message of the client before that has to be a
+ * ClientHello that repeats the first (tls_hello_same). Both directions are given in the order they are relayed, the
+ * client's from its first byte (the first hello included), each piece before it is sent on. */
+#define TLS_AGAIN_CLIENT 0
+#define TLS_AGAIN_SERVER 1
+enum tls_again_status {
+    TLS_AGAIN_GO   = 0,    /* these bytes may go on; the next ones have to be looked at as well */
+    TLS_AGAIN_DONE = 1,    /* the server has answered: nothing more to look at in either direction */
+    TLS_AGAIN_BAD  = -1,   /* another hello, or one that cannot be read: these bytes must not be sent on */
+};
+typedef struct {
+    uint8_t  rh[2][5];     /* by direction: the header of the current record, rhn bytes of it read */
+    uint8_t  rhn[2];
+    uint16_t left[2];      /* bytes of that record still to come */
+    bool     lost;         /* the server's bytes are not TLS records: only the client's are looked at */
+    uint8_t  mh[2][38];    /* the start of the current handshake message: the client's 4 bytes of header, the
+                            * server's up to the end of a ServerHello's random */
+    uint8_t  mhn[2];
+    uint32_t skip;         /* the rest of the server's current message */
+    uint8_t *msg;          /* the client's current message, have of its need bytes */
+    uint32_t have, need;
+    uint8_t *first;        /* the first hello, as a handshake message */
+    uint32_t first_len;
+    uint32_t ahead[2];     /* for the caller: bytes looked at and not yet taken from the socket */
+} tls_again;
+int tls_again_feed(tls_again *t, int dir, const uint8_t *p, size_t n);
+void tls_again_free(tls_again *t);      /* t from calloc, or NULL */
+
 /* JA4 fingerprint (FoxIO JA4 specification), NUL-terminated, JA4_LEN chars. */
 void ja4_compute(const tls_hello *h, char out[JA4_LEN + 1]);
 

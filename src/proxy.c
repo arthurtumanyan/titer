@@ -166,6 +166,7 @@ typedef struct conn {
     uint32_t  blen, boff;
     rhold     h_cu, h_uc;         /* what holds each direction's bytes (rhold) */
     uint32_t  pend_cu, pend_uc;   /* bytes sitting in each */
+    tls_again *again;             /* TLS relayed as it is: until the server's ServerHello, else NULL */
     bool      eof_c, eof_u, shut_u, shut_c;
     bool      fin_left;             /* spliced: client bytes the server had not acknowledged when it ended its side */
     uint32_t  ev[2];              /* events currently registered, by side (client, upstream) */
@@ -189,6 +190,7 @@ typedef struct conn {
     struct sockaddr_storage orig; /* where the client wanted to go (or the PROXY header said) */
     bool      pp_done;            /* PROXY header read (listeners with proxy_protocol) */
     bool      limit_held;         /* counted in the per-client table under limit_addr */
+    bool      has_cbind;          /* 'bind classifier' gave cbind */
     uint32_t  up_overhead;        /* PROXY header bytes at the start of buf, not counted in "up" */
     uint8_t   limit_addr[16];
     /* upstream lists and 'via' */
@@ -207,8 +209,7 @@ typedef struct conn {
     bool      rl_block[2];        /* reading that direction waits for the limit */
     uint64_t  wake_ms;            /* when a waiting direction may read again */
     /* 'bind classifier' */
-    bool      has_cbind;
-    struct sockaddr_storage cbind;
+    struct sockaddr_storage cbind;     /* has_cbind */
     /* explicit proxy (listen ... proxy) */
     bool      px_connect;         /* a CONNECT tunnel */
     bool      px_named;           /* px_target is a name (not an address), resolved by titer or a 'via' proxy */
@@ -830,6 +831,8 @@ static void conn_free(worker *w, conn *c, const char *result, bool reset_c, bool
     c->px_alt = NULL;
     free(c->hf);
     c->hf = NULL;
+    tls_again_free(c->again);
+    c->again = NULL;
     if (FEAT_socks && c->udp)
         udp_close_all(w, c);
     /* the slot is free before the client can see the close (and before the access-log line) */
@@ -2633,6 +2636,32 @@ static bool internal_connect(worker *w, conn *c, size_t head, int early)
     return true;
 }
 
+/* A TLS connection relayed as it is was decided by its first ClientHello, and the server may read a second one (after
+ * a HelloRetryRequest, RFC 8446 4.1.4): both directions are looked at before they are sent on until the server's
+ * ServerHello, and a hello that asks for something else ends the connection (pump). What was read behind the first
+ * hello counts too. False: the connection is gone. */
+static void again_refused(const conn *c)
+{
+    log_info("refusing a TLS connection for %s: a later ClientHello differs from the first or cannot be read",
+             c->host[0] ? c->host : "-");
+}
+
+static bool again_begin(worker *w, conn *c)
+{
+    if (c->proto != P_TLS || !c->hello_tls || !c->buf)
+        return true;
+    if (!(c->again = calloc(1, sizeof *c->again))) {
+        log_error("relay: out of memory");
+        conn_free(w, c, "error", true, true);
+        return false;
+    }
+    if (tls_again_feed(c->again, TLS_AGAIN_CLIENT, c->buf + c->up_overhead, c->blen - c->up_overhead) == TLS_AGAIN_GO)
+        return true;
+    again_refused(c);
+    conn_free(w, c, "bad-hello", true, true);
+    return false;
+}
+
 static void begin_relay(worker *w, conn *c)
 {
     free(c->via_buf);
@@ -2654,6 +2683,8 @@ static void begin_relay(worker *w, conn *c)
         conn_free(w, c, "error", true, true);
         return;
     }
+    if (!again_begin(w, c))
+        return;
     c->state = CS_RELAY;
     c->last_ms = w->now_ms;
     /* a connection without its timer would never time out, nor be found by titerctl or a drain */
@@ -2694,12 +2725,32 @@ typedef struct {
     atomic_uint_fast64_t *tat;    /* NULL: no limit */
     uint64_t rate, now_us;
     bool     blocked;             /* out: reading stopped because of the limit */
+    tls_again **again;            /* the connection's (conn.again), and the direction in it: pump only */
+    int      dir;
 } rl_gate;
 
 /* Move data src -> pipe -> dst. Returns -1 on a fatal error. */
 /* pump's failures: on which side the failed call was (errno tells why) */
 #define PUMP_SRC (-1)
 #define PUMP_DST (-2)
+#define PUMP_HELLO (-5)                 /* the client's bytes hold a ClientHello that must not go on (conn.again) */
+
+/* whether conn.again looks at the bytes of this direction (a server that does not answer in TLS: no longer at its) */
+static bool again_looks(const rl_gate *g)
+{
+    return *g->again && !(g->dir == TLS_AGAIN_SERVER && (*g->again)->lost);
+}
+
+/* the bytes of a direction about to be sent on, while conn.again looks at them; false: they must not be */
+static bool again_look(rl_gate *g, const uint8_t *p, size_t n)
+{
+    int rc = tls_again_feed(*g->again, g->dir, p, n);
+    if (rc == TLS_AGAIN_DONE) {
+        tls_again_free(*g->again);
+        *g->again = NULL;
+    }
+    return rc != TLS_AGAIN_BAD;
+}
 
 /* The access-log result of a failed relay call on the client's or the upstream's side: a reset,
  * or a write to a side that is gone (EPIPE), is that side's reset; anything else is logged. */
@@ -2742,6 +2793,25 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
             if (a < want)
                 want = (size_t)a;
         }
+        if (again_looks(g)) {                   /* looked at while they still wait in the socket */
+            uint32_t *ahead = &(*g->again)->ahead[g->dir];
+            if (!*ahead) {
+                uint8_t b[4096];
+                ssize_t k = recv(src, b, want < sizeof b ? want : sizeof b, MSG_PEEK | MSG_DONTWAIT);
+                if (k == 0) {
+                    *eof = true;
+                    return 0;
+                }
+                if (k < 0)
+                    return errno == EAGAIN ? 0 : PUMP_SRC;
+                if (!again_look(g, b, (size_t)k))
+                    return PUMP_HELLO;
+                if (again_looks(g))
+                    *ahead = (uint32_t)k;
+            }
+            if (again_looks(g) && *ahead < want)
+                want = *ahead;                  /* no more than was looked at */
+        }
         ssize_t n = splice(src, NULL, pfd[1], NULL, want, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
         if (n == 0) {
             *eof = true;
@@ -2749,6 +2819,8 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
         }
         if (n < 0)
             return errno == EAGAIN ? 0 : PUMP_SRC;
+        if (again_looks(g))
+            (*g->again)->ahead[g->dir] -= (uint32_t)n;
         if (FEAT_ratelimit && g->tat)
             rl_consume(g->tat, g->rate, (uint64_t)n, g->now_us);
         *pend += (uint32_t)n;
@@ -2854,7 +2926,7 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
                 want = (size_t)a;
         }
 #ifdef RELAY_SPLICE
-        else if (!h->b && !ended) {
+        else if (!h->b && !ended && !again_looks(g)) {
             /* no limit: the kernel moves the bytes from now on, with what the source holds already; its
              * source is readable again only when the splice ends (the end of stream, an error) */
             struct splice sp = { .sp_fd = dst };
@@ -2888,6 +2960,10 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
                 return 0;
             }
             return errno == EAGAIN ? 0 : PUMP_SRC;
+        }
+        if (again_looks(g) && !again_look(g, buf, (size_t)n)) {
+            hold_put(w, h, 0);
+            return PUMP_HELLO;
         }
         if (FEAT_ratelimit && g->tat)
             rl_consume(g->tat, g->rate, (uint64_t)n, g->now_us);
@@ -3302,7 +3378,8 @@ static void relay_once(worker *w, conn *c)
             return;
     }
     uint64_t now_us = c->rl_rate ? mono_us() : 0;
-    rl_gate gu = { c->rl_tat[0], c->rl_rate, now_us, false }, gd = { c->rl_tat[1], c->rl_rate, now_us, false };
+    rl_gate gu = { c->rl_tat[0], c->rl_rate, now_us, false, &c->again, TLS_AGAIN_CLIENT },
+            gd = { c->rl_tat[1], c->rl_rate, now_us, false, &c->again, TLS_AGAIN_SERVER };
     if (hd && !c->switched) {
         if (!c->buf && !(c->upg && !c->rh_done))   /* an upgrade request waits for its answer */
             hdr_up(w, c, &moved, &gu);
@@ -3310,7 +3387,9 @@ static void relay_once(worker *w, conn *c)
             return;
     } else if (!c->buf && !c->hold && !(hd && c->upg && !c->rh_done) &&
                (rc = pump(w, c->cfd, &c->h_cu, &c->pend_cu, c->ufd, &c->eof_c, &c->up, &moved, &gu)) < 0) {
-        conn_free(w, c, side_failed(rc == PUMP_SRC), true, true);
+        if (rc == PUMP_HELLO)
+            again_refused(c);
+        conn_free(w, c, rc == PUMP_HELLO ? "bad-hello" : side_failed(rc == PUMP_SRC), true, true);
         return;
     }
     if (hd && (!c->rh_done || c->ro || (c->rframed && !c->resp_done))) {   /* the response head, before anything is spliced */

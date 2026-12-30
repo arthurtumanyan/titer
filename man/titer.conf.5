@@ -778,6 +778,10 @@ ClientHello, whatever its version and, for an alert, its length, an empty handsh
 before another TLS record, a ClientHello in a record whose version is not 3.x, whatever that version, a record of a version other than
 3.x after another record) is refused at once
 .RB ( bad-hello ).
+A TLS connection that is not intercepted is decided by its first ClientHello. A second one, which a server asks for with
+a TLS HelloRetryRequest, goes on to the server when it has the server name, the ALPN protocols and the ECH extension
+of the first; with another of them, or when it cannot be read, the connection is closed
+.RB ( bad-hello ).
 .TP
 .BI connect_timeout " DURATION"
 Time allowed to connect to the destination (default 5s). With

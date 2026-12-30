@@ -261,8 +261,205 @@ static void hostnames(void)
 #undef HN
 }
 
+/* ---- the hello after a HelloRetryRequest (tls_again_feed) ---- */
+static size_t put_ext(uint8_t *b, uint16_t type, const uint8_t *v, size_t n)
+{
+    b[0] = (uint8_t)(type >> 8), b[1] = (uint8_t)type, b[2] = (uint8_t)(n >> 8), b[3] = (uint8_t)n;
+    memcpy(b + 4, v, n);
+    return n + 4;
+}
+
+/* a ClientHello message with this name (NULL: none), one ALPN protocol (NULL: none), ECH or not, and pad bytes of
+ * padding (what a second hello may change) */
+static size_t mk_hello(uint8_t *m, const char *sni, const char *alpn, bool ech, size_t pad)
+{
+    uint8_t e[1024];
+    size_t n = 4, x;
+    m[n++] = 3, m[n++] = 3;
+    memset(m + n, 7, 32), n += 32;
+    m[n++] = 0;
+    m[n++] = 0, m[n++] = 2, m[n++] = 0x13, m[n++] = 1;
+    m[n++] = 1, m[n++] = 0;
+    x = n, n += 2;
+    if (sni) {
+        size_t l = strlen(sni);
+        e[0] = (uint8_t)((l + 3) >> 8), e[1] = (uint8_t)(l + 3), e[2] = 0, e[3] = (uint8_t)(l >> 8), e[4] = (uint8_t)l;
+        memcpy(e + 5, sni, l);
+        n += put_ext(m + n, 0, e, l + 5);
+    }
+    if (alpn) {
+        size_t l = strlen(alpn);
+        e[0] = 0, e[1] = (uint8_t)(l + 1), e[2] = (uint8_t)l;
+        memcpy(e + 3, alpn, l);
+        n += put_ext(m + n, 16, e, l + 3);
+    }
+    memset(e, 0, sizeof e);
+    if (ech)
+        n += put_ext(m + n, 0xfe0d, e, 10);
+    n += put_ext(m + n, 21, e, pad);
+    m[x] = (uint8_t)((n - x - 2) >> 8), m[x + 1] = (uint8_t)(n - x - 2);
+    m[0] = 1, m[1] = 0, m[2] = (uint8_t)((n - 4) >> 8), m[3] = (uint8_t)(n - 4);
+    return n;
+}
+
+/* the records of a stream, appended to b at *n: v in records of at most `by` bytes */
+static void put_rec(uint8_t *b, size_t *n, uint8_t type, const uint8_t *v, size_t len, size_t by)
+{
+    do {
+        size_t k = len < by ? len : by;
+        b[(*n)++] = type, b[(*n)++] = 3, b[(*n)++] = 3, b[(*n)++] = (uint8_t)(k >> 8), b[(*n)++] = (uint8_t)k;
+        memcpy(b + *n, v, k);
+        *n += k, v += k, len -= k;
+    } while (len);
+}
+
+static const uint8_t hrr_random[32] = { 0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+                                        0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+                                        0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C };
+static size_t mk_server(uint8_t *m, bool retry)
+{
+    memset(m, 0, 60);
+    m[0] = 2, m[3] = 50, m[4] = 3, m[5] = 3;
+    memset(m + 6, 9, 32);
+    if (retry)
+        memcpy(m + 6, hrr_random, 32);
+    return 54;
+}
+
+/* b in pieces of `step` bytes; the first status that is not GO, *at the bytes given before that piece */
+static int feed(tls_again *t, int dir, const uint8_t *b, size_t n, size_t step, size_t *at)
+{
+    for (size_t i = 0; i < n; i += step) {
+        int rc = tls_again_feed(t, dir, b + i, n - i < step ? n - i : step);
+        if (rc != TLS_AGAIN_GO) {
+            *at = i;
+            return rc;
+        }
+    }
+    *at = n;
+    return TLS_AGAIN_GO;
+}
+
+static void second_hello(void)
+{
+    /* proves: F-TLS-AGAIN */
+    static uint8_t m1[2048], m2[2048], c1[8192], c2[8192], s1[8192], s2[8192], x[600];
+    size_t n1 = mk_hello(m1, "good.test", "h2", true, 40), n2, at;
+    uint8_t sv[64];
+    static const struct {
+        const char *what, *sni, *alpn;
+        bool ech;
+        int want;
+    } v[] = {
+        { "the same request", "good.test", "h2", true, TLS_AGAIN_GO },
+        { "the name in other case", "GOOD.test", "h2", true, TLS_AGAIN_GO },
+        { "another name", "evil.test", "h2", true, TLS_AGAIN_BAD },
+        { "no name", NULL, "h2", true, TLS_AGAIN_BAD },
+        { "a name that is none", "good.test\x01", "h2", true, TLS_AGAIN_BAD },
+        { "another protocol", "good.test", "h3", true, TLS_AGAIN_BAD },
+        { "no protocol", "good.test", NULL, true, TLS_AGAIN_BAD },
+        { "no ECH", "good.test", "h2", false, TLS_AGAIN_BAD },
+    };
+    static const size_t steps[] = { 1, 3, 7, 100, 8192 }, recs[] = { 1, 5, 90, 8192 };
+    size_t c1n = 0, s1n = 0, s2n = 0;
+    put_rec(c1, &c1n, 22, m1, n1, 8192);
+    put_rec(s1, &s1n, 22, sv, mk_server(sv, true), 8192);
+    put_rec(s1, &s1n, 20, (const uint8_t *)"\1", 1, 1);
+    put_rec(s2, &s2n, 22, sv, mk_server(sv, false), 8192);
+    memset(x, 0x55, sizeof x);
+    for (size_t k = 0; k < sizeof v / sizeof *v; k++)
+        for (size_t st = 0; st < 5; st++)
+            for (size_t r = 0; r < 4; r++)
+                for (int early = 0; early < 3; early++) {   /* 0 after the retry request, 1 before it, 2 with early data */
+                    tls_again *t = calloc(1, sizeof *t);
+                    size_t c2n = 0;
+                    n2 = mk_hello(m2, v[k].sni, v[k].alpn, v[k].ech, 3);
+                    CHECK_EQ(feed(t, TLS_AGAIN_CLIENT, c1, c1n, steps[st], &at), TLS_AGAIN_GO);
+                    if (early == 2) {
+                        put_rec(c2, &c2n, 20, (const uint8_t *)"\1", 1, 1);
+                        put_rec(c2, &c2n, 23, x, sizeof x, 300);
+                    }
+                    if (early != 1)
+                        CHECK_EQ(feed(t, TLS_AGAIN_SERVER, s1, s1n, steps[st], &at), TLS_AGAIN_GO);
+                    put_rec(c2, &c2n, 22, m2, n2, recs[r]);
+                    int rc = feed(t, TLS_AGAIN_CLIENT, c2, c2n, steps[st], &at);
+                    CHECK_EQ(rc, v[k].want);
+                    if (rc != v[k].want)
+                        fprintf(stderr, "  %s, pieces of %zu, records of %zu, %d\n", v[k].what, steps[st], recs[r], early);
+                    if (rc == TLS_AGAIN_BAD)            /* the piece refused is the one that completes the hello */
+                        CHECK_EQ(at, (c2n - 1) / steps[st] * steps[st]);
+                    else {
+                        if (early == 1)
+                            CHECK_EQ(feed(t, TLS_AGAIN_SERVER, s1, s1n, steps[st], &at), TLS_AGAIN_GO);
+                        CHECK_EQ(feed(t, TLS_AGAIN_SERVER, s2, s2n, steps[st], &at), TLS_AGAIN_DONE);
+                    }
+                    tls_again_free(t);
+                }
+
+    /* the second hello in the same record as the first, and in the same piece */
+    uint8_t both[4096];
+    n2 = mk_hello(m2, "evil.test", "h2", true, 3);
+    memcpy(both, m1, n1);
+    memcpy(both + n1, m2, n2);
+    size_t cn = 0;
+    put_rec(c2, &cn, 22, both, n1 + n2, 8192);
+    tls_again *t = calloc(1, sizeof *t);
+    CHECK_EQ(tls_again_feed(t, TLS_AGAIN_CLIENT, c2, cn), TLS_AGAIN_BAD);
+    tls_again_free(t);
+
+    /* the server's answer in small records, after a warning alert, behind another message */
+    for (size_t r = 1; r < 60; r += 6) {
+        uint8_t sm[128] = { 0 };                        /* a HelloRequest (4 bytes), then the ServerHello */
+        size_t sn = 0, l = 4 + mk_server(sm + 4, false);
+        put_rec(s2, &sn, 21, (const uint8_t *)"\1\x70", 2, 2);
+        put_rec(s2, &sn, 22, sm, l, r);
+        t = calloc(1, sizeof *t);
+        CHECK_EQ(tls_again_feed(t, TLS_AGAIN_CLIENT, c1, c1n), TLS_AGAIN_GO);
+        CHECK_EQ(feed(t, TLS_AGAIN_SERVER, s2, sn, 1, &at), TLS_AGAIN_DONE);
+        tls_again_free(t);
+    }
+
+    /* a server message with a body that looks like a ServerHello is stepped over; a server that is not at TLS any
+     * more is not followed into bytes that look like one */
+    uint8_t sm[128] = { 4, 0, 0, 54 };
+    size_t sn = 0;
+    mk_server(sm + 4, false);
+    put_rec(s2, &sn, 22, sm, 58, 8192);
+    t = calloc(1, sizeof *t);
+    CHECK_EQ(tls_again_feed(t, TLS_AGAIN_CLIENT, c1, c1n), TLS_AGAIN_GO);
+    CHECK_EQ(feed(t, TLS_AGAIN_SERVER, s2, sn, 1, &at), TLS_AGAIN_GO);
+    sn = 0;
+    put_rec(s2, &sn, 22, sm + 4, 54, 8192);
+    CHECK_EQ(tls_again_feed(t, TLS_AGAIN_SERVER, (const uint8_t *)"HTT\0\0", 5), TLS_AGAIN_GO);
+    CHECK_EQ(tls_again_feed(t, TLS_AGAIN_SERVER, s2, sn), TLS_AGAIN_GO);
+    CHECK_EQ(tls_again_feed(t, TLS_AGAIN_CLIENT, c2, cn), TLS_AGAIN_BAD);
+    tls_again_free(t);
+
+    /* what no client sends before the server's answer: refused; the server's bytes that are no TLS: the client's
+     * are still looked at */
+    static const struct { const char *what; size_t n; uint8_t b[12]; } bad[] = {
+        { "another handshake message", 9, { 22, 3, 3, 0, 4, 20, 0, 0, 0 } },
+        { "a record of no TLS type", 6, { 'G', 3, 3, 0, 1, 0 } },
+        { "a record of another version", 6, { 22, 5, 3, 0, 1, 1 } },
+        { "an empty handshake record", 5, { 22, 3, 3, 0, 0 } },
+        { "a record longer than any", 5, { 23, 3, 3, 0x48, 1 } },
+        { "a hello longer than any", 9, { 22, 3, 3, 0, 4, 1, 1, 0, 0 } },
+        { "a record inside a message", 12, { 22, 3, 3, 0, 1, 1, 20, 3, 3, 0, 1, 1 } },
+    };
+    for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) {
+        t = calloc(1, sizeof *t);
+        CHECK_EQ(tls_again_feed(t, TLS_AGAIN_CLIENT, c1, c1n), TLS_AGAIN_GO);
+        CHECK_EQ(tls_again_feed(t, TLS_AGAIN_SERVER, (const uint8_t *)"HTTP/1.1 400\r\n", 14), TLS_AGAIN_GO);
+        CHECK_EQ(feed(t, TLS_AGAIN_CLIENT, bad[k].b, bad[k].n, 1, &at), TLS_AGAIN_BAD);
+        CHECK(at < bad[k].n);
+        tls_again_free(t);
+    }
+    tls_again_free(NULL);
+}
+
 int main(void)
 {
+    second_hello();
     golden();
     fragmented();
     details();

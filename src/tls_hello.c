@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 Arthur Tumanyan */
+#include <stdlib.h>
 #include <string.h>
 
 #include "rd.h"
@@ -305,4 +306,127 @@ const char *tls_hello_strerror(int status)
     case TLS_HELLO_SSL2:      return "SSLv2 hello";
     default:                  return "unknown";
     }
+}
+
+bool tls_hello_same(const tls_hello *a, const tls_hello *b)
+{
+    return a->has_sni_ext == b->has_sni_ext && a->sni_valid == b->sni_valid &&
+           (!a->sni_valid || !strcmp(a->sni, b->sni)) && a->has_ech == b->has_ech && a->has_alpn == b->has_alpn &&
+           (!a->has_alpn || (a->alpn_len == b->alpn_len && !memcmp(a->alpn, b->alpn, a->alpn_len)));
+}
+
+/* ---- the hellos after the first ------------------------------------------ */
+#define REC_HEARTBEAT   24
+#define REC_CIPHER_MAX  (REC_MAX + 2048)    /* TLSCiphertext.length limit, RFC 5246 6.2.3 (early data: less) */
+#define HS_SERVER_HELLO 2
+
+/* the ServerHello.random that makes it a HelloRetryRequest (RFC 8446 4.1.3) */
+static const uint8_t retry_random[32] = {
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C };
+
+void tls_again_free(tls_again *t)
+{
+    if (!t)
+        return;
+    free(t->msg);
+    free(t->first);
+    free(t);
+}
+
+/* handshake bytes of the client: ClientHellos only, each compared with the first once it is whole */
+static int again_client(tls_again *t, const uint8_t *p, size_t n)
+{
+    while (n) {
+        if (!t->msg) {
+            t->mh[0][t->mhn[0]++] = *p++, n--;
+            if (t->mh[0][0] != HS_CLIENT_HELLO)
+                return TLS_AGAIN_BAD;
+            if (t->mhn[0] < 4)
+                continue;
+            t->need = 4 + ((uint32_t)t->mh[0][1] << 16 | (uint32_t)t->mh[0][2] << 8 | t->mh[0][3]);
+            if (t->need > TLS_HELLO_MAX_MSG + 4 || !(t->msg = malloc(t->need)))
+                return TLS_AGAIN_BAD;
+            memcpy(t->msg, t->mh[0], 4);
+            t->have = 4;
+        }
+        size_t k = t->need - t->have < n ? t->need - t->have : n;
+        memcpy(t->msg + t->have, p, k);
+        t->have += (uint32_t)k, p += k, n -= k;
+        if (t->have < t->need)
+            continue;
+        t->mhn[0] = 0;
+        if (t->first) {
+            tls_hello a = { .proto = 't' }, b = { .proto = 't' };
+            if (tls_hello_parse_msg(t->first, t->first_len, &a) != TLS_HELLO_OK ||
+                tls_hello_parse_msg(t->msg, t->need, &b) != TLS_HELLO_OK || !tls_hello_same(&a, &b))
+                return TLS_AGAIN_BAD;
+            free(t->msg);
+        } else {
+            t->first = t->msg;
+            t->first_len = t->need;
+        }
+        t->msg = NULL;
+    }
+    return TLS_AGAIN_GO;
+}
+
+/* handshake bytes of the server: done at a ServerHello that is no HelloRetryRequest */
+static int again_server(tls_again *t, const uint8_t *p, size_t n)
+{
+    while (n) {
+        if (t->skip) {
+            size_t k = t->skip < n ? t->skip : n;
+            t->skip -= (uint32_t)k, p += k, n -= k;
+            continue;
+        }
+        uint8_t *m = t->mh[1];
+        m[t->mhn[1]++] = *p++, n--;
+        if (t->mhn[1] < 4)
+            continue;
+        uint32_t len = (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
+        if (m[0] != HS_SERVER_HELLO || len < sizeof t->mh[1] - 4) {
+            t->skip = len;
+            t->mhn[1] = 0;
+        } else if (t->mhn[1] == sizeof t->mh[1]) {
+            if (memcmp(m + 6, retry_random, sizeof retry_random))
+                return TLS_AGAIN_DONE;
+            t->skip = len - (uint32_t)(sizeof t->mh[1] - 4);
+            t->mhn[1] = 0;
+        }
+    }
+    return TLS_AGAIN_GO;
+}
+
+int tls_again_feed(tls_again *t, int dir, const uint8_t *p, size_t n)
+{
+    bool server = dir == TLS_AGAIN_SERVER;
+    while (n && !(server && t->lost)) {
+        uint8_t *h = t->rh[dir];
+        if (!t->left[dir]) {
+            h[t->rhn[dir]++] = *p++, n--;
+            if (t->rhn[dir] < 5)
+                continue;
+            unsigned len = (unsigned)h[3] << 8 | h[4];
+            /* what no TLS stack sends before the server's answer is refused, not guessed at: a server that takes it
+             * could read a hello titer does not see. The record between two pieces of a message is one of them. */
+            bool ok = h[0] >= REC_CCS && h[0] <= REC_HEARTBEAT && h[1] == 3 && len <= REC_CIPHER_MAX &&
+                      (h[0] != REC_HANDSHAKE || len) &&
+                      (server || h[0] == REC_HANDSHAKE || (!t->mhn[0] && !t->msg));
+            if (!ok && !server)
+                return TLS_AGAIN_BAD;
+            t->lost |= !ok;
+            t->rhn[dir] = 0;
+            t->left[dir] = (uint16_t)len;
+            continue;
+        }
+        size_t k = t->left[dir] < n ? t->left[dir] : n;
+        if (h[0] == REC_HANDSHAKE) {
+            int rc = server ? again_server(t, p, k) : again_client(t, p, k);
+            if (rc != TLS_AGAIN_GO)
+                return rc;
+        }
+        t->left[dir] -= (uint16_t)k, p += k, n -= k;
+    }
+    return TLS_AGAIN_GO;
 }

@@ -129,7 +129,7 @@ The benchmark starts each proxy routing two server names to two local servers, r
 
 | test | what runs |
 |---|---|
-| rate, C at a time | C client connections, each sending a minimal TLS 1.3 ClientHello for `bench.example`; the server answers one byte after the full record; the client closes and opens the next |
+| rate, C at a time | C client connections, each sending a minimal TLS 1.3 ClientHello for `bench.example`; the server answers with a ServerHello after the full record; the client closes and opens the next |
 | bulk, C connections | C connections for `stream.example`; that server writes 64 KiB blocks until the client closes; bytes counted after the warm-up |
 | hold | 10000 connections opened 500 at a time and kept open; the proxy's resident memory (all its processes) before and with them |
 | CPU | the proxy's user and system time during the rate test at 64 at a time, divided by the connections served |

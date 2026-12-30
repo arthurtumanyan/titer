@@ -1251,11 +1251,7 @@ static bool same_dcid(const uint8_t *d, size_t n, const uint8_t *cid, uint8_t le
 static bool same_request(const flow *f, const tls_hello *th)
 {
     static tls_hello first;
-    return tls_hello_parse_msg(f->hello, f->hello_len, &first) == TLS_HELLO_OK &&
-           th->has_sni_ext == first.has_sni_ext && th->sni_valid == first.sni_valid &&
-           (!th->sni_valid || !strcmp(th->sni, first.sni)) && th->has_ech == first.has_ech &&
-           th->has_alpn == first.has_alpn &&
-           (!th->has_alpn || (th->alpn_len == first.alpn_len && !memcmp(th->alpn, first.alpn, th->alpn_len)));
+    return tls_hello_parse_msg(f->hello, f->hello_len, &first) == TLS_HELLO_OK && tls_hello_same(th, &first);
 }
 
 /* A client datagram on a relayed flow that could open another QUIC connection than the one decided on, or give the

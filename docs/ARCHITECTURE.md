@@ -53,7 +53,7 @@ The only shared state is: the rule snapshot and the titer.conf version (each ref
 | CLASSIFY | the classifier's answer (`bind classifier`, when no cached answer) | `classifier_timeout`, then the default route |
 | CONNECT | the non-blocking connect to the destination (or the `via` proxy) | `connect_timeout` per attempt |
 | VIA | the proxy's SOCKS5 replies or HTTP CONNECT reply head | `connect_timeout` |
-| RELAY | data in either direction | `idle_timeout`, checked lazily; a peer gone without a close ends earlier by the kernel's `keepalive` probes or, with data waiting, by the relay's keepalive check (`ka_check()`, TCP_INFO every INTERVAL; `client-gone`, `upstream-gone`) |
+| RELAY | data in either direction; TLS that is not intercepted: every ClientHello until the server's ServerHello has to repeat the first one's name, ALPN protocols and ECH extension, else closed (`bad-hello`) | `idle_timeout`, checked lazily; a peer gone without a close ends earlier by the kernel's `keepalive` probes or, with data waiting, by the relay's keepalive check (`ka_check()`, TCP_INFO every INTERVAL; `client-gone`, `upstream-gone`) |
 | SOCKS | a socks listener's greeting, login and request | `hello_timeout` |
 | UDP | datagrams of a SOCKS5 UDP association | `idle_timeout` |
 | LINGER | the client's close after a last answer (403, alert, 4xx/5xx of the proxy, SOCKS refusal) | 1 s, 256 KiB read and dropped |

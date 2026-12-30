@@ -5,10 +5,11 @@
 namespaces: the sni listener (connects to the name in the TLS hello or the HTTP Host, on the
 port the client connected to), upstreams and 'via' proxies given by name, the next address of
 a name and the next upstream of a list when a lookup fails, lookups that take too long
-(a DNS server that never answers), and a name that resolves to titer itself.
+(a DNS server that never answers), a name that resolves to titer itself, and a second TLS
+ClientHello on a relayed connection.
 
 usage: tests/integ/test_sni.py [path/to/titer]     (exit 77 = skipped)
-proves: F-SNI F-RESOLVE
+proves: F-SNI F-RESOLVE F-TLS-AGAIN
 """
 import atexit, json, os, re, shutil, subprocess, sys, tempfile, time
 
@@ -290,6 +291,118 @@ except OSError:
           re.search(r" spp 10\.9\.9\.9:5555 10\.2\.0\.2:9443 a\.origin\.test tls ", open(PPACC).read()),
           open(PPACC).read())
     check("... SIGTERM: exit 0", tp.wait(5) == 0)
+
+# ---- a second ClientHello on a connection decided by the first ---------------------------------
+# A server that records what reaches it and answers a hello with a HelloRetryRequest (or, for plain.test, with a
+# ServerHello), and a client that sends its second hello whole or in pieces. No handshake is completed.
+AGAIN_SRV = r"""
+import json, socket, threading
+RETRY = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+def rec(rnd):
+    m = b"\x03\x03" + rnd + b"\0" + b"\x13\x01\0" + b"\0\0"
+    m = b"\x02" + len(m).to_bytes(3, "big") + m
+    return b"\x16\x03\x03" + len(m).to_bytes(2, "big") + m
+def one(c):
+    got, first = b"", 0
+    try:
+        got = c.recv(65536)
+        first = len(got)
+        c.sendall(rec(b"\x09" * 32 if b"plain.test" in got else RETRY))
+        while True:
+            b = c.recv(65536)
+            if not b:
+                break
+            got += b
+    except OSError:
+        pass
+    print(json.dumps({"first": first, "rest": got[first:].hex()}), flush=True)
+    c.close()
+l = socket.create_server(("10.2.0.2", 9444))
+print("ready", flush=True)
+while True:
+    c, _ = l.accept()
+    threading.Thread(target=one, args=(c,), daemon=True).start()
+"""
+AGAIN_CLI = r"""
+import socket, sys, time
+def hello(name):
+    n = name.encode()
+    sni = (len(n) + 3).to_bytes(2, "big") + b"\0" + len(n).to_bytes(2, "big") + n
+    ext = b"\0\0" + len(sni).to_bytes(2, "big") + sni
+    m = b"\x03\x03" + b"\x07" * 32 + b"\0" + b"\0\x02\x13\x01" + b"\x01\0" + len(ext).to_bytes(2, "big") + ext
+    m = b"\x01" + len(m).to_bytes(3, "big") + m
+    return b"\x16\x03\x01" + len(m).to_bytes(2, "big") + m
+a, b, step, wait = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "wait"
+s = socket.create_connection(("10.1.0.1", 9444), timeout=5)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+s.settimeout(5)
+second = hello(b) if b != "-" else b"\x17\x03\x03\x00\x20" + b"z" * 32
+if sys.argv[4] == "early":                              # early data in front of it, more than one look takes
+    second, wait = (b"\x17\x03\x03\x10\x00" + b"e" * 4096) * 3 + second, True
+try:
+    if wait:
+        s.sendall(hello(a))
+        if not s.recv(4096):
+            sys.exit("closed before the answer")
+    else:
+        second = hello(a) + second
+    for i in range(0, len(second), step):
+        s.sendall(second[i:i + step])
+        time.sleep(0.002 if step < 1000 else 0)
+    s.shutdown(socket.SHUT_WR)
+    while s.recv(4096):
+        pass
+    print("end")
+except OSError as e:
+    print("reset", e.errno)
+"""
+sk = lab.start(lab.server, sys.executable, "-I", "-c", AGAIN_SRV, stdout=subprocess.PIPE, text=True)
+assert sk.stdout.readline().strip() == "ready"
+AGCONF, AGACC = os.path.join(work, "again.conf"), os.path.join(work, "again-access.log")
+AGRULES = os.path.join(work, "again-rules.conf")
+open(AGRULES, "w").write("host evil.test -> deny\n* -> upstream 10.2.0.2:9444\n")
+open(AGCONF, "w").write(f"listen 10.1.0.1:9444 reverse name=again\nrules {AGRULES}\naccess_log {AGACC}\n"
+                        "workers 1\nhello_timeout 2s\nconnect_timeout 1s\n")
+ta = lab.start(None, TITER, "-c", AGCONF, stderr=open(os.path.join(work, "again.err"), "w"))
+netlab.wait_port(None, "10.1.0.1", 9444)
+LEN = 5 + 4 + 2 + 32 + 1 + 4 + 2 + 2 + 4 + 5            # a hello of AGAIN_CLI without its name
+
+
+def again(first, second, step=65536, wait="wait"):
+    r = lab.client.run(sys.executable, "-I", "-c", AGAIN_CLI, first, second, str(step), wait, check=False, timeout=15)
+    seen = json.loads(sk.stdout.readline())
+    return r.stdout.strip(), seen["first"] - LEN - len(first), bytes.fromhex(seen["rest"])
+
+
+for step in (65536, 40, 7):
+    out, extra, rest = again("good.test", "good.test", step)
+    check(f"a second hello for the same name after a retry request reaches the server (pieces of {step})",
+          out == "end" and extra == 0 and b"good.test" in rest and len(rest) == LEN + 9, (out, extra, rest))
+    out, extra, rest = again("good.test", "evil.test", step)
+    check(f"... one for another name does not: the connection is closed (pieces of {step})",
+          out.startswith(("reset", "end")) and extra == 0 and len(rest) < LEN + 9, (out, extra, rest))
+early = 3 * (5 + 4096)
+out, extra, rest = again("good.test", "good.test", 65536, "early")
+check("a second hello for the same name behind 12 KB of early data reaches the server",
+      out == "end" and extra == 0 and len(rest) == early + LEN + 9, (out, extra, len(rest)))
+out, extra, rest = again("good.test", "evil.test", 65536, "early")
+check("... one for another name does not", b"evil.test" not in rest and len(rest) < early + LEN + 9, (out, extra, len(rest)))
+out, extra, rest = again("good.test", "good.test", 65536, "together")
+check("a second hello sent without waiting for the server, the same name: relayed",
+      out == "end" and extra + len(rest) == LEN + 9, (out, extra, rest))
+out, extra, rest = again("good.test", "evil.test", 65536, "together")
+check("... another name in the same piece as the first hello: nothing reaches the server",
+      extra == -LEN - 9 and rest == b"", (out, extra, rest))
+out, extra, rest = again("plain.test", "-")
+check("... after a ServerHello the connection is relayed as it is", out == "end" and rest == b"\x17\x03\x03\x00\x20" +
+      b"z" * 32, (out, extra, rest))
+lines = open(AGACC).read().splitlines()
+bad = [l for l in lines if " bad-hello " in l]
+check("... the access log says bad-hello, with the first name", len(bad) == 5 and all(" good.test " in l for l in bad),
+      lines)
+ta.terminate()
+check("... SIGTERM: exit 0", ta.wait(5) == 0)
+sk.terminate()
 
 t.terminate()
 rc = t.wait(timeout=10)
