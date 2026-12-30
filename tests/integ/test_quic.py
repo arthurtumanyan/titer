@@ -1169,7 +1169,7 @@ def new_pid(after_count):
 
 if "upgrade" in FEATURES:
     go = os.path.join(work, "go1")
-    hp, hout = holder(42000, go)
+    hp, hout = holder(42000, go, n_after=150, every=0.2)    # in use until the SIGTERM below
     wait_for(lambda: "echo:before" in open(hout).read(), 5)
     before = open(hout).read().split()
     old = titer.pid
@@ -1184,7 +1184,7 @@ if "upgrade" in FEATURES:
           err_text()[-600:])
     check("the old titer is still there while its flow is in use", titer.poll() is None)
     open(go, "w").close()
-    wait_for(lambda: open(hout).read().count("echo:") == 2, 5)
+    wait_for(lambda: open(hout).read().count("echo:") >= 2, 5)
     after = open(hout).read().split()
     check("the old titer goes on relaying its flow (same socket to the server)",
           len(after) >= 6 and after[3] == "echo:after" and after[5] == before[2], (before, after))
@@ -1197,6 +1197,7 @@ if "upgrade" in FEATURES:
     t0 = time.monotonic()
     os.kill(old, signal.SIGTERM)
     ok = wait_for(lambda: titer.poll() is not None, 5)
+    hp.kill()
     check("SIGTERM stops the draining titer at once, and its flow is logged as stopped",
           ok and time.monotonic() - t0 < 2 and fields(port=42000, result="stopped"), (fields(port=42000)))
     tcp_after = tcp_listeners(4433)
