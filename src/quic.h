@@ -35,6 +35,8 @@ enum quic_status {
 typedef struct {
     int        result;               /* QUIC_MORE while open, else the final status */
     uint32_t   version;              /* 0 until the first Initial authenticated */
+    bool       any_dcid;             /* set after quic_hello_init: the first Initial may be under a connection ID a server
+                                      * chose (after its Retry), which can be shorter than a client's own 8 bytes */
     uint8_t    dcid_len;             /* 0 until an Initial authenticated (also after a feed) */
     uint8_t    dcid[QUIC_CID_MAX];
     aes128_ctx key, hp;

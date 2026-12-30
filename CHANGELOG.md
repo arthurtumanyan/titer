@@ -5,6 +5,7 @@
 ### Security
 
 - quic listeners read every Initial a client sends on a relayed flow. One under the connection ID and version decided on goes on only when it repeats the ClientHello the rules decided on, byte for byte; before, it went on unread, and a client made for it could reach a name the rules deny. Setups without a quic listener are not concerned. Ordinary clients see no difference.
+- quic listeners read a client's Initials under a connection ID shorter than 8 bytes, which a server may choose for its Retry. A client of such a server now gets through at once, and an Initial with another name under such an ID is dropped.
 
 ## 1.1.1
 

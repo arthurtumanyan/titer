@@ -1257,7 +1257,8 @@ static bool same_dcid(const uint8_t *d, size_t n, const uint8_t *cid, uint8_t le
  * decided on is read as well: those two alone do not make it one of that connection. The client
  * uses that DCID until the server's first packet reaches it, and has only the hello decided on to
  * send under it, in the same bytes. An Initial with other bytes, or one that the connection's keys
- * do not open, is another connection (quic_hello_again). */
+ * do not open, is another connection (quic_hello_again). A DCID of any length is read: the one a
+ * server chose for its Retry may be shorter than 8 bytes. */
 static bool new_connection(const flow *f, const uint8_t *d, size_t n)
 {
     if (n < 6 || !quic_peek_version(d, n))
@@ -1269,6 +1270,7 @@ static bool new_connection(const flow *f, const uint8_t *d, size_t n)
         return !quic_hello_again(&g_probe, d, n, g_scratch);
     }
     quic_hello_init(&g_probe);
+    g_probe.any_dcid = true;
     tls_hello th;
     int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
     if (rc == QUIC_UNKNOWN_VER)         /* a version not read here (draft-29, gQUIC, any other): */
@@ -1292,6 +1294,7 @@ static void retry_seen(flow *f, const uint8_t *d, size_t n)
     if (!(f->rqs = malloc(sizeof *f->rqs)))
         return;                         /* its Initials are then dropped as another connection */
     quic_hello_init(f->rqs);
+    f->rqs->any_dcid = true;
     f->rdcid_len = (uint8_t)sl;
     memcpy(f->rdcid, scid, sl);
 }

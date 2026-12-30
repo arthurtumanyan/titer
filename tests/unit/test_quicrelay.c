@@ -177,24 +177,23 @@ static void records(void)
     free_dead();
 }
 
-/* A protected v1 client Initial under dcid (8 bytes): the frames fr, padded until the datagram has
+/* A protected v1 client Initial under dcid (dl bytes): the frames fr, padded until the datagram has
  * size bytes (0: no padding), and the packet number pn, of which 1 byte is sent. */
-static size_t initial(uint8_t *out, const uint8_t *dcid, unsigned pn, const uint8_t *fr, size_t fl, size_t size)
+static size_t initial(uint8_t *out, const uint8_t *dcid, uint8_t dl, unsigned pn, const uint8_t *fr, size_t fl, size_t size)
 {
     static quic_hello_state ks;
     static uint8_t pay[2048];
-    enum { HEAD = 1 + 4 + 1 + 8 + 1 + 1 + 2 };
     memset(pay, 0, sizeof pay);
     memcpy(pay, fr, fl);
     if (size)
-        fl = size - HEAD - 1 - 16;
-    quic_initial_keys(&ks, QUIC_V1, dcid, 8);
+        fl = size - (1 + 4 + 1 + dl + 1 + 1 + 2) - 1 - 16;
+    quic_initial_keys(&ks, QUIC_V1, dcid, dl);
     size_t k = 0;
     out[k++] = 0xc0;                                    /* Initial, packet number of 1 byte */
     out[k++] = 0; out[k++] = 0; out[k++] = 0; out[k++] = 1;
-    out[k++] = 8;
-    memcpy(out + k, dcid, 8);
-    k += 8;
+    out[k++] = dl;
+    memcpy(out + k, dcid, dl);
+    k += dl;
     out[k++] = 0;                                       /* no SCID, no token */
     out[k++] = 0;
     out[k++] = (uint8_t)(0x40 | (1 + fl + 16) >> 8);    /* Length: packet number, frames, tag */
@@ -220,7 +219,7 @@ static size_t small_initial(uint8_t *out, const uint8_t *dcid)
 {
     static const uint8_t fr[] = { 0x06, 0x00, 0x11, 0x01, 0x00, 0x00, 0xed, 0x03, 0x03, 0xeb, 0xf8,
                                   0xfa, 0x56, 0xf1, 0x29, 0x39, 0xb9, 0x58, 0x4a, 0x38 };
-    return initial(out, dcid, 0, fr, sizeof fr, 0);
+    return initial(out, dcid, 8, 0, fr, sizeof fr, 0);
 }
 
 /* the connection of the client Initial d is the one decided on */
@@ -234,6 +233,7 @@ static void decided_by(flow *f, const uint8_t *d, size_t n)
 }
 
 static size_t long_head(uint8_t *p, uint8_t first, const uint8_t *cid, uint8_t n);
+static size_t retry_pkt(uint8_t *p, const uint8_t *scid, uint8_t sl);
 
 /* An Initial under the DCID and version decided on: relayed while it repeats the hello decided on, dropped when it
  * carries another one or does not open; from the client on a relayed flow, among what was held until the decision, and
@@ -264,14 +264,15 @@ static void same_id(void)
     while (memcmp(hello + name, "example.com", 11))
         name++;
     /* under each ID: the hello, the hello in a packet of its own, another name, a packet that does not open: its
-     * number is 256, sent as 0, which a server that has read number 255 completes and titer does not */
-    for (int retry = 0; retry < 2; retry++) {
-        const uint8_t *id = retry ? rcid : cid;
-        initial(first, id, 0, hello, hl, 1200);
-        initial(again, id, 1, hello, hl, 1200);
-        initial(shut, id, 256, hello, hl, 1200);
+     * number is 256, sent as 0, which a server that has read number 255 completes and titer does not. A Retry's ID
+     * can be shorter than the 8 bytes of a client's */
+    for (int retry = 0; retry < 3; retry++) {
+        const uint8_t *id = retry ? rcid : cid, idl = retry == 2 ? 1 : 8;
+        initial(first, id, idl, 0, hello, hl, 1200);
+        initial(again, id, idl, 1, hello, hl, 1200);
+        initial(shut, id, idl, 256, hello, hl, 1200);
         memcpy(hello + name, "badsite.com", 11);
-        initial(other, id, 1, hello, hl, 1200);
+        initial(other, id, idl, 1, hello, hl, 1200);
         memcpy(hello + name, "example.com", 11);
         int sp[2];
         CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
@@ -284,25 +285,25 @@ static void same_id(void)
         size_t sent = 0;
         if (retry) {
             static uint8_t c0[1200];
-            initial(c0, cid, 0, hello, hl, 1200);
+            initial(c0, cid, 8, 0, hello, hl, 1200);
             decided_by(f, c0, 1200);
-            f->rqs = malloc(sizeof *f->rqs);
-            quic_hello_init(f->rqs);
-            f->rdcid_len = 8;
-            memcpy(f->rdcid, rcid, 8);
+            uint8_t rp[128];
+            f->proto = P_QUIC;
+            retry_seen(f, rp, retry_pkt(rp, rcid, idl));
+            CHECK(f->rqs && f->rdcid_len == idl);
             /* a hello of two datagrams, and between them a packet that does not open: held, then dropped */
             static uint8_t p1[1200], p2[1200], half[4 + 512];
             half[0] = 0x06, half[1] = 0, half[2] = 0x40, half[3] = 100;
             memcpy(half + 4, s.buf, 100);
-            initial(p1, rcid, 0, half, 104, 1200);
+            initial(p1, rcid, idl, 0, half, 104, 1200);
             half[1] = 0x40, half[2] = 100, half[3] = 0x40, half[4] = 0xf1 - 100;
             memcpy(half + 5, s.buf + 100, 0xf1 - 100);
-            initial(p2, rcid, 1, half, 5 + 0xf1 - 100, 1200);
+            initial(p2, rcid, idl, 1, half, 5 + 0xf1 - 100, 1200);
             from_client(f, p1, 1200);
             from_client(f, shut, 1200);
             CHECK(f->rqs && f->n_held == 2 && recv(sp[1], got, sizeof got, MSG_DONTWAIT) < 0);
             from_client(f, p2, 1200);
-            CHECK(!f->rqs && !f->rdcid_len && !f->n_held && !memcmp(f->dcid, rcid, 8));
+            CHECK(!f->rqs && !f->rdcid_len && !f->n_held && f->dcid_len == idl && !memcmp(f->dcid, rcid, idl));
             CHECK(recv(sp[1], got, sizeof got, MSG_DONTWAIT) == 1200 && !memcmp(got, p1, 1200));
             CHECK(recv(sp[1], got, sizeof got, MSG_DONTWAIT) == 1200 && !memcmp(got, p2, 1200));
             sent = 3 * 1200;
@@ -317,6 +318,13 @@ static void same_id(void)
             CHECK(on ? g == 1200 && !memcmp(got, go[i], 1200) : g < 0);
         }
         CHECK_EQ(f->up, sent + 6 * 1200);              /* the dropped ones counted, as ever */
+        /* the hello decided on, under an ID that no server gave the client: of any length another connection's */
+        for (uint8_t l = 0; l <= 8; l++) {
+            static const uint8_t strange[8] = { 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88 };
+            static uint8_t d[1200];
+            initial(d, strange, l, 0, hello, hl, 1200);
+            CHECK(new_connection(f, d, 1200));
+        }
         close(sp[0]);
         close(sp[1]);
         free(f->hello);
@@ -344,7 +352,7 @@ static void same_id_held(flow *f, int srv)
         fclose(fp);
     tls_hello th;
     CHECK_EQ(quic_hello_feed(f->qs, gold, n, g_scratch, &th), QUIC_OK);
-    initial(d, f->qs->dcid, 3, frame, sizeof frame, sizeof d);
+    initial(d, f->qs->dcid, 8, 3, frame, sizeof frame, sizeof d);
     from_client(f, gold, n);
     from_client(f, d, sizeof d);
     from_client(f, gold, n);
