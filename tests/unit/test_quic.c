@@ -944,6 +944,25 @@ static void after_the_hello(void)
     }
 }
 
+/* an Initial under a connection ID that a server chose: of any length, read when the caller says so */
+static void short_id(void)
+{
+    /* proves: F-QUIC-RELAY */
+    uint8_t fr[512], d[4096];
+    get_hello();
+    size_t fl = crypto_frame(fr, 0, hello, hello_len);
+    for (size_t len = 0; len <= 8; len++) {
+        size_t n = build(d, QUIC_V1, DCID, len, 0, 2, fr, fl);
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), len < 8 ? QUIC_NOT_QUIC : QUIC_OK);
+        quic_hello_init(&st);
+        st.any_dcid = true;
+        CHECK(feed(&st, d, n) == QUIC_OK && st.dcid_len == len && !strcmp(h.sni, "example.com"));
+        quic_hello_init(&st);                              /* not kept for the next flow */
+        CHECK_EQ(feed(&st, d, n), len < 8 ? QUIC_NOT_QUIC : QUIC_OK);
+    }
+}
+
 int main(void)
 {
     crypto_vectors();
@@ -953,5 +972,6 @@ int main(void)
     retries();
     crypto_edges();
     after_the_hello();
+    short_id();
     return T_DONE();
 }

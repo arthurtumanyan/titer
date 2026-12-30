@@ -184,6 +184,7 @@ void quic_hello_init(quic_hello_state *s)
 {
     s->result = QUIC_MORE;
     s->version = 0;
+    s->any_dcid = false;
     s->dcid_len = 0;
     s->need = 0;
     s->pns = 0;
@@ -259,7 +260,7 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
             if (k.ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0)
                 continue;
         } else {
-            if (dcid.len < 8)         /* RFC 9000 section 7.2: at least 8 bytes chosen by the client */
+            if (dcid.len < 8 && !s->any_dcid)     /* RFC 9000 section 7.2: at least 8 bytes chosen by the client */
                 continue;
             quic_initial_keys(s, k.ver, rd_ptr(&dcid), dcid.len);
         }
