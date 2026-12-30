@@ -60,15 +60,23 @@ void quic_initial_keys(quic_hello_state *s, uint32_t version, const uint8_t *dci
  * finished: later calls return the same result. */
 int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch, tls_hello *h);
 
-/* For the client's later datagrams, once QUIC_OK was returned: s with the keys of version and dcid and the whole
- * ClientHello of n bytes (as in buf, need of the state that read it), instead of quic_hello_init. */
+/* For the client's later datagrams, once QUIC_OK was returned: s for packets of version with the keys of dcid, the
+ * connection ID of the Initial that was read, and the whole ClientHello of n bytes (as in buf, need of the state that
+ * read it), instead of quic_hello_init. */
 void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid, size_t dcid_len, const uint8_t *hello,
                       size_t n);
 
-/* A later datagram of the client's under that connection ID: false when it could give the server another ClientHello
- * than the one in s, that is with an Initial of another version, one that the connection's keys do not open, or one
- * whose CRYPTO bytes differ. True also without an Initial in it. scratch as above. */
-bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch);
+/* A later datagram of the client's, under any connection ID. Its Initials have to be of that version, open with those
+ * keys and repeat the CRYPTO bytes of the ClientHello in s; what follows these is a second ClientHello, the one after a
+ * TLS HelloRetryRequest, and is collected in second (quic_hello_init before the first use, then kept for the
+ * connection). scratch as above.
+ *   QUIC_IGNORED   nothing new for the server in it, also when there is no Initial
+ *   QUIC_OK        it completes the second ClientHello, h filled: the caller decides, and sets second->result to an
+ *                  error to have every byte of it refused from then on
+ *   QUIC_MORE      second is NULL and there are bytes for it: to be called again with one
+ *   below 0        it could give the server a ClientHello that was not read */
+int quic_hello_again(quic_hello_state *s, quic_hello_state *second, const uint8_t *dgram, size_t len, uint8_t *scratch,
+                     tls_hello *h);
 
 /* Version of a long-header datagram, 0 for a short header or a datagram too short. */
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len);

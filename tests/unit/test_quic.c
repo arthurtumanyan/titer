@@ -822,14 +822,20 @@ static size_t header(uint8_t *o, uint8_t b0, uint32_t ver, const uint8_t *dcid, 
     return k + body;
 }
 
-/* The client's datagrams after the hello was read: whether they could give the server another one. d has the room of
- * the datagram alone, so that a read behind it is seen (ASan). */
+/* The client's datagrams after the hello was read: whether they could give the server another one (what follows it is
+ * for the second hello, here one of its own per datagram). d has the room of the datagram alone, so that a read behind
+ * it is seen (ASan). */
+static quic_hello_state st3;
 static bool again(const uint8_t *d, size_t n)
 {
     uint8_t *x = malloc(n ? n : 1);
     CHECK(x != NULL);
     memcpy(x, d, n);
-    bool ok = quic_hello_again(&st2, x, n, scratch);
+    quic_hello_init(&st3);
+    int rc = quic_hello_again(&st2, NULL, x, n, scratch, &h);
+    if (rc == QUIC_MORE)
+        rc = quic_hello_again(&st2, &st3, x, n, scratch, &h);
+    bool ok = rc >= 0;
     free(x);
     return ok;
 }
@@ -883,8 +889,8 @@ static void after_the_hello(void)
         CHECK(again(d, n + build(d + n, ver, NULL, 0, 2, 2, fr, fl)));
         fl = crypto_frame(fr, 0, other, hello_len);
         CHECK(!again(d, n + build(d + n, ver, NULL, 0, 2, 2, fr, fl)));
-        /* what follows the hello is the second one of a HelloRetryRequest: not compared, also in one frame with the
-         * hello's last bytes; far behind the hello */
+        /* what follows the hello is the second one of a HelloRetryRequest: collected, also from one frame with the
+         * hello's last bytes; refused beyond what is kept */
         fl = crypto_frame(fr, hello_len - 5, hello + hello_len - 5, 5);
         memcpy(fr + fl, other, 50);
         fr[5] = 0x40, fr[6] = 55;
@@ -896,9 +902,28 @@ static void after_the_hello(void)
         fl = crypto_frame(fr, hello_len, other, 50);
         n = build(d, ver, NULL, 0, 5, 2, fr, fl);
         CHECK(again(d, n));
-        fl = crypto_frame(fr, 100000, other, 50);
+        CHECK(st3.result == QUIC_MORE && !memcmp(st3.buf, other, 50) && st3.need == hello_len);
+        CHECK_EQ(quic_hello_again(&st2, NULL, d, n, scratch, &h), QUIC_MORE);
+        fl = crypto_frame(fr, hello_len + QUIC_HELLO_MAX, other, 1);
+        n = build(d, ver, NULL, 0, 5, 2, fr, fl);
+        CHECK(!again(d, n));
+        fl = crypto_frame(fr, hello_len + QUIC_HELLO_MAX - 1, other, 1);
         n = build(d, ver, NULL, 0, 5, 2, fr, fl);
         CHECK(again(d, n));
+        /* whole: read, then compared; nothing follows it */
+        fl = crypto_frame(fr, hello_len, other, hello_len);
+        n = build(d, ver, NULL, 0, 5, 2, fr, fl);
+        quic_hello_init(&st3);
+        CHECK(quic_hello_again(&st2, &st3, d, n, scratch, &h) == QUIC_OK && !strcmp(h.sni, "badsite.com"));
+        CHECK_EQ(quic_hello_again(&st2, &st3, d, n, scratch, &h), QUIC_IGNORED);
+        n = build(d, ver, NULL, 0, 5, 2, fr, crypto_frame(fr, hello_len, hello, hello_len));
+        CHECK_EQ(quic_hello_again(&st2, &st3, d, n, scratch, &h), QUIC_MALFORMED);
+        n = build(d, ver, NULL, 0, 5, 2, fr, crypto_frame(fr, 2 * hello_len, hello, 1));
+        CHECK_EQ(quic_hello_again(&st2, &st3, d, n, scratch, &h), QUIC_MALFORMED);
+        fl = crypto_frame(fr, hello_len, other, hello_len);
+        n = build(d, ver, NULL, 0, 5, 2, fr, fl);
+        st3.result = QUIC_MALFORMED;                       /* refused by the caller: from then on */
+        CHECK_EQ(quic_hello_again(&st2, &st3, d, n, scratch, &h), QUIC_MALFORMED);
         /* an acknowledgement alone; a frame an Initial may not carry */
         fr[0] = 2, fr[1] = 0, fr[2] = 0, fr[3] = 0, fr[4] = 0;
         n = build(d, ver, NULL, 0, 6, 2, fr, 5);

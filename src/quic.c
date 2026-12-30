@@ -110,16 +110,30 @@ static int crypto_add(quic_hello_state *s, uint64_t off, const uint8_t *d, size_
 }
 
 /* CRYPTO stream bytes of a later Initial against the whole ClientHello in s: those of its length have to be the
- * same. What follows it is the second ClientHello of a TLS HelloRetryRequest. */
-static int crypto_same(const quic_hello_state *s, uint64_t off, const uint8_t *d, size_t n)
+ * same. What follows it is the second ClientHello (quic_hello_again): added to second, or compared with it once that
+ * one is whole. QUIC_IGNORED: there is no second for them. */
+static int crypto_same(const quic_hello_state *s, quic_hello_state *second, uint64_t off, const uint8_t *d, size_t n)
 {
     size_t in = off < s->need ? s->need - (size_t)off : 0;
-    return memcmp(s->buf + (in ? off : 0), d, n < in ? n : in) == 0 ? QUIC_MORE : QUIC_MALFORMED;
+    if (memcmp(s->buf + (in ? off : 0), d, n < in ? n : in) != 0)
+        return QUIC_MALFORMED;
+    if (n <= in)
+        return QUIC_MORE;
+    if (!second)
+        return QUIC_IGNORED;
+    off = off + in - s->need;
+    d += in;
+    n -= in;
+    if (second->result == QUIC_MORE)
+        return crypto_add(second, off, d, n);
+    if (second->result != QUIC_OK || off > second->need || n > second->need - off)
+        return QUIC_MALFORMED;
+    return memcmp(second->buf + off, d, n) == 0 ? QUIC_MORE : QUIC_MALFORMED;
 }
 
 /* The frames a client Initial may carry (RFC 9000 section 12.4, table 3); again: s has the whole
- * ClientHello, and the CRYPTO bytes are compared with it. */
-static int frames(quic_hello_state *s, const uint8_t *p, size_t n, bool again)
+ * ClientHello, and the CRYPTO bytes are compared with it and with second (crypto_same). */
+static int frames(quic_hello_state *s, quic_hello_state *second, const uint8_t *p, size_t n, bool again)
 {
     rd_t r = rd_init(p, n);
     while (rd_left(&r)) {
@@ -144,7 +158,8 @@ static int frames(quic_hello_state *s, const uint8_t *p, size_t n, bool again)
             rd_t data;
             if (!rd_varint(&r, &a) || !rd_varint(&r, &b) || b > rd_left(&r) || !rd_sub(&r, (size_t)b, &data))
                 return QUIC_MALFORMED;
-            int rc = again ? crypto_same(s, a, rd_ptr(&data), data.len) : crypto_add(s, a, rd_ptr(&data), data.len);
+            int rc = again ? crypto_same(s, second, a, rd_ptr(&data), data.len)
+                           : crypto_add(s, a, rd_ptr(&data), data.len);
             if (rc != QUIC_MORE)
                 return rc;
             break;
@@ -291,7 +306,7 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
             continue;
         s->pns |= 1ull << pn;
         used = true;
-        int rc = frames(s, plain, n, false);
+        int rc = frames(s, NULL, plain, n, false);
         if (rc != QUIC_MORE)
             return finish(s, rc);
     }
@@ -306,30 +321,50 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
 void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid, size_t dcid_len, const uint8_t *hello,
                       size_t n)
 {
-    quic_initial_keys(s, version, dcid, dcid_len);
+    s->dcid_len = (uint8_t)dcid_len;
+    memcpy(s->dcid, dcid, dcid_len);
     s->version = version;
-    memcpy(s->buf, hello, n);
+    if (n)
+        memcpy(s->buf, hello, n);
     s->need = (uint32_t)n;
 }
 
-bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch)
+int quic_hello_again(quic_hello_state *s, quic_hello_state *second, const uint8_t *dgram, size_t len, uint8_t *scratch,
+                     tls_hello *h)
 {
     rd_t r = rd_init(dgram, len);
     packet k;
+    bool keys = false;
     for (int got; rd_left(&r) && (got = next_packet(&r, &k)) != P_END;) {
         uint8_t *plain;
         size_t n;
         uint64_t pn;
         if (got == P_OTHER_VER)
-            return false;
+            return QUIC_UNKNOWN_VER;
+        if (!k.initial)
+            continue;
+        if (k.ver != s->version)
+            return QUIC_MALFORMED;
+        if (!keys)                      /* most later datagrams have no Initial and need none */
+            quic_initial_keys(s, s->version, s->dcid, s->dcid_len);
+        keys = true;
         /* one that does not open is refused, not skipped: titer reads the packet number as the full one, a server
          * completes it from those it has seen on the connection, and may open what titer cannot */
-        if (k.initial && (k.ver != s->version ||
-                          !open_packet(s, dgram + k.start, k.hlen, rd_ptr(&k.body), k.body.len, scratch, &plain, &n, &pn) ||
-                          frames(s, plain, n, true) != QUIC_MORE))
-            return false;
+        if (!open_packet(s, dgram + k.start, k.hlen, rd_ptr(&k.body), k.body.len, scratch, &plain, &n, &pn))
+            return QUIC_MALFORMED;
+        int rc = frames(s, second, plain, n, true);
+        if (rc != QUIC_MORE)
+            return rc == QUIC_IGNORED ? QUIC_MORE : rc;
     }
-    return true;
+    if (!second || second->result != QUIC_MORE)
+        return QUIC_IGNORED;
+    int rc = hello_done(second, h);
+    if (rc == QUIC_MORE)
+        return QUIC_IGNORED;
+    for (size_t i = second->need; i < QUIC_HELLO_MAX; i++)
+        if (seen(second, i))            /* came before it: nothing follows a second ClientHello */
+            rc = QUIC_MALFORMED;
+    return finish(second, rc);
 }
 
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len)

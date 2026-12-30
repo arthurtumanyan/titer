@@ -318,7 +318,7 @@ Frames: PADDING, PING, ACK, CRYPTO and CONNECTION_CLOSE (the ones allowed in an 
 
 `QUIC_OK` and the errors are final: later datagrams of the flow return the same status. The state is about 9.6 KB (`sizeof(quic_hello_state)`); it is needed only until the hello is read.
 
-The relay keeps the hello itself. `quic_hello_whole` makes a state of it again for a later datagram of the client's, and `quic_hello_again` tells whether that datagram could give the server another hello: an Initial of another version, one that the connection's keys do not open (refused, since a server may complete a packet number titer reads as the full one), or one whose CRYPTO bytes differ from the hello. Bytes behind the hello's length are not compared.
+The relay keeps the hello itself. `quic_hello_whole` makes a state of it again for a later datagram of the client's, and `quic_hello_again` tells whether that datagram could give the server another hello: an Initial of another version, one that the connection's keys do not open (refused, since a server may complete a packet number titer reads as the full one), or one whose CRYPTO bytes differ from the hello. The DCID of the packets is not looked at: the keys stay those of the first one. Bytes behind the hello's length belong to a second ClientHello (TLS HelloRetryRequest) and are collected in the state `second`, which the caller makes when `QUIC_MORE` asks for it and keeps with the connection; `QUIC_OK` hands that hello over once it is whole, and the caller refuses it by setting `second->result` to an error.
 
 ### JA4 (`ja4_compute`)
 

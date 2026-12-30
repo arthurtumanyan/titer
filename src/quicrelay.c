@@ -82,6 +82,7 @@ typedef struct flow {
     uint32_t version;                   /* and its QUIC version */
     uint8_t *hello;                     /* and its ClientHello, for the Initials that follow under them */
     uint32_t hello_len;
+    quic_hello_state *hello2;           /* the hello after a TLS HelloRetryRequest, once a byte of it came */
     bool     retried;                   /* the server sent a Retry (only the first one counts) */
     uint8_t  rdcid_len;                 /* its connection ID: the client's next DCID, until its hello is read */
     uint8_t  rdcid[QUIC_CID_MAX];
@@ -525,6 +526,14 @@ static void flow_end(flow *f, const char *result)
 }
 
 /* result NULL: already logged (a denied flow) */
+static void flow_drop_hello(flow *f)
+{
+    free(f->hello);
+    f->hello = NULL;
+    free(f->hello2);
+    f->hello2 = NULL;
+}
+
 static void flow_free(flow *f, const char *result)
 {
     if (result)
@@ -532,7 +541,7 @@ static void flow_free(flow *f, const char *result)
     acct_unlink(f);
     hello_end(f);
     free(f->rqs);
-    free(f->hello);
+    flow_drop_hello(f);
     free(f->hf);
     if (f->res)
         resolve_cancel(f->res);
@@ -803,7 +812,7 @@ static void to_server(flow *f, const uint8_t *d, size_t n)
 }
 
 static void decided(flow *f, const char *why);
-static bool new_connection(const flow *f, const uint8_t *d, size_t n);
+static bool new_connection(flow *f, const uint8_t *d, size_t n);
 
 /* The facts the rules decide f by, from its hello th (NULL: none was read): the name into host
  * ("" without one), the fingerprint into ja4. */
@@ -958,7 +967,7 @@ static bool decide_on(flow *f, const quic_hello_state *s)
     if (!hello)
         return false;
     memcpy(hello, s->buf, s->need);
-    free(f->hello);
+    flow_drop_hello(f);
     f->hello = hello;
     f->hello_len = s->need;
     f->dcid_len = s->dcid_len;
@@ -1236,48 +1245,68 @@ static bool same_dcid(const uint8_t *d, size_t n, const uint8_t *cid, uint8_t le
     return n >= 6u + len && quic_peek_version(d, n) && d[5] == len && memcmp(d + 6, cid, len) == 0;
 }
 
-/* A client Initial of another QUIC connection on a relayed flow's addresses: its DCID or its
- * version differs from the one decided on (any DCID, on a flow decided as plain UDP) and it is
- * protected with the keys of its own DCID and version. A server answers an Initial of a version it
- * does not speak with a Version Negotiation and keeps nothing, so the client's next Initial under
- * the same DCID in another version starts another connection. The client's later Initials of the
- * same connection carry the server's connection ID but keep the keys of the first DCID (RFC 9001
- * section 5.2), so they do not authenticate here. Such a datagram is dropped: it would open a
- * connection to any name the rules never saw (a datagram of junk first would otherwise let any
- * QUIC hello through a 'proto udp' rule). On a flow decided as QUIC, a long header of a version
- * not read here (draft-29, gQUIC, any other) under any DCID is dropped too: its hello cannot be
- * read, and a server that still speaks that version would open a connection to an unseen name.
- * Compatible version negotiation (RFC 9368) moves a connection only between versions read here
- * (v1 and v2); the client's later packets in the negotiated version carry the server's
- * connection ID and do not authenticate as an Initial of their own, so they go on. An Initial
- * that authenticates under its own DCID in a datagram below 1200 bytes is another connection as
- * well: a conforming server discards it (RFC 9000 section 14.1), one that does not would read a
- * hello titer skipped. A datagram that coalesces a packet of another version or DCID behind its
- * first one is another connection too (coalesced_alike). An Initial under the DCID and version
- * decided on is read as well: those two alone do not make it one of that connection. The client
- * uses that DCID until the server's first packet reaches it, and has only the hello decided on to
- * send under it, in the same bytes. An Initial with other bytes, or one that the connection's keys
- * do not open, is another connection (quic_hello_again). A DCID of any length is read: the one a
- * server chose for its Retry may be shorter than 8 bytes. */
-static bool new_connection(const flow *f, const uint8_t *d, size_t n)
+/* The second ClientHello of the connection decided on, th, asks for what the first one did: the same name, protocols
+ * and, encrypted or not, kind of hello. A client changes only its key share and a few extensions after a TLS
+ * HelloRetryRequest (RFC 8446 section 4.1.2); these change its JA4 as well, so the rules are not asked again. */
+static bool same_request(const flow *f, const tls_hello *th)
 {
-    if (n < 6 || !quic_peek_version(d, n))
+    static tls_hello first;
+    return tls_hello_parse_msg(f->hello, f->hello_len, &first) == TLS_HELLO_OK &&
+           th->has_sni_ext == first.has_sni_ext && th->sni_valid == first.sni_valid &&
+           (!th->sni_valid || !strcmp(th->sni, first.sni)) && th->has_ech == first.has_ech &&
+           th->has_alpn == first.has_alpn &&
+           (!th->has_alpn || (th->alpn_len == first.alpn_len && !memcmp(th->alpn, first.alpn, th->alpn_len)));
+}
+
+/* A client datagram on a relayed flow that could open another QUIC connection than the one decided on, or give the
+ * server a hello the rules never saw: it is dropped.
+ *
+ * On a flow decided as QUIC every Initial has to belong to that connection. Its keys are those of the DCID decided on
+ * for as long as Initials are sent, also when the client's later ones carry the connection ID the server chose (RFC
+ * 9001 section 5.2). So each has to open with them, under whatever DCID it comes, and to repeat the hello decided on in
+ * the same bytes; what does not open or differs is another connection, or one a server may read and titer cannot. The
+ * DCID alone tells nothing: a server that is missing a part of the hello takes that part under its own connection ID
+ * as well. Bytes behind the hello are the second one of a TLS HelloRetryRequest and have to ask for the same
+ * (same_request); they are collected in f->hello2.
+ *
+ * Under the DCID decided on the version stays: a server answers an Initial of a version it does not speak with a
+ * Version Negotiation and keeps nothing, so the client's next one under that DCID starts another connection.
+ * Compatible version negotiation (RFC 9368) moves a connection only between versions read here (v1 and v2), and the
+ * client's packets in the negotiated version carry the server's connection ID. A long header of any other version
+ * (draft-29, gQUIC) is dropped, since its hello cannot be read, and so is a datagram that coalesces packets of several
+ * versions or DCIDs (coalesced_alike). Datagrams below 1200 bytes are read like the others: a server that does not
+ * discard them (RFC 9000 section 14.1) would read a hello titer skipped.
+ *
+ * On a flow decided as plain UDP any Initial that authenticates under its own DCID is a connection (a datagram of junk
+ * first would otherwise let any QUIC hello through a 'proto udp' rule). A DCID of any length is read: the one a server
+ * chose for its Retry may be shorter than 8 bytes. */
+static bool new_connection(flow *f, const uint8_t *d, size_t n)
+{
+    static tls_hello th;
+    uint32_t ver;
+    if (n < 6 || !(ver = quic_peek_version(d, n)))
         return false;
-    if (f->dcid_len && !coalesced_alike(d, n))
-        return true;
-    if (f->dcid_len && same_dcid(d, n, f->dcid, f->dcid_len) && quic_peek_version(d, n) == f->version) {
-        quic_hello_whole(&g_probe, f->version, f->dcid, f->dcid_len, f->hello, f->hello_len);
-        return !quic_hello_again(&g_probe, d, n, g_scratch);
+    if (f->dcid_len) {
+        if (!coalesced_alike(d, n) || (ver != f->version && same_dcid(d, n, f->dcid, f->dcid_len)))
+            return true;
+        quic_hello_whole(&g_probe, ver, f->dcid, f->dcid_len, f->hello, f->hello_len);
+        int rc = quic_hello_again(&g_probe, f->hello2, d, n, g_scratch, &th);
+        if (rc == QUIC_MORE) {          /* the first bytes of a second hello */
+            if (!(f->hello2 = malloc(sizeof *f->hello2)))
+                return true;
+            quic_hello_init(f->hello2);
+            rc = quic_hello_again(&g_probe, f->hello2, d, n, g_scratch, &th);
+        }
+        if (rc == QUIC_OK && !same_request(f, &th))
+            rc = f->hello2->result = QUIC_MALFORMED;
+        return rc < 0;
     }
     quic_hello_init(&g_probe);
     g_probe.any_dcid = true;
-    tls_hello th;
     int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
-    if (rc == QUIC_UNKNOWN_VER)         /* a version not read here (draft-29, gQUIC, any other): */
-        return f->dcid_len != 0;        /* on a flow decided as QUIC, another connection, unread */
     if (rc == QUIC_IGNORED)             /* authenticated in a datagram below 1200 bytes: skipped by */
         return g_probe.small;           /* the reader as by a conforming server, still another one */
-    return rc != QUIC_NOT_QUIC;
+    return rc != QUIC_NOT_QUIC && rc != QUIC_UNKNOWN_VER;
 }
 
 /* A server's Retry on a relayed QUIC flow: the client's next Initials come under the Retry's

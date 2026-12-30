@@ -719,8 +719,7 @@ src/quicrelay.c:expire:lt->le | else if (at < next) | a flow due at the same tim
 src/quicrelay.c:drain_listeners:lt->le | for (size_t i = 0; i < g_nls; i++) | the slot after the last socket is zeroed: closing descriptor 0 (stdin, /dev/null) changes nothing titer does
 src/quicrelay.c:quic_stop:lt->le | for (size_t i = 0; i < g_nls; i++) | the slot after the last socket is zeroed: closing descriptor 0 (stdin, /dev/null) at the exit changes nothing
 src/quicrelay.c:quic_start:lt->le | if (g_ep < 0 || g_wake < 0) { | not observable: the epoll descriptor is never 0
-src/quicrelay.c:new_connection:lt->le | if (n < 6 || !quic_peek_version(d, n)) | a datagram of exactly 6 bytes cannot hold an Initial that authenticates: quic_hello_feed refuses it as well, so both return false
-src/quicrelay.c:new_connection:ge->gt | if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0) | a datagram that ends right after the DCID cannot authenticate: quic_hello_feed refuses it, so both return false
+src/quicrelay.c:new_connection:lt->le | if (n < 6 || !(ver = quic_peek_version(d, n))) | a datagram of exactly 6 bytes cannot hold an Initial: both return false
 src/proxy.c:worker_main:and->or | if ((e & EVQ_ERR) && !(c->ev[side] & EVQ_IN)) { | without EPOLLERR, SO_ERROR is 0 (epoll reports EPOLLERR exactly while the socket has an error; TCP has no error queue here), so the extra getsockopt changes nothing
 src/proxy.c:worker_main:and->or | if (getsockopt(cl ? c->cfd : c->ufd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err) { | reached only with EPOLLERR, which epoll reports only while SO_ERROR is set: err is never 0 there
 src/util.c:binds:lt->le | if (fd < 0) | socket() never returns descriptor 0 here: 0 is standard input, open in every titer process and test

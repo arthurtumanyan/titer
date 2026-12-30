@@ -177,9 +177,10 @@ static void records(void)
     free_dead();
 }
 
-/* A protected v1 client Initial under dcid (dl bytes): the frames fr, padded until the datagram has
- * size bytes (0: no padding), and the packet number pn, of which 1 byte is sent. */
-static size_t initial(uint8_t *out, const uint8_t *dcid, uint8_t dl, unsigned pn, const uint8_t *fr, size_t fl, size_t size)
+/* A protected client Initial of version ver under dcid (dl bytes), with the keys of kid (kl bytes): the frames fr,
+ * padded until the datagram has size bytes (0: no padding), and the packet number pn, of which 1 byte is sent. */
+static size_t initial_keyed(uint8_t *out, uint32_t ver, const uint8_t *kid, uint8_t kl, const uint8_t *dcid, uint8_t dl,
+                            unsigned pn, const uint8_t *fr, size_t fl, size_t size)
 {
     static quic_hello_state ks;
     static uint8_t pay[2048];
@@ -187,10 +188,11 @@ static size_t initial(uint8_t *out, const uint8_t *dcid, uint8_t dl, unsigned pn
     memcpy(pay, fr, fl);
     if (size)
         fl = size - (1 + 4 + 1 + dl + 1 + 1 + 2) - 1 - 16;
-    quic_initial_keys(&ks, QUIC_V1, dcid, dl);
+    quic_initial_keys(&ks, ver, kid, kl);
     size_t k = 0;
-    out[k++] = 0xc0;                                    /* Initial, packet number of 1 byte */
-    out[k++] = 0; out[k++] = 0; out[k++] = 0; out[k++] = 1;
+    out[k++] = ver == QUIC_V2 ? 0xd0 : 0xc0;            /* Initial, packet number of 1 byte */
+    for (int i = 3; i >= 0; i--)
+        out[k++] = (uint8_t)(ver >> (8 * i));
     out[k++] = dl;
     memcpy(out + k, dcid, dl);
     k += dl;
@@ -211,6 +213,12 @@ static size_t initial(uint8_t *out, const uint8_t *dcid, uint8_t dl, unsigned pn
     out[0] ^= mask[0] & 0x0f;
     out[pn_off] ^= mask[1];
     return k;
+}
+
+/* a v1 one with the keys of its own DCID */
+static size_t initial(uint8_t *out, const uint8_t *dcid, uint8_t dl, unsigned pn, const uint8_t *fr, size_t fl, size_t size)
+{
+    return initial_keyed(out, QUIC_V1, dcid, dl, dcid, dl, pn, fr, fl, size);
 }
 
 /* one with a CRYPTO frame of a hello's first bytes and no padding: a datagram well below 1200 bytes
@@ -234,6 +242,179 @@ static void decided_by(flow *f, const uint8_t *d, size_t n)
 
 static size_t long_head(uint8_t *p, uint8_t first, const uint8_t *cid, uint8_t n);
 static size_t retry_pkt(uint8_t *p, const uint8_t *scid, uint8_t sl);
+
+/* A relayed flow decided by the hello of hl bytes in a v1 Initial under t_id, and the server's end of it. */
+static const uint8_t t_id[8] = { 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68 };
+static flow *relayed(int sp[2], const uint8_t *hello, size_t hl);
+
+/* a CRYPTO frame with n bytes at off */
+static size_t crypto_fr(uint8_t *o, size_t off, const uint8_t *d, size_t n)
+{
+    o[0] = 0x06;
+    o[1] = (uint8_t)(0x80 | off >> 24), o[2] = (uint8_t)(off >> 16), o[3] = (uint8_t)(off >> 8), o[4] = (uint8_t)off;
+    o[5] = (uint8_t)(0x40 | n >> 8), o[6] = (uint8_t)n;
+    memcpy(o + 7, d, n);
+    return 7 + n;
+}
+
+/* the client sends d: does it reach the server? */
+static bool goes_on(flow *f, int srv, const uint8_t *d, size_t n)
+{
+    static uint8_t got[2048];
+    from_client(f, d, n);
+    ssize_t g = recv(srv, got, sizeof got, MSG_DONTWAIT);
+    CHECK(g < 0 || (g == (ssize_t)n && !memcmp(got, d, n)));
+    return g >= 0;
+}
+
+/* n bytes at off of the CRYPTO stream, in an Initial under the server's connection ID (srv_id), or under the one
+ * decided on */
+static bool sent(flow *f, int srv, bool srv_id, unsigned pn, size_t off, const uint8_t *d, size_t n)
+{
+    static const uint8_t sid[8] = { 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 };
+    static uint8_t fr[1200], o[1200];
+    initial_keyed(o, QUIC_V1, t_id, 8, srv_id ? sid : t_id, 8, pn, fr, crypto_fr(fr, off, d, n), sizeof o);
+    return goes_on(f, srv, o, sizeof o);
+}
+
+static flow *relayed(int sp[2], const uint8_t *hello, size_t hl)
+{
+    static uint8_t fr[1200], d[1200];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+    flow *f = calloc(1, sizeof *f);
+    f->sfd = sp[0];
+    f->state = F_RELAY;
+    f->proto = P_QUIC;
+    f->peer = v4("10.1.0.2", 5000);
+    f->held_tail = &f->held;
+    initial(d, t_id, 8, 0, fr, crypto_fr(fr, 0, hello, hl), sizeof d);
+    decided_by(f, d, sizeof d);
+    return f;
+}
+
+static void relayed_end(flow *f, int sp[2])
+{
+    close(sp[0]);
+    close(sp[1]);
+    flow_drop_hello(f);
+    free(f);
+}
+
+/* The client's Initials after the server's first packet: under the server's connection ID, with the keys of the
+ * connection decided on. Read as those under the ID decided on are; then the second ClientHello, which follows a TLS
+ * HelloRetryRequest: relayed when it asks for what the first one did. */
+static void server_id(void)
+{
+    /* proves: F-QUIC-RELAY */
+    static const uint8_t sid[20] = { 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98 };
+    static uint8_t gold[2048], h1[512], bad[512], x[512], fr[1200], o[1200];
+    FILE *fp = fopen("tests/golden/quic-v1-rfc9001.bin", "rb");
+    CHECK(fp != NULL);
+    if (!fp)
+        return;
+    size_t gn = fread(gold, 1, sizeof gold, fp);
+    fclose(fp);
+    static quic_hello_state s;
+    tls_hello th;
+    quic_hello_init(&s);
+    CHECK_EQ(quic_hello_feed(&s, gold, gn, g_scratch, &th), QUIC_OK);
+    size_t hl = s.need, name = 0, alpn = 0;
+    memcpy(h1, s.buf, hl);
+    memcpy(bad, h1, hl);
+    while (memcmp(h1 + name, "example.com", 11))
+        name++;
+    memcpy(bad + name, "badsite.com", 11);
+    CHECK(th.has_alpn && th.alpn_len > 1 && !th.has_ech);
+    while (memcmp(h1 + alpn, th.alpn, th.alpn_len))
+        alpn++;
+    int sp[2];
+    static const uint8_t ack[] = { 2, 0, 0, 0, 0 };
+    static const uint8_t idl[] = { 0, 1, 8, 20 };
+    for (int v = 0; v < 2; v++)                         /* v2: after a compatible version negotiation (RFC 9368) */
+        for (size_t i = 0; i < 4; i++) {
+            uint32_t ver = v ? QUIC_V2 : QUIC_V1;
+            flow *f = relayed(sp, h1, hl);
+            initial_keyed(o, ver, t_id, 8, sid, idl[i], 1, ack, sizeof ack, sizeof o);
+            CHECK(goes_on(f, sp[1], o, sizeof o));
+            size_t fl = crypto_fr(fr, 0, h1, hl);
+            initial_keyed(o, ver, t_id, 8, sid, idl[i], 2, fr, fl, sizeof o);
+            CHECK(goes_on(f, sp[1], o, sizeof o));
+            o[sizeof o - 1] ^= 1;                       /* opened by nothing */
+            CHECK(!goes_on(f, sp[1], o, sizeof o));
+            fl = crypto_fr(fr, 0, bad, hl);
+            initial_keyed(o, ver, t_id, 8, sid, idl[i], 3, fr, fl, sizeof o);
+            CHECK(!goes_on(f, sp[1], o, sizeof o));
+            fl = crypto_fr(fr, name + 3, bad + name + 3, hl - name - 3);    /* the part a server may be missing */
+            initial_keyed(o, ver, t_id, 8, sid, idl[i], 4, fr, fl, sizeof o);
+            CHECK(!goes_on(f, sp[1], o, sizeof o));
+            CHECK_EQ(f->up, 5 * sizeof o);
+            relayed_end(f, sp);
+        }
+    for (int id = 0; id < 2; id++) {
+        int e;
+        /* the same name, another key share and the like; once more, and once more with a changed byte; a third one */
+        flow *f = relayed(sp, h1, hl);
+        e = sp[1];
+        memcpy(x, h1, hl);
+        x[10] ^= 1;
+        CHECK(sent(f, e, id, 1, hl, x, hl));
+        CHECK(sent(f, e, id, 2, hl, x, hl) && sent(f, e, id, 3, hl + 50, x + 50, 60) && sent(f, e, id, 4, 0, h1, hl));
+        CHECK(!sent(f, e, id, 5, hl, h1, hl) && !sent(f, e, id, 6, hl, bad, hl));
+        CHECK(!sent(f, e, id, 7, 2 * hl, bad, hl) && !sent(f, e, id, 8, 2 * hl, h1, 1));
+        CHECK(sent(f, e, id, 9, hl, x, hl));
+        relayed_end(f, sp);
+        /* another name; none of its bytes afterwards, the rest of the connection goes on */
+        f = relayed(sp, h1, hl);
+        e = sp[1];
+        CHECK(!sent(f, e, id, 1, hl, bad, hl) && !sent(f, e, id, 2, hl, bad, 20) && !sent(f, e, id, 3, hl, h1, hl));
+        CHECK(sent(f, e, id, 4, 0, h1, hl));
+        relayed_end(f, sp);
+        /* in two datagrams, in either order */
+        for (int last = 0; last < 2; last++)
+            for (int b = 0; b < 2; b++) {
+                f = relayed(sp, h1, hl);
+                e = sp[1];
+                const uint8_t *m = b ? bad : h1;
+                CHECK(sent(f, e, id, 1, last ? hl + 100 : hl, last ? m + 100 : m, last ? hl - 100 : 100));
+                CHECK(sent(f, e, id, 2, last ? hl : hl + 100, last ? m : m + 100, last ? 100 : hl - 100) == !b);
+                relayed_end(f, sp);
+            }
+        /* in one frame with the end of the first */
+        for (int b = 0; b < 2; b++) {
+            f = relayed(sp, h1, hl);
+            memcpy(x, h1 + hl - 5, 5);
+            memcpy(x + 5, b ? bad : h1, hl);
+            CHECK(sent(f, sp[1], id, 1, hl - 5, x, 5 + hl) == !b);
+            relayed_end(f, sp);
+        }
+        /* another protocol; an encrypted hello the first one did not announce; another message; no hello at all */
+        for (int c = 0; c < 4; c++) {
+            f = relayed(sp, h1, hl);
+            memcpy(x, h1, hl);
+            size_t at = 0;
+            if (c == 0)
+                x[alpn + 1] ^= 1;
+            if (c == 1) {
+                while (memcmp(x + at, "\x00\x2d\x00\x02\x01\x01", 6))  /* psk_key_exchange_modes */
+                    at++;
+                x[at] = 0xfe, x[at + 1] = 0x0d;
+            }
+            if (c == 2)
+                x[0] = 2;
+            if (c == 3)
+                memset(x + 4, 0xff, hl - 4);
+            CHECK(!sent(f, sp[1], id, 1, hl, x, hl));
+            relayed_end(f, sp);
+        }
+        /* bytes behind the second one, sent before it; bytes beyond what is read */
+        f = relayed(sp, h1, hl);
+        CHECK(sent(f, sp[1], id, 1, 2 * hl, bad, 30) && !sent(f, sp[1], id, 2, hl, h1, hl));
+        relayed_end(f, sp);
+        f = relayed(sp, h1, hl);
+        CHECK(!sent(f, sp[1], id, 1, hl + QUIC_HELLO_MAX, bad, 1) && !sent(f, sp[1], id, 2, 100000, bad, 50));
+        relayed_end(f, sp);
+    }
+}
 
 /* An Initial under the DCID and version decided on: relayed while it repeats the hello decided on, dropped when it
  * carries another one or does not open; from the client on a relayed flow, among what was held until the decision, and
@@ -391,8 +572,8 @@ static void other_connection(void)
     CHECK(new_connection(&f, d, n));                   /* DCID length differs */
     f.dcid_len = 8;
     memcpy(bad, d, n);
-    bad[n - 1] ^= 1;                                   /* does not authenticate under its own keys: */
-    CHECK(!new_connection(&f, bad, n));                /* a later Initial of the same connection */
+    bad[n - 1] ^= 1;                                   /* opens with no key titer has: a server may read it */
+    CHECK(new_connection(&f, bad, n));
     uint8_t *five = malloc(5);                         /* a long header cut after its version: */
     CHECK(five != NULL);
     if (five) {
@@ -425,7 +606,7 @@ static void other_connection(void)
     size_t sn = small_initial(bad, ocid);
     CHECK(sn < 100 && new_connection(&f, bad, sn));
     bad[sn - 1] ^= 1;
-    CHECK(!new_connection(&f, bad, sn));               /* not authenticated: a later packet */
+    CHECK(new_connection(&f, bad, sn));                /* opened by nothing */
     bad[sn - 1] ^= 1;
     memcpy(f.dcid, ocid, 8);
     CHECK(!new_connection(&f, bad, sn));               /* the connection decided on */
@@ -1088,6 +1269,7 @@ int main(void)
     records();
     other_connection();
     same_id();
+    server_id();
     retries();
     holds();
     decision();

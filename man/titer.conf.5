@@ -288,10 +288,14 @@ QUIC and other UDP flows delivered by nftables/iptables
 Initial packets (version 1 and 2; nothing else is decrypted), and the first matching rule decides the flow (one
 client address and port with one original destination). Its datagrams are held until then (at most 16 or 64 KB).
 A client Initial that starts another QUIC connection (another Destination Connection ID, or the one decided on in
-another QUIC version) is dropped, whether it was held before the decision (or before the hello read again after a
+another QUIC version or with another ClientHello) is dropped, whether it was held before the decision (or before the hello read again after a
 server's Retry) or came after it.
-So is such an Initial in a datagram below 1200 bytes, which titer does not read: a conforming server discards it, one
-that does not would read a hello the rules never saw.
+So is such an Initial in a datagram below 1200 bytes: a conforming server discards it, one that does not would read a
+hello the rules never saw.
+The later Initials of the connection decided on, also those under the connection ID the server chose, are relayed when
+they repeat the ClientHello titer read; one that the keys of the connection do not open is dropped.
+A second ClientHello, which a server asks for with a TLS HelloRetryRequest, is relayed when it has the server name, the
+ALPN protocols and the ECH extension (or none) of the first one, and dropped otherwise.
 On a flow decided as QUIC, a long-header datagram of a version titer does not read (draft-29, gQUIC, any other) is
 dropped the same way, under any Destination Connection ID, the one decided on included: its hello cannot be read.
 So is a datagram that coalesces, behind its first packet, a packet of another version or Destination Connection ID.
