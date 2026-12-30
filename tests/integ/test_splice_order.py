@@ -50,9 +50,23 @@ def check(name, ok, detail=""):
         print(f"FAIL {name} {detail}", flush=True)
 
 
-# the server: "down n" -> n bytes, word k (8 bytes, little endian) = 8k, then close
-SERVER = r"""
-import socket, struct, threading
+# the server: "down n" -> n bytes, word k (8 bytes, little endian) = 8k, then close; "up PIECES" -> what arrives is
+# printed at the end of stream, "urgent PIECES" -> they are sent (URGENT)
+URGENT = r"""
+import time
+def urgent(s, pieces):                  # "one,U,two": U is sent as urgent data, an empty piece is a pause, a number
+                                        # is that many bytes, "hello" a TLS ClientHello
+    hello = b"\3\3" + bytes(33) + b"\0\2\x13\1\1\0"
+    hello = b"\x16\3\1" + struct.pack(">HI", len(hello) + 4, 1 << 24 | len(hello)) + hello
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    for piece in pieces.split(","):
+        if piece:
+            s.sendall(hello if piece == "hello" else b"x" * int(piece) if piece.isdigit() else piece.encode(),
+                      socket.MSG_OOB if piece == "U" else 0)
+        else:
+            time.sleep(0.2)
+"""
+SERVER = "import socket, struct, threading" + URGENT + r"""
 def serve(c):
     try:
         head = b""
@@ -61,6 +75,26 @@ def serve(c):
             if not d:
                 return
             head += d
+        if head.startswith(b"urgent "):
+            urgent(c, head.decode()[7:-1])
+            c.recv(1)
+            return
+        if head.startswith(b"burst "):          # as urgent, and the end of stream at once
+            urgent(c, head.decode()[6:-1])
+            return
+        if head.startswith(b"count "):          # a slow reader: what arrives is counted
+            time.sleep(1)
+            n = 0
+            while d := c.recv(65536):
+                n += len(d)
+            print(n, flush=True)
+            return
+        if head.startswith(b"up "):
+            got = b""
+            while d := c.recv(4096):
+                got += d
+            print(got.decode(), flush=True)
+            return
         n = int(head.split()[1])
         chunk = 1 << 16
         for off in range(0, n, chunk):
@@ -171,6 +205,97 @@ while time.monotonic() < deadline and any(ended(port) is None for _, port in cli
     time.sleep(0.2)
 results = [ended(port) for _, port in clients if port]
 check("every access line ok", results and all(e == "ok" for e in results), results)
+# TCP urgent data (MSG_OOB) in a tunnel: the stream goes on after it, and titer waits instead of trying again and again.
+# splice(2) stops for good at an urgent byte while epoll reports the socket readable
+URGENT_CLIENT = "import socket, struct, sys" + URGENT + r"""
+s = socket.create_connection(("10.1.0.1", 3910), timeout=10)
+s.sendall(b"CONNECT 10.2.0.2:9000 HTTP/1.1\r\nHost: 10.2.0.2:9000\r\n\r\n")
+head = b""
+while b"\r\n\r\n" not in head:
+    head += s.recv(1) or sys.exit("no answer to CONNECT")
+way, pieces = sys.argv[1:]
+if way != "tls":
+    s.sendall(b"%s %s\n" % ({"up": b"up", "down": b"urgent"}.get(way, way.encode()), pieces.encode()))
+if way == "count":
+    time.sleep(0.2)
+    urgent(s, pieces)
+    sys.exit()
+if way == "burst":
+    time.sleep(1)
+    n = 0
+    while d := s.recv(65536):
+        n += len(d)
+    sys.exit(print(n))
+if way == "tls":                        # the tunnel's own first bytes: a ClientHello, then no answer
+    urgent(s, pieces)
+elif way == "up":
+    time.sleep(0.2)
+    urgent(s, pieces)
+else:
+    got = b""
+    s.settimeout(1)
+    try:
+        while d := s.recv(100):
+            got += d
+    except OSError:
+        pass
+    print(got.decode(), flush=True)
+print("idle", flush=True)
+sys.stdin.readline()
+"""
+
+
+def cpu_s():
+    """CPU seconds of the test's titer"""
+    try:
+        return sum(map(int, open(f"/proc/{tk.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) / \
+            os.sysconf("SC_CLK_TCK")
+    except OSError:                             # the BSDs: ps gives minutes:seconds
+        m, x = subprocess.run(["ps", "-o", "time=", "-p", str(tk.pid)], capture_output=True,
+                              text=True).stdout.strip().split(":")[-2:]
+        return 60 * int(m) + float(x)
+
+
+# (of two urgent bytes in a row the first becomes an ordinary one, by TCP: U is not compared)
+for way in ("up", "down"):
+    for what, pieces in (("one", "one,U,two"), ("one after a pause", "one,,U,,two"), ("two in a row", "one,U,U,two"),
+                         ("the last byte", "one,two,U")):
+        p = lab.start(lab.client, sys.executable, "-I", "-c", URGENT_CLIENT, way, pieces, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, text=True)
+        got = p.stdout.readline().strip() if way == "down" else None
+        p.stdout.readline()
+        a = cpu_s()
+        time.sleep(1)
+        used = cpu_s() - a
+        p.stdin.write("end\n")
+        p.stdin.close()
+        if way == "up":
+            got = srv.stdout.readline().strip()
+        p.wait(10)
+        check(f"urgent data {way}, {what}: the bytes around it arrive in order", got.replace("U", "") == "onetwo", got)
+        check(f"... and titer waits (CPU time in 1 s: {used:.2f} s)", used < 0.5)
+# an urgent byte behind a ClientHello the server has not answered (it waits for a line), whole and in a begun record:
+# titer looks at what waits before it is relayed, and must not do so again and again
+for what, pieces in (("a ClientHello", "hello,,U"), ("a ClientHello and half a record", "hello,,\x17\x03\x03,,U"),
+                     ("a ClientHello, more behind it", "hello,,\x17\x03\x03,,U,,\x01")):
+    p = lab.start(lab.client, sys.executable, "-I", "-c", URGENT_CLIENT, "tls", pieces, stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE, text=True)
+    p.stdout.readline()
+    a = cpu_s()
+    time.sleep(1)
+    used = cpu_s() - a
+    p.stdin.write("end\n")
+    p.stdin.close()
+    p.wait(10)
+    check(f"urgent data behind {what}: titer waits (CPU time in 1 s: {used:.2f} s)", used < 0.5)
+# the end of stream has arrived behind the urgent byte while titer still waits for a slow reader
+for way in ("count", "burst"):
+    p = lab.start(lab.client, sys.executable, "-I", "-c", URGENT_CLIENT, way, "4000000,U,2000", stdout=subprocess.PIPE,
+                  text=True)
+    n = (srv if way == "count" else p).stdout.readline().strip()
+    p.wait(10)
+    check(f"urgent data near the end of stream, a slow reader ({'up' if way == 'count' else 'down'}): every byte "
+          "around it arrives", n == "4002000", n)
 print(f"test_splice_order: {passed} passed, {failed} failed")
 shutil.rmtree(work, ignore_errors=True)
 sys.exit(1 if failed else 0)

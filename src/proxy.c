@@ -169,6 +169,7 @@ typedef struct conn {
     tls_again *again;             /* TLS relayed as it is: until the server's ServerHello, else NULL */
     bool      eof_c, eof_u, shut_u, shut_c;
     bool      fin_left;             /* spliced: client bytes the server had not acknowledged when it ended its side */
+    bool      ready[2];           /* by side: reported readable, and not spliced from since (fill) */
     uint32_t  ev[2];              /* events currently registered, by side (client, upstream) */
     uint64_t  up, down;
     uint64_t  up_seen, down_seen; /* of up and down, what the worker's totals hold already (bytes_flush) */
@@ -2727,6 +2728,7 @@ typedef struct {
     bool     blocked;             /* out: reading stopped because of the limit */
     tls_again **again;            /* the connection's (conn.again), and the direction in it: pump only */
     int      dir;
+    bool    *ready;               /* the source's (conn.ready) */
 } rl_gate;
 
 /* Move data src -> pipe -> dst. Returns -1 on a fatal error. */
@@ -2765,6 +2767,24 @@ static const char *side_failed(bool client)
 }
 
 #ifdef RELAY_PIPE
+/* Bytes of src into the empty pipe: spliced, or read here where splice(2) says there are none and recv(2) knows better.
+ * splice stops for good at a byte of TCP urgent data (EAGAIN, or 0 as at the end of stream once that has arrived),
+ * while epoll reports the socket readable for the bytes behind it. recv steps over the urgent byte, which is not
+ * relayed (as where a buffer takes the pipe's place). It is asked at an end of stream, and when nothing was spliced
+ * although the socket was reported readable (*ready); not on every EAGAIN, the usual end of a pass. As splice: the
+ * count, 0 at the end of stream, -1 with errno. */
+static ssize_t fill(int src, int pipe_w, size_t want, bool *ready)
+{
+    ssize_t n = splice(src, NULL, pipe_w, NULL, want, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    bool ask = n == 0 || (n < 0 && errno == EAGAIN && *ready);
+    *ready = false;
+    if (!ask)
+        return n;
+    uint8_t b[4096];                            /* PIPE_BUF: an empty pipe takes it whole */
+    n = recv(src, b, want < sizeof b ? want : sizeof b, MSG_DONTWAIT);
+    return n > 0 ? write(pipe_w, b, (size_t)n) : n;
+}
+
 static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof, uint64_t *count, bool *moved,
                 rl_gate *g)
 {
@@ -2812,7 +2832,7 @@ static int pump(worker *w, int src, rhold *h, uint32_t *pend, int dst, bool *eof
             if (again_looks(g) && *ahead < want)
                 want = *ahead;                  /* no more than was looked at */
         }
-        ssize_t n = splice(src, NULL, pfd[1], NULL, want, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+        ssize_t n = fill(src, pfd[1], want, g->ready);
         if (n == 0) {
             *eof = true;
             return 0;
@@ -3378,8 +3398,8 @@ static void relay_once(worker *w, conn *c)
             return;
     }
     uint64_t now_us = c->rl_rate ? mono_us() : 0;
-    rl_gate gu = { c->rl_tat[0], c->rl_rate, now_us, false, &c->again, TLS_AGAIN_CLIENT },
-            gd = { c->rl_tat[1], c->rl_rate, now_us, false, &c->again, TLS_AGAIN_SERVER };
+    rl_gate gu = { c->rl_tat[0], c->rl_rate, now_us, false, &c->again, TLS_AGAIN_CLIENT, &c->ready[0] },
+            gd = { c->rl_tat[1], c->rl_rate, now_us, false, &c->again, TLS_AGAIN_SERVER, &c->ready[1] };
     if (hd && !c->switched) {
         if (!c->buf && !(c->upg && !c->rh_done))   /* an upgrade request waits for its answer */
             hdr_up(w, c, &moved, &gu);
@@ -5055,6 +5075,8 @@ static void *worker_main(void *arg)
                         break;
                     }
                 }
+                if (e & EVQ_IN)
+                    c->ready[side] = true;
                 relay(w, c);
                 break;
             case CS_PXREQ:
