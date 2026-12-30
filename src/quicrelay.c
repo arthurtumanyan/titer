@@ -80,6 +80,8 @@ typedef struct flow {
     uint8_t  dcid_len;                  /* the DCID of the client Initial decided on (0: none) */
     uint8_t  dcid[QUIC_CID_MAX];
     uint32_t version;                   /* and its QUIC version */
+    uint8_t *hello;                     /* and its ClientHello, for the Initials that follow under them */
+    uint32_t hello_len;
     bool     retried;                   /* the server sent a Retry (only the first one counts) */
     uint8_t  rdcid_len;                 /* its connection ID: the client's next DCID, until its hello is read */
     uint8_t  rdcid[QUIC_CID_MAX];
@@ -135,7 +137,7 @@ static climit *g_climit, *g_hellos;
 static uint32_t g_climit_max, g_climit_cap;     /* what g_climit was set to */
 static uint8_t g_buf[65536], g_scratch[65536];
 static res_done_q g_resq = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = -1 };    /* names resolved for flows */
-static quic_hello_state g_probe;          /* new_connection(): a fresh reader for one datagram */
+static quic_hello_state g_probe;          /* new_connection(): a reader for one datagram */
 
 /* The counters for the metrics: written by the quic thread, read by the admin thread. */
 const char *const quic_result_name[QR_COUNT] = { "closed", "denied", "refused", "loop", "no-destination", "bad-hello",
@@ -530,6 +532,7 @@ static void flow_free(flow *f, const char *result)
     acct_unlink(f);
     hello_end(f);
     free(f->rqs);
+    free(f->hello);
     free(f->hf);
     if (f->res)
         resolve_cancel(f->res);
@@ -948,6 +951,22 @@ static void decide(flow *f, int status, const tls_hello *th)
     finish(f, r, 0);
 }
 
+/* The connection read by s becomes the one decided on. False: out of memory. */
+static bool decide_on(flow *f, const quic_hello_state *s)
+{
+    uint8_t *hello = malloc(s->need);
+    if (!hello)
+        return false;
+    memcpy(hello, s->buf, s->need);
+    free(f->hello);
+    f->hello = hello;
+    f->hello_len = s->need;
+    f->dcid_len = s->dcid_len;
+    memcpy(f->dcid, s->dcid, f->dcid_len);
+    f->version = s->version;
+    return true;
+}
+
 /* The destination is known (or why not): sockets, then what was held goes out. */
 static void decided(flow *f, const char *why)
 {
@@ -956,6 +975,8 @@ static void decided(flow *f, const char *why)
         why = "loop";
     if (!why)
         why = open_sockets(f, r);
+    if (!why && f->qs->dcid_len && !decide_on(f, f->qs))    /* 0: a flow decided as plain UDP */
+        why = "out of memory";
     char cl[CLIENTADDR_LEN], ds[64];
     if (why || (r && r->log) || log_enabled(LOG_DEBUG)) {
         clientaddr_text(&f->peer, true, cl, sizeof cl);
@@ -965,9 +986,6 @@ static void decided(flow *f, const char *why)
         if ((r && r->log) || log_enabled(LOG_DEBUG))
             log_msg(r && r->log ? LOG_INFO : LOG_DEBUG, "quic %s -> %s %s: %s", cl, ds, f->host[0] ? f->host : "-",
                     r ? "rule" : "default");
-        f->dcid_len = f->qs->dcid_len;  /* 0 for a flow decided as plain UDP */
-        memcpy(f->dcid, f->qs->dcid, f->dcid_len);
-        f->version = f->qs->version;
         /* what was held (read with the hello, or unread during a lookup) goes on as a datagram
          * after the decision would: an Initial of another connection is dropped */
         for (dgram *d = f->held; d; d = d->next)
@@ -1213,6 +1231,11 @@ static bool coalesced_alike(const uint8_t *d, size_t n)
     return true;
 }
 
+static bool same_dcid(const uint8_t *d, size_t n, const uint8_t *cid, uint8_t len)
+{
+    return n >= 6u + len && quic_peek_version(d, n) && d[5] == len && memcmp(d + 6, cid, len) == 0;
+}
+
 /* A client Initial of another QUIC connection on a relayed flow's addresses: its DCID or its
  * version differs from the one decided on (any DCID, on a flow decided as plain UDP) and it is
  * protected with the keys of its own DCID and version. A server answers an Initial of a version it
@@ -1230,16 +1253,21 @@ static bool coalesced_alike(const uint8_t *d, size_t n)
  * that authenticates under its own DCID in a datagram below 1200 bytes is another connection as
  * well: a conforming server discards it (RFC 9000 section 14.1), one that does not would read a
  * hello titer skipped. A datagram that coalesces a packet of another version or DCID behind its
- * first one is another connection too (coalesced_alike). */
+ * first one is another connection too (coalesced_alike). An Initial under the DCID and version
+ * decided on is read as well: those two alone do not make it one of that connection. The client
+ * uses that DCID until the server's first packet reaches it, and has only the hello decided on to
+ * send under it, in the same bytes. An Initial with other bytes, or one that the connection's keys
+ * do not open, is another connection (quic_hello_again). */
 static bool new_connection(const flow *f, const uint8_t *d, size_t n)
 {
     if (n < 6 || !quic_peek_version(d, n))
         return false;
     if (f->dcid_len && !coalesced_alike(d, n))
         return true;
-    if (d[5] == f->dcid_len && n >= 6u + f->dcid_len && memcmp(d + 6, f->dcid, f->dcid_len) == 0 &&
-        (!f->dcid_len || quic_peek_version(d, n) == f->version))
-        return false;
+    if (f->dcid_len && same_dcid(d, n, f->dcid, f->dcid_len) && quic_peek_version(d, n) == f->version) {
+        quic_hello_whole(&g_probe, f->version, f->dcid, f->dcid_len, f->hello, f->hello_len);
+        return !quic_hello_again(&g_probe, d, n, g_scratch);
+    }
     quic_hello_init(&g_probe);
     tls_hello th;
     int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
@@ -1295,10 +1323,9 @@ static void retry_hello(flow *f, const uint8_t *d, size_t n)
     if (rc == QUIC_MORE || rc == QUIC_IGNORED)
         return;
     const char *why = rc != QUIC_OK ? quic_strerror(rc) : !same_decision(f, &th) ? "another name or rule" : NULL;
+    if (!why && !decide_on(f, f->rqs))
+        why = "out of memory";
     if (!why) {
-        f->dcid_len = f->rdcid_len;     /* the connection decided on from now */
-        memcpy(f->dcid, f->rdcid, f->dcid_len);
-        f->version = f->rqs->version;
         /* what was held goes on as a datagram after the decision would: one the reader skipped
          * (another version under that ID, with a hello of its own) is another connection */
         for (dgram *g = f->held; g; g = g->next)
@@ -1316,11 +1343,6 @@ static void retry_hello(flow *f, const uint8_t *d, size_t n)
     free(f->rqs);
     f->rqs = NULL;
     f->rdcid_len = 0;
-}
-
-static bool same_dcid(const uint8_t *d, size_t n, const uint8_t *cid, uint8_t len)
-{
-    return n >= 6u + len && quic_peek_version(d, n) && d[5] == len && memcmp(d + 6, cid, len) == 0;
 }
 
 /* A datagram of the client's (from the listener, or on the flow's own socket). */
