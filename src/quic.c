@@ -201,7 +201,7 @@ static int finish(quic_hello_state *s, int rc)
 /* The next packet of a datagram, its long header read (RFC 9000 section 17.2; coalesced packets, section 12.2). */
 typedef struct {
     uint8_t  b0;
-    bool     initial;
+    unsigned type;                      /* QUIC_P_INITIAL, QUIC_P_0RTT or QUIC_P_HANDSHAKE */
     uint32_t ver;
     size_t   start, hlen;               /* where it is, its header's length */
     rd_t     dcid, body;                /* body: from the packet number on */
@@ -221,11 +221,11 @@ static int next_packet(rd_t *r, packet *k)
         return P_OTHER_VER;
     if (!rd_vec8(r, &k->dcid) || k->dcid.len > QUIC_CID_MAX || !rd_vec8(r, &scid) || scid.len > QUIC_CID_MAX)
         return P_END;
-    unsigned type = k->b0 >> 4 & 3, retry = k->ver == QUIC_V2 ? 0 : 3;
-    k->initial = type == (k->ver == QUIC_V2 ? 1u : 0u);
-    if (type == retry)
+    unsigned type = ((k->b0 >> 4 & 3) + (k->ver == QUIC_V2 ? 3 : 0)) & 3;     /* as version 1 numbers them */
+    if (type == 3)                      /* Retry */
         return P_END;
-    if (k->initial && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen)))
+    k->type = 1u << type;
+    if (k->type == QUIC_P_INITIAL && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen)))
         return P_END;
     if (!rd_varint(r, &plen) || plen > rd_left(r))
         return P_END;
@@ -254,7 +254,7 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
             fdcid = rd_ptr(&dcid);
             fdcid_len = dcid.len;
         }
-        if (!k.initial)
+        if (k.type != QUIC_P_INITIAL)
             continue;
         if (s->version) {             /* later packets of the flow: same version and DCID */
             if (k.ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0)
@@ -314,7 +314,7 @@ void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid
 
 bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch)
 {
-    rd_t r = rd_init(dgram, len);
+    rd_t r = rd_init(dgram, len), first = { 0 };
     packet k;
     for (int got; rd_left(&r) && (got = next_packet(&r, &k)) != P_END;) {
         uint8_t *plain;
@@ -322,14 +322,39 @@ bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uin
         uint64_t pn;
         if (got == P_OTHER_VER)
             return false;
+        /* a sender never coalesces packets of two connections, a server may read them all the same */
+        if (k.start == 0)
+            first = k.dcid;
+        else if (k.dcid.len != first.len || memcmp(rd_ptr(&k.dcid), rd_ptr(&first), first.len) != 0)
+            return false;
+        if (k.type != QUIC_P_INITIAL)
+            continue;
+        if (k.ver != s->version) {      /* negotiated between 1 and 2 (RFC 9368): that version's keys, of the same ID */
+            uint8_t id[QUIC_CID_MAX];
+            memcpy(id, s->dcid, s->dcid_len);
+            quic_initial_keys(s, k.ver, id, s->dcid_len);
+            s->version = k.ver;
+        }
         /* one that does not open is refused, not skipped: titer reads the packet number as the full one, a server
          * completes it from those it has seen on the connection, and may open what titer cannot */
-        if (k.initial && (k.ver != s->version ||
-                          !open_packet(s, dgram + k.start, k.hlen, rd_ptr(&k.body), k.body.len, scratch, &plain, &n, &pn) ||
-                          frames(s, plain, n, true) != QUIC_MORE))
+        if (!open_packet(s, dgram + k.start, k.hlen, rd_ptr(&k.body), k.body.len, scratch, &plain, &n, &pn) ||
+            frames(s, plain, n, true) != QUIC_MORE)
             return false;
     }
     return true;
+}
+
+unsigned quic_packets(const uint8_t *dgram, size_t len)
+{
+    unsigned types = 0;
+    rd_t r = rd_init(dgram, len);
+    packet k;
+    for (int got; rd_left(&r) && (got = next_packet(&r, &k)) != P_END;)
+        if (got == P_OTHER_VER)
+            return types | QUIC_P_OTHER;
+        else
+            types |= k.type;
+    return types;
 }
 
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len)

@@ -36,13 +36,15 @@
 #include "logfmt.h"
 #include "nfct.h"
 #include "proxy.h"
+#include "quic.h"
+#include "quicrelay.h"
 #include "resolve.h"
 #include "rules.h"
 #include "upgrade.h"
 #include "util.h"
 
 enum { K_WAKE = 1, K_QUEUE, K_EVENTS, K_CTL, K_CHAN };     /* what a descriptor of the thread is */
-enum { S_HELLO, S_RESOLVE, S_ANSWER, S_KERNEL };
+enum { S_HELLO, S_RESOLVE, S_ANSWER, S_KERNEL, S_DROP };   /* S_DROP: a UDP flow that ended, its datagrams dropped */
 #ifndef HANDOVER_BUCKETS
 #define HANDOVER_BUCKETS 16384
 #endif
@@ -50,13 +52,26 @@ enum { TICK_MS = 250,                   /* how often the connections not release
        SWEEP_MAX_MS = 30000,            /* the longest time between two reads of the kernel's table (byte counts,
                                          * idle_timeout, ends whose event was lost) */
        FT_MS = 10000,                   /* how often to ask for the flowtables of other tables */
+       SERVED_MS = 300000,              /* how long a cut flow the server knows has to be quiet with idle_timeout 0 */
        SWEEP_LOST_MS = 60000,
        HELD_BYTES = 64 << 20,           /* first bytes kept, of all connections together */
        STALLS = 1024, STALL_MS = 3600000,   /* clients whose first bytes did not come in one go: how many, how long */
        SEQ_SWEEP = 1, SEQ_GET = 2, SEQ_FT = 3 };    /* the netlink sequence numbers of the thread's questions */
 
+/* A UDP flow until it is released: the hello, and copies of the datagrams that wait in the queue, whose Initials are held
+ * against it when it is whole */
+typedef struct {
+    quic_hello_state hs;
+    uint8_t *held[QUIC_HOLD];
+    uint32_t ids[QUIC_HOLD];            /* the kernel gives each datagram an entry of its own until one of them is let go */
+    size_t   len[QUIC_HOLD], bytes;
+    uint8_t  retry[QUIC_CID_MAX], retry_len;    /* the server's Retry: the client starts over under this connection ID */
+    bool     answered;                  /* the server has sent a Handshake packet: it has the whole hello */
+} dgrams;
+
 /* What a connection needs until it is released */
 typedef struct {
+    dgrams    *q;                       /* UDP */
     firstbytes fb;
     uint32_t   held_c[HANDOVER_HOLD], held_s[HANDOVER_HOLD];     /* packets in the queues, by side */
     unsigned   n_c, n_s;
@@ -69,6 +84,7 @@ typedef struct {
     uint64_t   res_ms;                  /* and when it started */
     bool       counted;                 /* in g_waiting, the limit per client of these */
     bool       spoke;                   /* the client has sent data, taken or not */
+    bool       served;                  /* S_DROP: allowed before, so that the server knows the flow */
     uint8_t    again;                   /* S_HELLO: segments that brought nothing new */
 } pending;
 
@@ -95,7 +111,7 @@ typedef struct hflow {
 } hflow;
 
 static const config *g_c;
-static int g_li[2] = { -1, -1 };        /* the handover listener of IPv4, IPv6 */
+static int g_li[2][2] = { { -1, -1 }, { -1, -1 } };     /* the handover listener of TCP, UDP; of IPv4, IPv6 */
 static int g_q = -1, g_ev = -1, g_ctl = -1, g_ep = -1, g_wake[2] = { -1, -1 };
 static int g_chan = -1;                 /* the new process of an upgrade: the pipe from the old one, until it handed over */
 static int g_give[2] = { -1, -1 };      /* the old one's pipe: the end the new process gets, and the one it writes to */
@@ -108,6 +124,10 @@ static hflow *g_kernel, *g_wait;        /* released; not released yet */
 static size_t g_nkernel, g_nwait, g_held;       /* g_held: the first bytes kept, in all */
 static uint8_t g_seed[16];
 static climit *g_waiting;
+static climit *g_udp;                   /* max_connections_per_client for UDP flows, as the quic listener counts them */
+static uint32_t g_udp_max, g_udp_cap;   /* what it was set to */
+static quic_hello_state g_probe;
+static uint8_t g_scratch[1 << 16];
 static uint8_t g_buf[1 << 17], g_table[1 << 16], g_out[1 << 16];     /* from the queues, from the table, to the queues */
 static size_t g_nout;                   /* verdicts not sent yet */
 static uint32_t g_sweep;                /* the number of the sweep under way or done last */
@@ -166,18 +186,19 @@ static bool nl_send(int fd, const void *b, size_t n)
     return r == (ssize_t)n;
 }
 
-/* Binds the three queues on fd; 0 or an errno. EBUSY: another process has them. */
+/* Binds the queues on fd; 0 or an errno. EBUSY: another process has them. */
 static int bind_queues(int fd)
 {
     static const struct { uint16_t q; uint32_t range, maxlen; } Q[] = {
-        { HQ_SYN, 256, 4096 }, { HQ_CLIENT, 0xffff, HANDOVER_PENDING * 16 }, { HQ_SERVER, 160, HANDOVER_PENDING * 16 } };
+        { HQ_SYN, 256, 4096 }, { HQ_CLIENT, 0xffff, HANDOVER_PENDING * 16 }, { HQ_SERVER, 160, HANDOVER_PENDING * 16 },
+        { HQ_UDP_CLIENT, 0xffff, HANDOVER_PENDING * 4 }, { HQ_UDP_SERVER, 0xffff, HANDOVER_PENDING * 4 } };
     uint8_t b[512];
     size_t n = 0;
-    for (size_t i = 0; i < 3; i++)
-        nfq_put_bind(b, sizeof b, &n, Q[i].q, Q[i].range, Q[i].maxlen);
+    for (size_t i = 0; i < sizeof Q / sizeof Q[0]; i++)
+        nfq_put_bind(b, sizeof b, &n, Q[i].q, Q[i].range, Q[i].maxlen, i < 3);
     if (!nl_send(fd, b, n))
         return errno;
-    for (int acks = 0; acks < 6;) {                     /* two messages a queue */
+    for (size_t acks = 0; acks < 2 * sizeof Q / sizeof Q[0];) {      /* two messages a queue */
         struct pollfd pf = { .fd = fd, .events = POLLIN };
         uint8_t in[4096];
         if (poll(&pf, 1, 5000) != 1)
@@ -274,6 +295,10 @@ static hflow *find(const ct_tuple *t)
     return NULL;
 }
 
+static bool is_udp(const hflow *f) { return f->t.proto == IPPROTO_UDP; }
+
+static int listener_of(const ct_tuple *t) { return g_li[t->proto == IPPROTO_UDP][t->family == AF_INET6]; }
+
 static struct sockaddr_storage addr_of(const hflow *f, bool dst)
 {
     struct sockaddr_storage ss = { .ss_family = f->t.family };
@@ -318,6 +343,17 @@ static void client16(const hflow *f, uint8_t a[16])
     sockaddr_to16(&peer, a);
 }
 
+/* the datagrams that wait forgotten (their packets have a verdict) */
+static void dgrams_free(dgrams *q)
+{
+    for (size_t i = 0; i < QUIC_HOLD; i++) {
+        free(q->held[i]);
+        q->held[i] = NULL;
+    }
+    g_held -= q->bytes;
+    q->bytes = 0;
+}
+
 static void pending_free(hflow *f)
 {
     pending *p = f->p;
@@ -332,8 +368,36 @@ static void pending_free(hflow *f)
     }
     g_held -= p->fb.n;
     fb_free(&p->fb);
+    if (p->q)
+        dgrams_free(p->q);
+    free(p->q);
     free(p);
     f->p = NULL;
+}
+
+static void limit_release(hflow *f)
+{
+    uint8_t a[16];
+    client16(f, a);
+    if (f->limit_held && is_udp(f))
+        climit_release(g_udp, a);
+    else if (f->limit_held)
+        proxy_client_release(a);
+    f->limit_held = false;
+}
+
+static bool limit_acquire(const ct_tuple *t, const uint8_t a[16], bool *held)
+{
+    if (t->proto != IPPROTO_UDP)
+        return proxy_client_acquire(a, held);
+    const config *lc = live_acquire();
+    uint32_t max = lc ? lc->max_connections_per_client : 0, cap = lc ? lc->max_connections : 0;
+    live_release(lc);
+    if ((max != g_udp_max || cap != g_udp_cap) && climit_set(g_udp, max, cap)) {
+        g_udp_max = max;
+        g_udp_cap = cap;
+    }
+    return climit_acquire(g_udp, a, held);
 }
 
 /* The packets that wait dropped: one without a verdict would take a place in its queue for good. */
@@ -341,7 +405,7 @@ static void drop_held(hflow *f)
 {
     pending *p = f->p;
     for (unsigned i = 0; p && i < p->n_c; i++)
-        verdict(HQ_CLIENT, p->held_c[i], NF_DROP, -1);
+        verdict(is_udp(f) ? HQ_UDP_CLIENT : HQ_CLIENT, p->held_c[i], NF_DROP, -1);
     for (unsigned i = 0; p && i < p->n_s; i++)
         verdict(HQ_SERVER, p->held_s[i], NF_DROP, -1);
     if (p)
@@ -353,11 +417,7 @@ static void flow_free(hflow *f)
 {
     list_del(f);
     pending_free(f);
-    if (f->limit_held) {
-        uint8_t a[16];
-        client16(f, a);
-        proxy_client_release(a);
-    }
+    limit_release(f);
     hflow **pp = &g_hash[bucket(&f->t)];
     while (*pp != f)
         pp = &(*pp)->hnext;
@@ -371,13 +431,16 @@ static void flow_free(hflow *f)
 static hflow *flow_new(const ct_tuple *t, uint32_t id, bool waits)
 {
     hflow *f = calloc(1, sizeof *f);
-    if (!f || (waits && !(f->p = calloc(1, sizeof *f->p)))) {
+    if (!f || (waits && !(f->p = calloc(1, sizeof *f->p))) ||
+        (waits && t->proto == IPPROTO_UDP && !(f->p->q = calloc(1, sizeof *f->p->q)))) {
+        if (f)
+            free(f->p);
         free(f);
         return NULL;
     }
     f->t = *t;
     f->id = id;
-    f->li = (uint32_t)g_li[t->family == AF_INET6];
+    f->li = (uint32_t)listener_of(t);
     size_t b = bucket(t);
     f->hnext = g_hash[b];
     g_hash[b] = f;
@@ -403,7 +466,8 @@ static size_t record(const hflow *f, const char *result, const config *lc, const
     hello_alpn_text(f->alpn, f->alpn_len, alpn, sizeof alpn);
     logrec r = {
         .time = when, .listener = g_c->listeners[f->li].name, .client = cl, .client_ip = ip, .dst = ds,
-        .host = f->host ? f->host : "", .proto = f->proto == P_TLS ? "tls" : f->proto == P_HTTP ? "http" : "unknown",
+        .host = f->host ? f->host : "", .proto = f->proto == P_TLS ? "tls" : f->proto == P_HTTP ? "http" : f->proto == P_QUIC ? "quic"
+                                             : is_udp(f) ? "udp" : "unknown",
         .result = result, .alpn = alpn, .ja4 = f->ja4, .tls = f->tls ? hello_tls_text(f->tls, tv) : NULL,
         .ech = f->tls ? f->ech : -1, .client_port = lc && lc->client_address == CA_FULL ? f->t.sport : 0,
         .rule = f->rule && f->rs ? rules_position(f->rs, f->rule) : 0, .conn = f->conn, .up = f->up, .down = f->down,
@@ -429,7 +493,9 @@ static void account_flow(hflow *f, bool end, bool denied)
     f->down_acct = f->down;
 }
 
-static void flow_end(hflow *f, enum handover_result res)
+/* The end of f: its record, its bytes counted. A UDP flow that is not over for its client (forget false) stays a while in
+ * the state S_DROP: what the client goes on sending must not start a flow of its own, decided without the name. */
+static void flow_done(hflow *f, enum handover_result res, bool forget)
 {
     const char *result = handover_result_name[res];
     char line[1024];
@@ -449,7 +515,31 @@ static void flow_end(hflow *f, enum handover_result res)
         events_push(line, n);
     live_release(lc);
     drop_held(f);
-    flow_free(f);
+    if (forget || !is_udp(f)) {
+        flow_free(f);
+        return;
+    }
+    list_del(f);
+    /* the server would go on with a connection cut in the middle, without its name: new rules, titerctl kill */
+    bool served = (res == HR_RULES_CHANGED || res == HR_KILLED) && (f->state == S_KERNEL || f->state == S_ANSWER);
+    bool counted_ = f->p && f->p->counted;      /* a dropped flow keeps its place in the limit per client */
+    if (counted_)
+        f->p->counted = false;
+    pending_free(f);
+    f->p = calloc(1, sizeof *f->p);
+    if (f->p)
+        f->p->counted = counted_, f->p->served = served;
+    f->state = S_DROP;
+    f->last_ms = mono_ms();
+    list_add(f);
+    limit_release(f);
+    if (!f->p)
+        flow_free(f);
+}
+
+static void flow_end(hflow *f, enum handover_result res)
+{
+    flow_done(f, res, true);
 }
 
 /* the kernel's byte counts of f */
@@ -488,6 +578,13 @@ static void refuse(hflow *f, enum handover_result res)
 {
     pending *p = f->p;
     bool told = false;
+    if (is_udp(f)) {                    /* dropped, as the quic listener does: the browser goes to TCP */
+        for (unsigned i = 0; i < p->n_c; i++)
+            verdict(HQ_UDP_CLIENT, p->held_c[i], NF_DROP, -1);
+        p->n_c = 0;
+        flow_done(f, res, false);
+        return;
+    }
     for (unsigned i = 0; i < p->n_c; i++, told = true)
         verdict(HQ_CLIENT, p->held_c[i], i ? NF_DROP : NF_REPEAT, i ? -1 : CTL_REFUSED);
     for (unsigned i = 0; i < p->n_s; i++, told = true)
@@ -498,20 +595,33 @@ static void refuse(hflow *f, enum handover_result res)
     flow_end(f, res);
 }
 
-/* The kernel carries it from now on: queue and id name the packet whose verdict says so. */
-static void released(hflow *f, uint16_t queue, uint32_t id)
+/* A connection of the kernel's, or one no packet waits of, ends by titer's will. */
+static void stop_it(hflow *f, enum handover_result res)
 {
-    verdict(queue, id, NF_ACCEPT, CTL_RELEASED);
+    cut(&f->t, f->id);
+    flow_done(f, res, false);
+}
+
+/* From the connections not released yet to those the kernel carries */
+static void to_kernel(hflow *f)
+{
     if (f->rs && rules_version(f->rs) != g_rules)
         g_rules = 0;                    /* decided by rules that have changed since: again, with all the others */
     struct sockaddr_storage peer = addr_of(f, false);
-    if (FEAT_account)
+    if (FEAT_account && !is_udp(f))
         account_tcp_seen(&peer);        /* the server's acknowledgement came through the client's own handshake */
     list_del(f);
     pending_free(f);
     f->state = S_KERNEL;
     f->last_ms = mono_ms();
     list_add(f);
+}
+
+/* The kernel carries it from now on: queue and id name the packet whose verdict says so. */
+static void released(hflow *f, uint16_t queue, uint32_t id)
+{
+    verdict(queue, id, NF_ACCEPT, CTL_RELEASED);
+    to_kernel(f);
 }
 
 /* What the rules decide f by; f keeps the hello's part, so that a new rule set decides it again (decide_again). */
@@ -523,7 +633,28 @@ static void facts(const hflow *f, conn_facts *fs)
                         .ech = f->ech, .tls_version = f->tls, .connect_mismatch = f->cmis };
     memcpy(fs->client, f->t.src, 16);
     struct sockaddr_storage dst = addr_of(f, true);
+    if (is_udp(f))
+        fs->udp_port = f->t.dport;
     facts_set_dst(fs, &dst);
+}
+
+/* A client's datagram that opens a QUIC connection of its own: an Initial under the keys of its own connection ID, of any
+ * length, as the relay reads it (new_connection in src/quicrelay.c). */
+static bool opens_quic(const uint8_t *d, size_t n)
+{
+    tls_hello th;
+    quic_hello_init(&g_probe);
+    g_probe.any_dcid = true;
+    int rc = quic_hello_feed(&g_probe, d, n, g_scratch, &th);
+    return rc == QUIC_IGNORED ? g_probe.small : rc != QUIC_NOT_QUIC && rc != QUIC_UNKNOWN_VER;
+}
+
+/* Whether a client's datagram may follow the one decided by: it brings the server no other hello. */
+static bool may_follow(const hflow *f, const uint8_t *d, size_t n)
+{
+    if (f->proto != P_QUIC)
+        return !opens_quic(d, n);
+    return quic_hello_again(&f->p->q->hs, d, n, g_scratch);
 }
 
 static bool allowed(const rule_t *r)
@@ -552,6 +683,22 @@ static void finish(hflow *f, const rule_t *r)
     }
     say(f, level, r ? "rule" : "default");
     f->state = S_ANSWER;
+    if (is_udp(f)) {
+        /* those that wait go on, the entry of the first one is the flow's from then on; another connection's do not */
+        bool first = true;
+        for (unsigned i = 0; i < p->n_c; i++) {
+            bool ok = may_follow(f, p->q->held[i], p->q->len[i]);
+            if (ok && first)
+                f->id = p->q->ids[i];
+            first &= !ok;
+            verdict(HQ_UDP_CLIENT, p->held_c[i], ok ? NF_ACCEPT : NF_DROP, ok && f->proto == P_UDP ? CTL_PLAIN : -1);
+        }
+        p->n_c = 0;
+        dgrams_free(p->q);
+        if (f->proto == P_UDP)
+            to_kernel(f);
+        return;
+    }
     p->upto = p->fb.base + (uint32_t)p->fb.n + p->fb.fin;
     for (unsigned i = 0; i < p->n_c; i++)
         verdict(HQ_CLIENT, p->held_c[i], NF_ACCEPT, -1);
@@ -604,37 +751,37 @@ static bool look_up(hflow *f)
     return true;
 }
 
-/* Reads the first bytes, and decides when they tell enough. done: hello_timeout has passed. */
-static void read_hello(hflow *f, bool done)
+/* What the hello says, kept for the decision and the records: th of TLS or QUIC (or NULL), the host's name (or NULL).
+ * False: out of memory. */
+static bool learn(hflow *f, const tls_hello *th, const char *host)
 {
-    static hello_info h;                /* the thread's alone */
-    pending *p = f->p;
+    if (host && !(f->host = xstrdup(host)))
+        return false;
+    if (!th)
+        return true;
+    f->ech = th->has_ech;
+    f->tls = th->best_version;
+    if (th->has_alpn && th->alpn_len) {
+        if (!(f->alpn = malloc(th->alpn_len)))
+            return false;
+        memcpy(f->alpn, th->alpn, th->alpn_len);
+        f->alpn_len = th->alpn_len;
+    }
+    if (FEAT_ja4)
+        ja4_compute(th, f->ja4);
+    return true;
+}
+
+/* The hello is read: refused by itself (res), else the rules decide. */
+static void decide(hflow *f, const tls_hello *th, const char *host, enum handover_result res)
+{
     const config *lc = live_acquire();
-    size_t max = lc ? lc->hello_max : 0;
-    done |= p->fb.fin || p->fb.n >= max;
-    enum hello_kind k = hello_read_bytes(p->fb.b, p->fb.n < max ? p->fb.n : max, max, done, p->fb.fin, &h);
-    if (k == HELLO_MORE) {
-        live_release(lc);
-        return;
-    }
-    f->proto = h.proto;
-    const char *host = k == HELLO_TLS && h.th.sni_valid ? h.th.sni : k == HELLO_HTTP && h.hr.host_valid ? h.hr.host : NULL;
-    bool internal = host && inthost_kind(lc, host), mem = !host || (f->host = xstrdup(host));
+    bool internal = host && inthost_kind(lc, host);
     live_release(lc);
-    if (k == HELLO_TLS) {
-        f->ech = h.th.has_ech;
-        f->tls = h.th.best_version;
-        if (h.th.has_alpn && h.th.alpn_len && (mem = mem && (f->alpn = malloc(h.th.alpn_len)))) {
-            memcpy(f->alpn, h.th.alpn, h.th.alpn_len);
-            f->alpn_len = h.th.alpn_len;
-        }
-        if (FEAT_ja4)
-            ja4_compute(&h.th, f->ja4);
-    }
-    if (k == HELLO_REFUSED || internal || !mem) {
+    bool mem = learn(f, th, host);
+    if (res != HR_OK || internal || !mem) {
         /* one of the router's own names at another address: titer's listeners serve them, no server does */
-        refuse(f, internal ? HR_INTERNAL_PAGE : !mem ? HR_REFUSED
-                           : !strcmp(h.result, "malformed-http") ? HR_MALFORMED_HTTP : HR_BAD_HELLO);
+        refuse(f, internal ? HR_INTERNAL_PAGE : !mem ? HR_REFUSED : res);
         return;
     }
     f->rs = rules_acquire();
@@ -647,6 +794,31 @@ static void read_hello(hflow *f, bool done)
         finish(f, r);
     else if (!look_up(f))
         checked(f, false, "resolve-failed");
+}
+
+/* Reads the first bytes, and decides when they tell enough. done: hello_timeout has passed. */
+static void read_hello(hflow *f, bool done)
+{
+    static hello_info h;                /* the thread's alone */
+    pending *p = f->p;
+    if (is_udp(f)) {                    /* a hello never whole */
+        if (done) {
+            f->proto = P_QUIC;
+            decide(f, NULL, NULL, HR_BAD_HELLO);
+        }
+        return;
+    }
+    const config *lc = live_acquire();
+    size_t max = lc ? lc->hello_max : 0;
+    live_release(lc);
+    done |= p->fb.fin || p->fb.n >= max;
+    enum hello_kind k = hello_read_bytes(p->fb.b, p->fb.n < max ? p->fb.n : max, max, done, p->fb.fin, &h);
+    if (k == HELLO_MORE)
+        return;
+    f->proto = h.proto;
+    decide(f, k == HELLO_TLS ? &h.th : NULL,
+           k == HELLO_TLS && h.th.sni_valid ? h.th.sni : k == HELLO_HTTP && h.hr.host_valid ? h.hr.host : NULL,
+           k != HELLO_REFUSED ? HR_OK : !strcmp(h.result, "malformed-http") ? HR_MALFORMED_HTTP : HR_BAD_HELLO);
 }
 
 /* After a reload: every connection decided before by the new rules, at this time. One they deny, or whose rule now needs the
@@ -671,8 +843,7 @@ static void decide_again(void)
         f->rule = rules_match(rs, &fs);
         if (allowed(f->rule) && !(f->rule && rule_needs_relay(f->rule)))
             continue;
-        cut(&f->t, f->id);
-        flow_end(f, HR_RULES_CHANGED);
+        stop_it(f, HR_RULES_CHANGED);
         n++;
     }
     rules_release(rs);
@@ -713,6 +884,55 @@ static bool stalled_before(const ct_tuple *t)
 
 /* ---- packets ---------------------------------------------------------------------- */
 
+/* A new connection, of the protocols protos as its hello may say: titer reads it, or NULL: the listener takes it, for a rule
+ * may need the relay, or there is no room. */
+static hflow *take(const ct_info *ct, uint8_t protos)
+{
+    hflow probe = { .t = ct->t, .li = (uint32_t)listener_of(&ct->t) };
+    if (g_draining || g_foreign || listener_of(&ct->t) < 0)
+        return NULL;
+    conn_facts fs;
+    bool need_dst, need_hello, udp = is_udp(&probe);
+    facts(&probe, &fs);
+    fs.early = true;
+    ruleset *rs = rules_acquire();
+    const rule_t *r = rs ? rules_match_early(rs, &fs, &need_dst, &need_hello) : NULL;
+    /* TCP denied whatever it says: the listener answers it with titer's page or alert */
+    bool relay = !rs || (!udp && !need_hello && !allowed(r)) || rules_may_relay(rs, &fs, protos);
+    rules_release(rs);
+    if (relay)
+        return NULL;
+    const config *lc = live_acquire();
+    bool room = g_nwait < HANDOVER_PENDING && (!lc || !lc->max_connections || g_nwait + g_nkernel < lc->max_connections);
+    live_release(lc);
+    uint8_t a[16];
+    hflow *f = NULL;
+    bool held = false, waits = false;
+    client16(&probe, a);
+    room = room && climit_acquire(g_waiting, a, &waits) && limit_acquire(&ct->t, a, &held);
+    if (room && (f = flow_new(&ct->t, ct->id, true))) {
+        f->limit_held = held;
+        f->p->counted = waits;
+        f->start_ms = f->last_ms = mono_ms();
+        f->p->ask_ms = f->start_ms + 1000;
+        f->conn = proxy_next_id();
+        if (udp)
+            quic_hello_init(&f->p->q->hs);
+        return f;
+    }
+    if (held)
+        (udp ? climit_release(g_udp, a) : proxy_client_release(a));
+    if (waits)
+        climit_release(g_waiting, a);
+    if (!room && mono_ms() - g_full_logged_ms >= 10000) {
+        g_full_logged_ms = mono_ms();
+        log_warn("handover: no room for another connection (%zu not decided yet, %zu in the kernel; limits: %d, %d per "
+                 "client, max_connections, max_connections_per_client): the listener takes it", g_nwait, g_nkernel,
+                 HANDOVER_PENDING, HANDOVER_PENDING_CLIENT);
+    }
+    return NULL;
+}
+
 /* The client's SYN. The answer without a label leaves the connection to the listener. */
 static void on_syn(const nfq_packet *k)
 {
@@ -743,51 +963,26 @@ static void on_syn(const nfq_packet *k)
         verdict(HQ_SYN, k->id, NF_ACCEPT, -1);
         return;
     }
-    hflow probe = { .t = k->ct.t, .li = (uint32_t)g_li[k->ct.t.family == AF_INET6] };
-    conn_facts fs;
-    bool relay = g_draining || g_foreign || g_li[k->ct.t.family == AF_INET6] < 0 || !read || s.dlen || s.fastopen ||
-                 stalled_before(&k->ct.t), need_dst, need_hello, room = true;
-    uint8_t a[16];
-    if (!relay) {
-        facts(&probe, &fs);
-        fs.early = true;
-        ruleset *rs = rules_acquire();
-        const rule_t *r = rs ? rules_match_early(rs, &fs, &need_dst, &need_hello) : NULL;
-        /* denied whatever it says: the listener answers it with titer's page or alert */
-        relay = !rs || (!need_hello && !allowed(r)) || rules_may_relay(rs, &fs, P_TLS | P_HTTP);
-        rules_release(rs);
+    f = !read || s.dlen || s.fastopen || stalled_before(&k->ct.t) ? NULL : take(&k->ct, P_TLS | P_HTTP);
+    if (f)
+        f->p->fb.base = s.seq + 1;
+    else
+        atomic_fetch_add_explicit(&g_m_relayed, 1, memory_order_relaxed);
+    verdict(HQ_SYN, k->id, NF_ACCEPT, f ? CTL_INLINE : -1);
+}
+
+/* A UDP flow's first datagram, and those that follow until one of them is let go */
+static void on_first(const nfq_packet *k)
+{
+    hflow *f = find(&k->ct.t);
+    if (f && f->state == S_DROP) {
+        f->last_ms = mono_ms();
+        verdict(HQ_SYN, k->id, NF_DROP, -1);
+        return;
     }
-    if (!relay) {
-        const config *lc = live_acquire();
-        room = g_nwait < HANDOVER_PENDING && (!lc || !lc->max_connections || g_nwait + g_nkernel < lc->max_connections);
-        live_release(lc);
-    }
-    f = NULL;
-    if (!relay && room) {
-        client16(&probe, a);
-        bool held = false, counted_ = false;
-        room = climit_acquire(g_waiting, a, &counted_) && proxy_client_acquire(a, &held);
-        if (room && (f = flow_new(&k->ct.t, k->ct.id, true))) {
-            f->limit_held = held;
-            f->p->counted = counted_;
-            f->p->fb.base = s.seq + 1;
-            f->start_ms = f->last_ms = mono_ms();
-            f->p->ask_ms = f->start_ms + 1000;
-            f->conn = proxy_next_id();
-        } else {
-            if (held)
-                proxy_client_release(a);
-            if (counted_)
-                climit_release(g_waiting, a);
-        }
-    }
-    if (!room && mono_ms() - g_full_logged_ms >= 10000) {
-        g_full_logged_ms = mono_ms();
-        log_warn("handover: no room for another connection (%zu not decided yet, %zu in the kernel; limits: %d, %d per "
-                 "client, max_connections, max_connections_per_client): the listener takes it", g_nwait, g_nkernel,
-                 HANDOVER_PENDING, HANDOVER_PENDING_CLIENT);
-    }
-    if (!f)
+    /* one of a flow the kernel carries (its entry's end would have been read before this): taken apart from its flow, since
+     * it came before the entry was there; it joins it */
+    if (!f && !(f = take(&k->ct, P_QUIC | P_UDP)))
         atomic_fetch_add_explicit(&g_m_relayed, 1, memory_order_relaxed);
     verdict(HQ_SYN, k->id, NF_ACCEPT, f ? CTL_INLINE : -1);
 }
@@ -911,6 +1106,133 @@ static void on_server(const nfq_packet *k)
     }
 }
 
+/* A UDP flow's packet from the forward chain: its flow and the datagram. NULL: dropped here. */
+static hflow *known_udp(const nfq_packet *k, const uint8_t **d, size_t *n)
+{
+    hflow *f = k->has_ct ? find(&k->ct.t) : NULL;
+    *d = udp_read(k->data, k->len, k->full, n);
+    bool confirmed = k->ct.status & IPS_CONFIRMED;
+    if (f && f->state == S_DROP) {
+        f->last_ms = mono_ms();
+    } else if (f && !f->p && confirmed && f->id != k->ct.id) {  /* another entry, and the end of the flow's was not told */
+        flow_end(f, HR_OK);
+        f = NULL;
+    } else if (f && *d) {
+        if (confirmed)
+            f->id = k->ct.id;
+        return f;
+    }
+    verdict(k->queue, k->id, NF_DROP, -1);
+    if (!f && k->has_ct && confirmed)
+        cut(&k->ct.t, k->ct.id);        /* another titer's before this one */
+    return NULL;
+}
+
+/* A client's datagram: before the decision all of them, then those until the server has the whole hello and the client its
+ * answer; of a flow the kernel carries, those that may open another connection (long headers). */
+static void on_udp_client(const nfq_packet *k)
+{
+    const uint8_t *d;
+    size_t n;
+    hflow *f = known_udp(k, &d, &n);
+    if (!f)
+        return;
+    pending *p = f->p;
+    unsigned types = quic_packets(d, n);
+    if (!p) {
+        bool other = opens_quic(d, n);
+        /* a client that has answered the handshake sends no Initial any more (RFC 9001 section 4.9.1) */
+        bool ok = !other && (f->proto != P_QUIC || !(types & (QUIC_P_INITIAL | QUIC_P_OTHER)));
+        verdict(HQ_UDP_CLIENT, k->id, ok ? NF_ACCEPT : NF_DROP, -1);
+        if (other) {                    /* the client sends it again, as a flow of its own */
+            cut(&f->t, f->id);
+            flow_end(f, HR_OK);
+        }
+        return;
+    }
+    dgrams *q = p->q;
+    if (!p->odev)
+        p->odev = k->out;
+    f->last_ms = mono_ms();
+    if (f->state == S_ANSWER) {
+        if (!may_follow(f, d, n))
+            verdict(HQ_UDP_CLIENT, k->id, NF_DROP, -1);
+        else if (q->answered && (types & QUIC_P_HANDSHAKE || (n && !(d[0] & 0x80))))
+            released(f, HQ_UDP_CLIENT, k->id);
+        else
+            verdict(HQ_UDP_CLIENT, k->id, NF_ACCEPT, -1);
+        return;
+    }
+    /* after a Retry the Initials under the connection ID before are of no use to the server, and not of the hello to read */
+    bool stale = q->retry_len && !(n >= 6u + q->retry_len && d[5] == q->retry_len && !memcmp(d + 6, q->retry, q->retry_len));
+    bool full = p->n_c == QUIC_HOLD || q->bytes + n > QUIC_HOLD_BYTES;
+    uint8_t *copy = stale || full || g_held + n > HELD_BYTES ? NULL : malloc(n ? n : 1);
+    if (!copy) {
+        verdict(HQ_UDP_CLIENT, k->id, NF_DROP, -1);
+        if (full && !stale && f->state == S_HELLO)
+            read_hello(f, true);
+        return;
+    }
+    memcpy(copy, d, n);
+    q->held[p->n_c] = copy;
+    q->len[p->n_c] = n;
+    q->ids[p->n_c] = k->ct.id;
+    p->held_c[p->n_c++] = k->id;
+    q->bytes += n;
+    g_held += n;
+    if (!p->data_ms)
+        p->data_ms = mono_ms();
+    if (f->state != S_HELLO)
+        return;
+    tls_hello th;
+    int rc = quic_hello_feed(&q->hs, d, n, g_scratch, &th);
+    if (rc == QUIC_MORE || rc == QUIC_IGNORED)
+        return;
+    f->proto = rc == QUIC_OK || q->hs.version || q->retry_len ? P_QUIC : P_UDP;
+    decide(f, rc == QUIC_OK ? &th : NULL, rc == QUIC_OK && th.sni_valid ? th.sni : NULL,
+           rc != QUIC_OK && f->proto == P_QUIC ? HR_BAD_HELLO : HR_OK);
+}
+
+/* The server's datagrams until the flow is released. */
+static void on_udp_server(const nfq_packet *k)
+{
+    const uint8_t *d;
+    size_t n;
+    hflow *f = known_udp(k, &d, &n);
+    if (!f)
+        return;
+    pending *p = f->p;
+    /* nothing answers what was not let go, and one that comes from the client's side is not the server's */
+    bool ok = !p || (f->state == S_ANSWER && (!p->odev || p->odev == k->in));
+    verdict(HQ_UDP_SERVER, k->id, ok ? NF_ACCEPT : NF_DROP, -1);
+    if (!p || !ok)
+        return;
+    f->last_ms = mono_ms();
+    dgrams *q = p->q;
+    uint8_t scid[QUIC_CID_MAX];
+    size_t sl = q->answered || q->retry_len ? 0 : quic_retry_scid(d, n, scid);
+    if (sl) {
+        /* the server has kept nothing and the client sends its hello again under this connection ID (RFC 9000 section
+         * 17.2.5): read and decided anew */
+        q->retry_len = (uint8_t)sl;
+        memcpy(q->retry, scid, sl);
+        quic_hello_init(&q->hs);
+        q->hs.any_dcid = true;
+        rules_release(f->rs);
+        f->rs = NULL;
+        f->rule = NULL;
+        free(f->host);
+        free(f->alpn);
+        f->host = NULL;
+        f->alpn = NULL;
+        f->alpn_len = 0;
+        f->state = S_HELLO;
+        p->data_ms = mono_ms();
+    } else if (quic_packets(d, n) & QUIC_P_HANDSHAKE) {
+        q->answered = true;
+    }
+}
+
 static void queue_read(void)
 {
     for (int i = 0; i < 256; i++) {
@@ -930,7 +1252,11 @@ static void queue_read(void)
                 ends = true;
             }
             if (k.queue == HQ_SYN)
-                on_syn(&k);
+                (k.has_ct && k.ct.t.proto == IPPROTO_UDP ? on_first : on_syn)(&k);
+            else if (k.queue == HQ_UDP_CLIENT)
+                on_udp_client(&k);
+            else if (k.queue == HQ_UDP_SERVER)
+                on_udp_server(&k);
             else if (k.queue == HQ_CLIENT)
                 on_client(&k);
             else
@@ -953,9 +1279,11 @@ static void on_state(const ct_info *i)
 /* One entry of a sweep */
 static void on_entry(const ct_info *i)
 {
-    if (!ct_label_test(&i->labels, CTL_INLINE) || i->t.proto != IPPROTO_TCP)
+    if (!ct_label_test(&i->labels, CTL_INLINE))
         return;
     hflow *f = find(&i->t);
+    if (f && is_udp(f) && f->p && f->state != S_DROP)
+        f->id = i->id;                  /* the entry of the datagram that was let go first */
     if (!f || f->id != i->id) {
         /* handed over by a titer that is gone; one titer has refused answers by its label until it ends */
         if (!ct_label_test(&i->labels, CTL_REFUSED))
@@ -1055,7 +1383,7 @@ static void table_read(int fd, bool ev)
                 continue;
             }
             hflow *f = (h->nlmsg_type & 0xff) == IPCTNL_MSG_CT_DELETE ? find(&c.t) : NULL;
-            if (f && f->id == c.id) {
+            if (f && f->id == c.id && f->state != S_DROP) {
                 counted(f, &c);
                 flow_end(f, f->p ? HR_CLIENT_CLOSED : HR_OK);
             }
@@ -1127,7 +1455,7 @@ static bool give_one(const hflow *f)
         g.n_c = p->n_c;
         g.n_s = p->n_s;
     }
-    if (p && f->state != S_ANSWER) {    /* not decided: the new process reads the bytes again */
+    if (p && f->state != S_ANSWER && f->state != S_DROP) {      /* not decided: the new process reads the bytes again */
         g.state = S_HELLO;
     } else {
         g.host_len = f->host ? (uint16_t)strlen(f->host) : 0;
@@ -1136,6 +1464,14 @@ static bool give_one(const hflow *f)
     return give_bytes(&g, sizeof g) && give_bytes(f->host, g.host_len) && give_bytes(f->alpn, g.alpn_len) &&
            (!p || (give_bytes(p->fb.b, g.fb_len) && give_bytes(p->held_c, g.n_c * sizeof p->held_c[0]) &&
                    give_bytes(p->held_s, g.n_s * sizeof p->held_s[0])));
+}
+
+/* A UDP flow not released yet, at an upgrade: its client sends its hello again after a moment, to the new process. */
+static void start_over(hflow *f)
+{
+    for (unsigned i = 0; i < f->p->n_c; i++)
+        verdict(HQ_UDP_CLIENT, f->p->held_c[i], NF_DROP, -1);
+    cut(&f->t, f->id);
 }
 
 /* The old process: every connection to the new one, which reads the queues from then on. False: the new one takes
@@ -1148,16 +1484,23 @@ static bool give_all(void)
     given end = { .version = GIVE_VERSION, .size = sizeof end, .state = GIVE_END };
     flush_verdicts();
     for (int l = 0; l < 2; l++)
-        for (const hflow *f = lists[l]; f && ok; f = f->next, n++)
-            ok = give_one(f);
+        for (const hflow *f = lists[l]; f && ok; f = f->next)
+            if (!f->p || !is_udp(f) || f->p->served) {
+                ok = give_one(f);
+                n++;
+            }
     if (!ok || !give_bytes(&end, sizeof end)) {
         log_info("handover: the new titer takes no connections over: %zu drain here", g_nkernel + g_nwait);
         return false;
     }
     while (g_kernel)
         flow_free(g_kernel);
-    while (g_wait)
+    while (g_wait) {
+        if (is_udp(g_wait))
+            start_over(g_wait);
         flow_free(g_wait);
+    }
+    flush_verdicts();
     log_info("handover: %zu connection(s) handed to the new titer", n);
     return true;
 }
@@ -1178,8 +1521,9 @@ static bool take_bytes(void *d, size_t n)
 static bool take_one(size_t *n)
 {
     given g;
-    if (!take_bytes(&g, sizeof g) || g.version != GIVE_VERSION || g.size != sizeof g || g.state > S_KERNEL ||
-        g.state == S_RESOLVE || g.host_len > TITER_HOST_MAX || g.fb_len > 2 * sizeof g_buf || g.n_c > HANDOVER_HOLD || g.n_s > HANDOVER_HOLD)
+    if (!take_bytes(&g, sizeof g) || g.version != GIVE_VERSION || g.size != sizeof g ||
+        (g.t.proto == IPPROTO_UDP ? g.state != S_KERNEL && g.state != S_DROP : g.state > S_KERNEL || g.state == S_RESOLVE) ||
+        g.host_len > TITER_HOST_MAX || g.fb_len > 2 * sizeof g_buf || g.n_c > HANDOVER_HOLD || g.n_s > HANDOVER_HOLD)
         return false;
     char *host = g.host_len ? calloc(1, g.host_len + 1u) : NULL;
     uint8_t *alpn = g.alpn_len ? malloc(g.alpn_len) : NULL, *fb = g.fb_len ? malloc(g.fb_len) : NULL;
@@ -1192,7 +1536,7 @@ static bool take_one(size_t *n)
         free(fb);
         return false;
     }
-    hflow *f = g_li[g.t.family == AF_INET6] >= 0 && !find(&g.t) ? flow_new(&g.t, g.id, g.state != S_KERNEL) : NULL;
+    hflow *f = listener_of(&g.t) >= 0 && !find(&g.t) ? flow_new(&g.t, g.id, g.state != S_KERNEL) : NULL;
     if (!f || (fb && !f->p)) {          /* a family without a handover listener now: cut by the first sweep */
         for (unsigned i = 0; i < w.n_c; i++)
             verdict(HQ_CLIENT, w.held_c[i], NF_DROP, -1);
@@ -1223,8 +1567,11 @@ static bool take_one(size_t *n)
     f->last_ms = g.last_ms;
     uint8_t a[16];
     client16(f, a);
-    proxy_client_acquire(a, &f->limit_held);    /* above a lower limit it stays, uncounted */
-    if (f->p) {
+    if (f->state != S_DROP)
+        limit_acquire(&g.t, a, &f->limit_held);     /* above a lower limit it stays, uncounted */
+    if (f->state == S_DROP) {
+        f->p->served = true;
+    } else if (f->p) {
         w.fb = (firstbytes){ .base = g.base, .b = fb, .n = g.fb_len, .fin = g.fin };
         g_held += g.fb_len;
         w.upto = g.upto;
@@ -1251,8 +1598,9 @@ static bool watch(int fd, uint64_t kind)
 }
 
 /* The connections not released yet whose time is over, and the kernel asked about those that have sent nothing. */
-static void tick(uint64_t now)
+static void tick(void)
 {
+    uint64_t now = mono_ms();
     const config *lc = live_acquire();
     uint64_t hello = lc ? lc->hello_timeout_ms : 10000, conn = lc ? lc->connect_timeout_ms : 10000,
              idle = lc ? lc->idle_timeout_ms : 0;
@@ -1265,8 +1613,10 @@ static void tick(uint64_t now)
             resolve_cancel(p->res);
             checked(f, false, "resolve-timeout");
         } else if (f->state == S_ANSWER && idle && now - f->last_ms >= idle) {
-            cut(&f->t, f->id);          /* allowed, and the server never took the bytes */
-            flow_end(f, HR_IDLE_TIMEOUT);
+            stop_it(f, HR_IDLE_TIMEOUT);        /* allowed, and the server never took the bytes */
+        } else if (f->state == S_DROP && now - f->last_ms >= (!p->served || (idle && idle < hello) ? hello :
+                                                              idle ? idle : SERVED_MS)) {
+            flow_free(f);
         } else if (f->state != S_HELLO) {
             continue;
         } else if (p->data_ms ? now - p->data_ms >= hello : p->open_ms && now - p->open_ms >= hello) {
@@ -1291,6 +1641,10 @@ static void end_all(enum handover_result res)
 {
     unsigned n = 0;
     while (g_wait) {
+        if (g_wait->state == S_DROP) {
+            flow_free(g_wait);
+            continue;
+        }
         refuse(g_wait, res);
         n++;
     }
@@ -1353,7 +1707,7 @@ static void *handover_main(void *arg)
         if (now - g_ft_ms >= FT_MS)
             ft_ask();
         if (now >= g_tick_at) {
-            tick(now);
+            tick();
             g_tick_at = now + TICK_MS;
         }
         flush_verdicts();
@@ -1421,10 +1775,11 @@ bool handover_open(const config *c, char *err, size_t errlen)
         if (!l->handover)
             continue;
         any = true;
+        int *li = g_li[l->mode == LM_QUIC];
         if (l->addr.ss_family == AF_INET || l->dual_stack)
-            g_li[0] = (int)i;
+            li[0] = (int)i;
         if (l->addr.ss_family == AF_INET6)
-            g_li[1] = (int)i;
+            li[1] = (int)i;
     }
     g_q = upgrade_take(is_queue, NULL);
     g_chan = upgrade_take(is_chan, NULL);
@@ -1440,7 +1795,7 @@ bool handover_open(const config *c, char *err, size_t errlen)
     int e;
     if ((g_q = nl_open(0)) < 0 || (e = bind_queues(g_q)) != 0) {
         e = g_q < 0 ? errno : e;
-        snprintf(err, errlen, "handover: the queues %d to %d of nftables cannot be bound: %s%s", HQ_SYN, HQ_SERVER,
+        snprintf(err, errlen, "handover: the queues %d to %d of nftables cannot be bound: %s%s", HQ_SYN, HQ_UDP_SERVER,
                  strerror(e), e == EPERM ? " (CAP_NET_ADMIN is needed)" : e == EBUSY ? " (another process has them)"
                  : e == EINVAL || e == EPROTONOSUPPORT ? " (the kernel module nfnetlink_queue is not loaded; titer system "
                                                          "apply loads it)" : "");
@@ -1451,9 +1806,10 @@ bool handover_open(const config *c, char *err, size_t errlen)
 
 bool handover_start(char *err, size_t errlen)
 {
-    if (g_li[0] < 0 && g_li[1] < 0)
+    if (g_q < 0)
         return true;
-    if (!random_bytes(g_seed, sizeof g_seed) || !(g_waiting = climit_new(HANDOVER_PENDING_CLIENT, HANDOVER_PENDING))) {
+    if (!random_bytes(g_seed, sizeof g_seed) || !(g_waiting = climit_new(HANDOVER_PENDING_CLIENT, HANDOVER_PENDING)) ||
+        !(g_udp = climit_new(g_c->max_connections_per_client, g_c->max_connections))) {
         snprintf(err, errlen, "handover: out of memory or random bytes");
         return false;
     }
@@ -1468,6 +1824,8 @@ bool handover_start(char *err, size_t errlen)
     if (g_foreign && !g_ft_said)
         log_warn("handover: the kernel does not say whether another table has a flowtable: the listener takes every connection "
                  "until it does");
+    g_udp_max = g_c->max_connections_per_client;
+    g_udp_cap = g_c->max_connections;
     g_ep = evq_open();
     if (g_ep < 0 || evq_wake_open(g_wake) != 0 || !watch(g_wake[0], K_WAKE) || !watch(g_ev, K_EVENTS) ||
         !watch(g_ctl, K_CTL) || !watch(g_chan >= 0 ? g_chan : g_q, g_chan >= 0 ? K_CHAN : K_QUEUE)) {
@@ -1530,7 +1888,8 @@ void handover_stop(void)
     }
     g_resq.wake = -1;
     climit_free(g_waiting);
-    g_waiting = NULL;
+    climit_free(g_udp);
+    g_waiting = g_udp = NULL;
     int *const fds[] = { &g_q, &g_ev, &g_ctl, &g_ep, &g_chan, &g_give[0], &g_give[1] };
     for (size_t i = 0; i < sizeof fds / sizeof fds[0]; i++) {
         if (*fds[i] >= 0)
@@ -1539,7 +1898,7 @@ void handover_stop(void)
     }
     evq_wake_close(g_wake);
     g_wake[0] = g_wake[1] = -1;
-    g_li[0] = g_li[1] = -1;
+    memset(g_li, 0xff, sizeof g_li);
 }
 
 size_t handover_upgrade_fds(int out[2])
@@ -1565,7 +1924,7 @@ void handover_give(void)
 
 static void flow_line(const hflow *f, sbuf *b)
 {
-    static const char *const st[] = { "hello", "resolve", "answer", "kernel" };
+    static const char *const st[] = { "hello", "resolve", "answer", "kernel", "dropped" };
     char cl[CLIENTADDR_LEN], ds[64];
     struct sockaddr_storage peer = addr_of(f, false), dst = addr_of(f, true);
     clientaddr_text(&peer, true, cl, sizeof cl);
@@ -1588,13 +1947,12 @@ static void serve_ask(void)
         for (hflow *f = lists[l]; f; f = f->next) {
             if (!r->id) {
                 flow_line(f, r->out);
-            } else if (f->conn == r->id) {
+            } else if (f->conn == r->id && f->state != S_DROP) {
                 found = true;
                 if (f->p) {
                     refuse(f, HR_KILLED);
                 } else {
-                    cut(&f->t, f->id);
-                    flow_end(f, HR_KILLED);
+                    stop_it(f, HR_KILLED);
                 }
                 break;
             }

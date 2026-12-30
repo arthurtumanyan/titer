@@ -450,9 +450,10 @@ and the start warn for it.
 .IP
 .B handover
 (build feature handover, Linux; only with
-.B transparent
+.BR transparent ,
+.B tproxy
 and
-.BR tproxy ,
+.BR quic ,
 with
 .B firewall yes
 and without
@@ -480,6 +481,26 @@ and
 .B connect_timeout
 do not apply to it: the two ends keep their own.
 .IP
+With
+.B quic
+the same holds for the UDP flows the listener would get. A hello may take 16 datagrams or 64 KiB, as there; what a denied
+flow goes on sending is dropped until it has been quiet for
+.BR hello_timeout ,
+and what a flow cut by new rules or
+.B titerctl kill
+sends, which its server still knows, until it has been quiet for
+.B idle_timeout
+(5 minutes with
+.BR "idle_timeout 0" ).
+A flow is released when the client answers the server's handshake: until then titer compares every Initial with the hello
+it decided by, and reads a hello sent again after the server's Retry anew. After that the kernel hands titer the client's
+datagrams with a long header alone, by which another connection on the same addresses would begin, and drops them without
+titer. UDP flows never go into the flowtable of
+.BR firewall_flowtable ,
+and
+.B max_connections_per_client
+counts them apart from TCP connections. During a binary upgrade a flow whose handshake is under way starts over by itself.
+.IP
 The listener relays, as without this option: every connection that a rule with
 .BR upstream ,
 .BR via ,
@@ -498,7 +519,9 @@ connection is refused with the result
 connections past 4096 undecided ones, or 256 of one client; and every connection while a table of nftables other than
 titer's has a flowtable (OpenWrt's flow_offloading), which can carry a connection past titer from the end of its handshake
 on: titer cuts what it has handed over, says so in its log, and hands over again once the flowtable is gone. Without titer nothing passes: a new connection finds no
-listener, the packets of an undecided one are dropped. Needs CAP_NET_ADMIN, and a kernel with nftables' queue statement and
+listener, the packets of an undecided one are dropped. Needs CAP_NET_ADMIN, as
+.B tproxy
+does, and a kernel with nftables' queue statement and
 the connection tracking entries in its messages (nfnetlink_queue, nf_conntrack_netlink).
 .IP
 .B elite

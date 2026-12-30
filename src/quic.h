@@ -65,10 +65,15 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
 void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid, size_t dcid_len, const uint8_t *hello,
                       size_t n);
 
-/* A later datagram of the client's under that connection ID: false when it could give the server another ClientHello
- * than the one in s, that is with an Initial of another version, one that the connection's keys do not open, or one
- * whose CRYPTO bytes differ. True also without an Initial in it. scratch as above. */
+/* A later datagram of the client's on that connection: false when it could give the server another ClientHello than the
+ * one in s, that is with an Initial that the connection's keys do not open (those of the packet's version: the two may
+ * agree on the other one, RFC 9368) or whose CRYPTO bytes differ, a packet of a version not read here or, coalesced, one
+ * of another connection ID. True also without an Initial in it. scratch as above. */
 bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch);
+
+/* What a datagram's long headers are, those of coalesced packets too: QUIC_P_* bits; 0 for a short header or a Retry. */
+enum { QUIC_P_INITIAL = 1, QUIC_P_0RTT = 2, QUIC_P_HANDSHAKE = 4, QUIC_P_OTHER = 8 /* another version */ };
+unsigned quic_packets(const uint8_t *dgram, size_t len);
 
 /* Version of a long-header datagram, 0 for a short header or a datagram too short. */
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len);

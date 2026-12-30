@@ -720,7 +720,7 @@ if ! tconf 'firewall_table 254\n' && grep -q 'other than 253, 254 and 255' "$T/t
 if "$BIN" -V | grep -q '^features:.* handover'; then
     HL='listen 0.0.0.0:299 transparent handover name=lan\nlisten [::]:299 transparent handover name=lan6\n' HF='firewall yes\nfirewall_interfaces eth1\n'
     if ! tconf 'listen 0.0.0.0:299 transparent handover\n' && grep -q 'handover needs firewall yes' "$T/t.out"; then ok; else bad "handover without firewall yes"; fi
-    if ! tconf "listen 0.0.0.0:299 proxy handover\n$HF" && grep -q 'handover needs listen mode transparent or tproxy' "$T/t.out"; then ok; else bad "handover on a proxy listener"; fi
+    if ! tconf "listen 0.0.0.0:299 proxy handover\n$HF" && grep -q 'handover needs listen mode transparent, tproxy or quic' "$T/t.out"; then ok; else bad "handover on a proxy listener"; fi
     if ! tconf "listen 0.0.0.0:299 transparent handover proxy_protocol\n$HF" && grep -q 'handover needs' "$T/t.out"; then ok; else bad "handover with proxy_protocol"; fi
     if ! tconf 'listen 127.0.0.1:299 transparent handover\nfirewall yes\n' && grep -q 'handover needs' "$T/t.out"; then ok; else bad "handover on loopback"; fi
     if ! tconf "listen 0.0.0.0:299 transparent\n${HF}firewall_flowtable eth0\n" && grep -q 'firewall_flowtable needs a listener with the option handover' "$T/t.out"; then ok; else bad "a flowtable without handover"; fi
@@ -730,7 +730,7 @@ if "$BIN" -V | grep -q '^features:.* handover'; then
     if ! tconf "$HL${HF}firewall_flowtable eth*\n"; then ok; else bad "a flowtable of a prefix"; fi
     show() { "$BIN" system show -c "$T/t.conf" > "$T/show.$1"; }
     if tconf "$HL$HF" && show ho && [ "$(grep -c 'queue flags bypass to 29801$' "$T/show.ho")" = 2 ] &&
-       grep -q 'ct label 125 jump handover$' "$T/show.ho" && grep -q 'nf_conntrack_acct=1' "$T/show.ho" && ! grep -q flowtable "$T/show.ho" && grep -q 'icmp, ipv6-icmp } accept$' "$T/show.ho"; then ok; else bad "the rules of handover"; fi
+       grep -q 'ct label 125 jump handover$' "$T/show.ho" && grep -q 'nf_conntrack_acct=1' "$T/show.ho" && grep -q 'icmp, ipv6-icmp } accept$' "$T/show.ho" && ! grep -q flowtable "$T/show.ho"; then ok; else bad "the rules of handover"; fi
     if tconf "$HL${HF}firewall_flowtable eth0 eth2\n" && show ft && grep -q 'devices = { "eth0", "eth2" }' "$T/show.ft" &&
        grep -q 'ct label 126 flow add @handover$' "$T/show.ft"; then ok; else bad "the rules of firewall_flowtable"; fi
     if tconf "$(printf '%s' "$HL" | sed 's/ handover//g')$HF" && show no && ! grep -q 'handover\|queue\|ct label\|acct' "$T/show.no"; then ok; else bad "rules of handover without the option"; fi

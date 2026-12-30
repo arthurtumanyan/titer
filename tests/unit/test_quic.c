@@ -836,7 +836,8 @@ static bool again(const uint8_t *d, size_t n)
 
 static void after_the_hello(void)
 {
-    /* proves: F-QUIC-RELAY */
+    /* proves: F-QUIC-RELAY F-HANDOVER-QUIC */
+    static const uint8_t SRV[4] = { 9, 9, 9, 9 };
     uint8_t fr[4096], d[8192], other[512];
     size_t fl, n, name = 0;
     get_hello();
@@ -873,12 +874,19 @@ static void after_the_hello(void)
         n = build(d, ver, NULL, 0, 1, 2, fr, fl);
         CHECK(!again(d, n));
         CHECK(memcmp(st2.buf, hello, hello_len) == 0);
-        /* the hello decided on in the other version, or coalesced behind it: not of this connection */
-        fl = crypto_frame(fr, 0, hello, hello_len);
+        /* in the other version, which the two may agree on: its keys, the same connection ID and the same bytes; also
+         * coalesced behind the first version, and that one again */
         n = build(d, ver2, NULL, 0, 1, 2, fr, fl);
         CHECK(!again(d, n));
+        fl = crypto_frame(fr, 0, hello, hello_len);
+        n = build(d, ver2, NULL, 0, 1, 2, fr, fl);
+        CHECK(again(d, n));
         n = build(d, ver, NULL, 0, 1, 2, fr, fl);
-        CHECK(!again(d, n + build(d + n, ver2, NULL, 0, 2, 2, fr, fl)));
+        CHECK(again(d, n + build(d + n, ver2, NULL, 0, 2, 2, fr, fl)));
+        CHECK(again(d, n));
+        n = build(d, ver2, (const uint8_t *)"another1", 8, 0, 2, fr, fl);
+        CHECK(!again(d, n));
+        n = build(d, ver, NULL, 0, 1, 2, fr, fl);
         /* two of the connection; the second one with another hello */
         CHECK(again(d, n + build(d + n, ver, NULL, 0, 2, 2, fr, fl)));
         fl = crypto_frame(fr, 0, other, hello_len);
@@ -921,15 +929,29 @@ static void after_the_hello(void)
         /* no Initial: Handshake and 0-RTT packets, a short header; then an Initial behind them */
         n = header(d, v ? 0xf0 : 0xe0, ver, DCID, sizeof DCID, 50);
         CHECK(again(d, n));
+        CHECK_EQ(quic_packets(d, n), QUIC_P_HANDSHAKE);
         n += header(d + n, v ? 0xe0 : 0xd0, ver, DCID, sizeof DCID, 30);
         CHECK(again(d, n));
+        CHECK_EQ(quic_packets(d, n), QUIC_P_HANDSHAKE | QUIC_P_0RTT);
         size_t n2 = build(d + n, ver, NULL, 0, 0, 2, fr, fl);
         CHECK(again(d, n + n2));
         d[n + n2 - 1] ^= 1;
         CHECK(!again(d, n + n2));
+        CHECK_EQ(quic_packets(d, n + n2), QUIC_P_HANDSHAKE | QUIC_P_0RTT | QUIC_P_INITIAL);
         CHECK(!again(d, n + header(d + n, 0xe0, 0xff00001d, DCID, sizeof DCID, 30)));
+        CHECK_EQ(quic_packets(d, n + 30), QUIC_P_HANDSHAKE | QUIC_P_0RTT | QUIC_P_OTHER);
         d[n] = 0x40;
         CHECK(again(d, n + 30));
+        CHECK_EQ(quic_packets(d, n + 30), QUIC_P_HANDSHAKE | QUIC_P_0RTT);
+        CHECK_EQ(quic_packets(d + n, 30), 0);
+        n = header(d, 0xc0, 0xff00001d, DCID, sizeof DCID, 50);
+        CHECK(!again(d, n));
+        CHECK_EQ(quic_packets(d, n), QUIC_P_OTHER);
+        /* the client's Handshake packets carry the ID the server chose; an Initial, or any packet, behind another ID */
+        n = header(d, v ? 0xf0 : 0xe0, ver, SRV, sizeof SRV, 50);
+        CHECK(again(d, n));
+        CHECK(!again(d, n + build(d + n, ver, NULL, 0, 0, 2, fr, fl)));
+        CHECK(!again(d, n + header(d + n, v ? 0xe0 : 0xd0, ver, DCID, sizeof SRV, 30)));
         /* the hello behind a packet of another connection ID, of the same length: refused by the reader of the first */
         n = header(d, v ? 0xf0 : 0xe0, ver, (const uint8_t *)"another-10", 10, 50);
         n += build(d + n, ver, NULL, 0, 0, 2, fr, fl);
@@ -939,9 +961,12 @@ static void after_the_hello(void)
         CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);
         /* a header cut anywhere, or a Length beyond the datagram: no packet, for a server neither */
         n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+        CHECK_EQ(quic_packets(d, n), QUIC_P_INITIAL);
         for (size_t i = 0; i < n; i++)
-            CHECK(again(d, i));
+            CHECK(again(d, i) && quic_packets(d, i) == 0);
     }
+    n = unhex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba", d);     /* a Retry */
+    CHECK_EQ(quic_packets(d, n), 0);
 }
 
 /* an Initial under a connection ID that a server chose: of any length, read when the caller says so */

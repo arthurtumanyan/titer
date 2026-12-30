@@ -35,9 +35,9 @@ static inline const struct nlattr *nla_find(const void *p, int len, unsigned sho
 #define NLA_LEN(a) ((int)(a)->nla_len - NLA_HDRLEN)
 
 /* The connection tracking labels of table inet titer (ct label; nftables bit numbers). ASKED makes the kernel give the
- * entry room for labels before titer sees it; ENDED and the one behind it say that the client and the server have closed
+ * entry room for labels before titer sees it; PLAIN stands for RELEASED on a UDP flow that is not QUIC; ENDED and the one behind it say that the client and the server have closed
  * their side (set by nftables, with a flowtable); the others are titer's answers. */
-enum { CTL_ENDED = 122, CTL_ASKED = 124, CTL_INLINE = 125, CTL_RELEASED = 126, CTL_REFUSED = 127 };
+enum { CTL_PLAIN = 121, CTL_ENDED = 122, CTL_ASKED = 124, CTL_INLINE = 125, CTL_RELEASED = 126, CTL_REFUSED = 127 };
 typedef struct { unsigned long w[128 / (8 * sizeof(unsigned long))]; } ct_labels;     /* as the kernel holds them */
 static inline bool ct_label_test(const ct_labels *l, unsigned bit)
 {
@@ -96,10 +96,15 @@ enum { TH_FIN_ = 1, TH_SYN_ = 2, TH_RST_ = 4, TH_PSH_ = 8, TH_ACK_ = 16, TH_URG_
  * fragment, or malformed. */
 bool tcp_read(const uint8_t *p, size_t len, size_t full, tcp_seg *out);
 
+/* The data of the UDP datagram in an IP packet (*dlen bytes); NULL: not UDP, a fragment, malformed, or not all of it is
+ * at p. */
+const uint8_t *udp_read(const uint8_t *p, size_t len, size_t full, size_t *dlen);
+
 /* Messages, each appended at b + *at (cap bytes in all); false when it does not fit (nothing appended). */
 /* binds the queue: whole packets up to range bytes, the connection's entry with each, segments the network card or the
- * kernel joined given joined; at most maxlen packets waiting for their verdict */
-bool nfq_put_bind(uint8_t *b, size_t cap, size_t *at, uint16_t queue, uint32_t range, uint32_t maxlen);
+ * kernel joined given joined or not (datagrams cannot be told apart then); at most maxlen packets waiting for their verdict */
+bool nfq_put_bind(uint8_t *b, size_t cap, size_t *at, uint16_t queue, uint32_t range, uint32_t maxlen,
+                  bool joined);
 /* NF_ACCEPT, NF_DROP or NF_REPEAT for one packet; label >= 0: that label is set on its connection too */
 bool nfq_put_verdict(uint8_t *b, size_t cap, size_t *at, uint16_t queue, uint32_t id, uint32_t verdict, int label);
 /* every entry (NLM_F_DUMP), one entry, one deletion; seq comes back in the answers */

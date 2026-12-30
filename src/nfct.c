@@ -121,20 +121,21 @@ static uint32_t be32(const uint8_t *p)
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-bool tcp_read(const uint8_t *p, size_t len, size_t full, tcp_seg *out)
+/* Where the header of protocol proto starts in the IP packet at p, and where the packet ends. False: another protocol, a
+ * fragment, or malformed. */
+static bool transport(const uint8_t *p, size_t len, size_t full, uint8_t proto, size_t *at, size_t *end)
 {
-    size_t th, end;                     /* where the TCP header starts and the packet ends */
-    memset(out, 0, sizeof *out);
+    size_t th;
     if (len >= 20 && p[0] >> 4 == 4) {
         th = (size_t)(p[0] & 15) * 4;
-        end = (size_t)p[2] << 8 | p[3];
-        if (th < 20 || p[9] != IPPROTO_TCP || (p[6] & 0x3f) || p[7])         /* more fragments, or an offset */
+        *end = (size_t)p[2] << 8 | p[3];
+        if (th < 20 || p[9] != proto || (p[6] & 0x3f) || p[7])      /* more fragments, or an offset */
             return false;
     } else if (len >= 40 && p[0] >> 4 == 6) {
         uint8_t next = p[6];
         th = 40;
-        end = 40 + ((size_t)p[4] << 8 | p[5]);
-        for (int k = 0; next != IPPROTO_TCP; k++) {     /* the options a forwarded packet may carry before TCP */
+        *end = 40 + ((size_t)p[4] << 8 | p[5]);
+        for (int k = 0; next != proto; k++) {   /* the options a forwarded packet may carry before it */
             if (k == 8 || (next != IPPROTO_HOPOPTS && next != IPPROTO_DSTOPTS && next != IPPROTO_ROUTING) || len < th + 8)
                 return false;
             next = p[th];
@@ -143,7 +144,27 @@ bool tcp_read(const uint8_t *p, size_t len, size_t full, tcp_seg *out)
     } else {
         return false;
     }
-    if (end > full || len < th + 20)
+    *at = th;
+    return *end <= full && th <= *end;
+}
+
+const uint8_t *udp_read(const uint8_t *p, size_t len, size_t full, size_t *dlen)
+{
+    size_t at, end;
+    if (!transport(p, len, full, IPPROTO_UDP, &at, &end) || end - at < 8 || len < end)
+        return NULL;
+    size_t n = (size_t)p[at + 4] << 8 | p[at + 5];
+    if (n < 8 || n > end - at)
+        return NULL;
+    *dlen = n - 8;
+    return p + at + 8;
+}
+
+bool tcp_read(const uint8_t *p, size_t len, size_t full, tcp_seg *out)
+{
+    size_t th, end;                     /* where the TCP header starts and the packet ends */
+    memset(out, 0, sizeof *out);
+    if (!transport(p, len, full, IPPROTO_TCP, &th, &end) || len < th + 20)
         return false;
     const uint8_t *t = p + th;
     size_t hl = (size_t)(t[12] >> 4) * 4;
@@ -249,7 +270,8 @@ static bool msg_end(msg *m, size_t *at)
     return true;
 }
 
-bool nfq_put_bind(uint8_t *b, size_t cap, size_t *at, uint16_t queue, uint32_t range, uint32_t maxlen)
+bool nfq_put_bind(uint8_t *b, size_t cap, size_t *at, uint16_t queue, uint32_t range, uint32_t maxlen,
+                  bool joined)
 {
     const uint16_t type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG;
     size_t end = *at;
@@ -263,7 +285,7 @@ bool nfq_put_bind(uint8_t *b, size_t cap, size_t *at, uint16_t queue, uint32_t r
     put(&m, NFQA_CFG_PARAMS, &par, sizeof par);
     put32(&m, NFQA_CFG_QUEUE_MAXLEN, maxlen);
     put32(&m, NFQA_CFG_MASK, NFQA_CFG_F_CONNTRACK | NFQA_CFG_F_GSO);
-    put32(&m, NFQA_CFG_FLAGS, NFQA_CFG_F_CONNTRACK | NFQA_CFG_F_GSO);
+    put32(&m, NFQA_CFG_FLAGS, NFQA_CFG_F_CONNTRACK | (joined ? NFQA_CFG_F_GSO : 0));
     return msg_end(&m, &end) && (*at = end, true);
 }
 

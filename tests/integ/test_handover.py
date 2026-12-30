@@ -15,11 +15,15 @@ the server's name; a second connection on the addresses of a released one. Then 
 titer reloads, stops, is killed, starts again or is replaced by an upgrade, and to new ones while nothing reads the
 queues.
 
+QUIC is judged by hand-made Initials (tests/integ/quicinit.py) and a server that answers with the headers of a Handshake
+packet or a Retry: what titer reads after the hello are headers alone. Datagrams that wait, Initials after the decision, a
+server's Retry, another connection on a released flow's addresses, plain UDP; and what a flow that was cut goes on sending.
+
 With --flowtable the same with firewall_flowtable: the server's packets go on through the kernel's flowtable.
 
 Needs a kernel with nftables' queue statement and connection tracking in its messages (CONFIG_NFT_QUEUE,
 CONFIG_NETFILTER_NETLINK_GLUE_CT). usage: tests/integ/test_handover.py [path/to/titer] [--flowtable]     (exit 77 = skipped)
-proves: F-HANDOVER F-HANDOVER-FIRSTBYTES F-HANDOVER-RELAY F-HANDOVER-FAILCLOSED F-HANDOVER-CUT F-HANDOVER-UPGRADE F-HANDOVER-FLOWTABLE
+proves: F-HANDOVER F-HANDOVER-FIRSTBYTES F-HANDOVER-RELAY F-HANDOVER-FAILCLOSED F-HANDOVER-CUT F-HANDOVER-UPGRADE F-HANDOVER-FLOWTABLE F-HANDOVER-QUIC
 """
 import atexit, json, os, random, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 
@@ -27,12 +31,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab  # noqa: E402
 
 netlab.reexec_in_namespace()
+try:
+    import quicinit  # noqa: E402
+except ImportError:
+    quicinit = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
 FLOW = "firewall_flowtable s0\n" if "--flowtable" in sys.argv else ""
 TITER = os.path.abspath(args[0] if args else os.path.join(ROOT, "titer"))
-if " handover" not in subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout:
+FEATURES = subprocess.run([TITER, "-V"], capture_output=True, text=True).stdout
+QUIC = quicinit is not None and " quic" in FEATURES
+if " handover" not in FEATURES:
     print("SKIP: titer without the feature handover")
     sys.exit(77)
 work = tempfile.mkdtemp(prefix="titer-ho-", dir=os.environ.get("TITER_TEST_TMP") or None)
@@ -105,9 +115,29 @@ def tcp(fam, addr, port):
     while True:
         c, peer = s.accept()
         threading.Thread(target=conn, args=(c, peer, port), daemon=True).start()
+def udp(fam, addr, port):
+    """a server as far as its headers go: 443 answers an Initial with a Handshake packet, 8443 with a Retry first, 444 with an
+    Initial alone; what is not a long header comes back"""
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    s.bind((addr, port))
+    v1 = b"\0\0\0\1"
+    while True:
+        d, peer = s.recvfrom(65536)
+        say(ev="data", who=[peer[0], peer[1], port], d=d[:4096].hex(), n=len(d), udp=1)
+        if not d or not d[0] & 0x80:
+            s.sendto(b"echo:" + d, peer)
+        elif d[0] & 0x30 == 0 and d[1:5] == v1:
+            dcid, scid = d[6:6 + d[5]], d[7 + d[5]:7 + d[5] + d[6 + d[5]]]
+            to = v1 + bytes([len(scid)]) + scid
+            if port in (8443, 8444) and dcid not in (b"RETRYCID", b"rcid"):
+                s.sendto(b"\xf0" + to + (b"\x08RETRYCID" if port == 8443 else b"\x04rcid") + b"token" + b"T" * 16, peer)
+            else:
+                s.sendto((b"\xc0" + to + b"\4SRV1\0\x40\x32" if port == 444 else b"\xe0" + to + b"\4SRV1\x40\x32") + b"Z" * 50, peer)
 for fam, addr in ((socket.AF_INET, "10.2.0.2"), (socket.AF_INET, "10.2.0.3"), (socket.AF_INET6, "fd02::2")):
     for port in (80, 443, 25):
         threading.Thread(target=tcp, args=(fam, addr, port), daemon=True).start()
+    for port in (443, 444, 8443, 8444, 5000):
+        threading.Thread(target=udp, args=(fam, addr, port), daemon=True).start()
 print("ready", flush=True)
 threading.Event().wait()
 '''
@@ -166,6 +196,28 @@ for line in sys.stdin:
                 if not d or len(b) >= n:
                     break
             r["d"], r["n"] = b[:2000].hex(), len(b)
+        elif op == "udp":                   # to, d: datagrams sent; back: what comes within t of the last one
+            if a["id"] not in ss:
+                ss[a["id"]] = socket.socket(socket.AF_INET6 if ":" in a["to"][0] else socket.AF_INET, socket.SOCK_DGRAM)
+                ss[a["id"]].bind(("", 0))
+            s = ss[a["id"]]
+            if ":" not in a["to"][0]:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, a.get("ttl", 64))
+            s.settimeout(0.001)
+            try:
+                while True:
+                    s.recv(65536)
+            except OSError:
+                pass
+            for d in a["d"]:
+                s.sendto(bytes.fromhex(d), tuple(a["to"]))
+            r["sport"], r["back"] = s.getsockname()[1], []
+            s.settimeout(a.get("t", 1))
+            try:
+                while len(r["back"]) < a.get("n", 1):
+                    r["back"].append(s.recv(65536).hex())
+            except OSError:
+                pass
         elif op == "shut":
             ss[a["id"]].shutdown(socket.SHUT_WR)
         elif op == "close":
@@ -227,12 +279,12 @@ os.mkdir(etc)
 os.mkdir(var, 0o700)
 conf, rules, alog, ctl = (os.path.join(etc, "titer.conf"), os.path.join(etc, "rules.conf"), os.path.join(work, "access.log"),
                           os.path.join(work, "ctl.sock"))
-RULES = """host bad.test -> deny
+RULES = """host bad.test,badsite.com -> deny
 host relay.test client 10.1.0.2 -> ratelimit 100mbit
 host log.test -> allow log
 * -> allow
 """
-NO_RELAY = "host bad.test -> deny\nhost log.test -> allow log\n* -> allow\n"
+NO_RELAY = "host bad.test,badsite.com -> deny\nhost log.test -> allow log\n* -> allow\n"
 
 
 def write(path, text):
@@ -244,6 +296,7 @@ def write(path, text):
 
 def config(more="", mode="transparent", listen=None):
     write(conf, (listen or f"listen 0.0.0.0:299 {mode} handover name=lan\nlisten [::]:299 {mode} handover name=lan6\n") +
+          ("listen 0.0.0.0:298 quic handover name=q4\nlisten [::]:298 quic handover name=q6\nfirewall_quic_ports 443 444 8443 8444 5000\n" if QUIC else "") +
           f"firewall yes\nfirewall_interfaces c0\nfirewall_ports 80 443 25\nrules {rules}\naccess_log {alog}\n"
           f"admin_socket {ctl}\nhello_timeout 2s\nlandlock no\nworkers 1\nlog_level info\n{FLOW}{more}")
 
@@ -307,6 +360,12 @@ def result(sport, bound=5):
     return x[-1].strip() if x else ""
 
 
+def dgrams(id, *d, dst=S4, port=443, **k):
+    """sends datagrams from the client's UDP socket id; its port and the answers"""
+    r = do("udp", id=id, to=[dst, port], d=[x.hex() for x in d], **k)
+    return r["sport"], [bytes.fromhex(x) for x in r.get("back", [])]
+
+
 def in_kernel(sport, bound=3):
     return bool(wait_for(lambda: conns("kernel").get(sport), bound))
 
@@ -321,6 +380,27 @@ def direct(port, first, dst=S4, id=1, **k):
     return o["sport"], bytes.fromhex(a["d"]) if a["ok"] else a["e"].encode()
 
 
+if QUIC:
+    QGOOD, QBAD = quicinit.HELLO, quicinit.HELLO.replace(b"example.com", b"badsite.com")
+    HS = b"\xe0\0\0\0\1\4SRV1\3\xcc\xcc\xcc\x40\x32" + b"Y" * 50         # the client's Handshake packet, as far as it can be read
+
+    def q(dcid, hello_, pn=0):
+        return quicinit.initial(dcid, pn, quicinit.crypto(0, hello_))
+
+    def names(sport):
+        """whether the server got the hellos of example.com and badsite.com, whoever's connection ID protects them"""
+        g = [bytes.fromhex(e["d"]) for e in seen(sport=sport) if e.get("udp")]
+        return any(x in g for x in good_), any(x in g for x in bad_)
+    good_, bad_ = [], []
+
+    def qgood(dcid, pn=0):
+        good_.append(q(dcid, QGOOD, pn))
+        return good_[-1]
+
+    def qbad(dcid, pn=0):
+        bad_.append(q(dcid, QBAD, pn))
+        return bad_[-1]
+
 write(rules, NO_RELAY)
 config()
 r = system("apply")
@@ -333,6 +413,10 @@ o = do("open", dst=S4, port=443)
 check("titer not running: a new connection is refused", not o["ok"] and o["e"] == "ConnectionRefusedError", o)
 o = do("open", dst=S6, port=80)
 check("titer not running: refused over IPv6 too", not o["ok"] and o["e"] == "ConnectionRefusedError", o)
+if QUIC:
+    p, a = dgrams(50, qgood(b"nobody01"), t=0.5)
+    check("titer not running: no datagram passes", not a and not seen(sport=p), a)
+    do("close", id=50)
 start()
 check("the byte counts of connection tracking are on", open("/proc/sys/net/netfilter/nf_conntrack_acct").read().strip() == "1")
 
@@ -786,6 +870,11 @@ for dst in (S4, S6):            # with a pause: the end of the handshake alone w
 p, a = direct(443, GOOD)
 check("an allowed one goes through the listener", a == b"echo:" + GOOD and not in_kernel(p, 0.3) and got(p, C4) == b"", (a[:40], control("conns")))
 do("close", id=1)
+if QUIC:
+    p, a = dgrams(50, qbad(b"offload1"), t=0.5)
+    dgrams(50, b"\x40more", t=0.2)
+    check("a denied QUIC name neither", names(p) == (False, False), names(p))
+    do("close", id=50)
 netlab.sh("nft", "delete", "table", "inet", "other")
 def again():
     p, a = direct(443, GOOD)
@@ -832,6 +921,122 @@ for i in range(3):
 config()
 control("reload")
 
+# ---- QUIC and plain UDP ----------------------------------------------------------------------------------------------
+if QUIC:
+    for dst, peer in ((S4, C4), (S6, C6)):
+        fam = "IPv6" if ":" in dst else "IPv4"
+        cid = b"client-" + (b"6" if ":" in dst else b"4")
+        p, a = dgrams(50, qgood(cid), dst=dst)
+        check(f"{fam} QUIC: an allowed hello reaches the server from the client's own address and is answered",
+              names(p) == (True, False) and len(a) == 1 and a[0][0] == 0xe0 and seen(sport=p)[0]["who"][0] == peer, (a, seen(sport=p)[:1]))
+        check(f"{fam} QUIC: it stays with titer until the client has the answer", conns().get(p, (0, "", ""))[1:] == ("answer", "example.com"), control("conns"))
+        dgrams(50, HS, dst=dst, t=0.1)
+        check(f"{fam} QUIC: then the kernel carries it", in_kernel(p), control("conns"))
+        p, a = dgrams(50, b"\x40short", dst=dst)
+        check(f"{fam} QUIC: both ways", a == [b"echo:\x40short"], a)
+        do("close", id=50)
+        p, a = dgrams(50, qbad(cid), qbad(cid), dst=dst, t=0.5)
+        dgrams(50, qbad(cid, 1), dst=dst, t=0.5)
+        check(f"{fam} QUIC: a denied one gets nothing through", not a and not seen(sport=p), (a, seen(sport=p)))
+        check(f"{fam} QUIC: and one record", " denied " in result(p) and " quic " in result(p, 0) and "badsite.com" in result(p, 0) and len(logged(p)) == 1, logged(p))
+        do("close", id=50)
+
+    one, two = (quicinit.initial(b"twoparts", 0, quicinit.crypto(0, QGOOD[:100])), quicinit.initial(b"twoparts", 1, quicinit.crypto(100, QGOOD[100:])))
+    p, a = dgrams(50, two, t=0.4)
+    check("a hello in two datagrams: the first alone does not pass", not a and not seen(sport=p), a)
+    p, a = dgrams(50, one)
+    check("with the other both go on", len(a) == 1 and [bytes.fromhex(e["d"]) for e in seen(sport=p)] == [two, one], a)
+    do("close", id=50)
+    p, a = dgrams(50, one, t=0.1)
+    check("a hello never whole is refused after hello_timeout", "bad-hello" in result(p) and not seen(sport=p), result(p, 0))
+    do("close", id=50)
+
+    p, a = dgrams(50, qgood(b"samecid1"), port=444, ttl=2, t=0.4)
+    check("a permitted hello the server has not seen yet: allowed", not seen(sport=p) and conns().get(p, (0, ""))[1] == "answer", control("conns"))
+    p, a = dgrams(50, qbad(b"samecid1"), qbad(b"samecid1", 1), qbad(b"othercid"), port=444, t=0.4)
+    check("an Initial that does not repeat it is dropped", names(p) == (False, False), names(p))
+    p, a = dgrams(50, qgood(b"samecid1", 2), port=444, t=0.4)
+    check("the same hello again does", names(p) == (True, False), seen(sport=p))
+    dgrams(50, HS, port=444, t=0.1)
+    check("a client that answers a handshake the server did not send stays with titer", conns().get(p, (0, ""))[1] == "answer", control("conns"))
+    do("close", id=50)
+
+    p, a = dgrams(50, qgood(b"retried1"), port=8443)
+    check("a server's Retry comes back", len(a) == 1 and a[0][0] == 0xf0, a)
+    p, a = dgrams(50, qgood(b"RETRYCID"), port=8443)
+    dgrams(50, HS, port=8443, t=0.1)
+    check("the hello after it is read and goes on", len(a) == 1 and a[0][0] == 0xe0 and in_kernel(p), (a, control("conns")))
+    do("close", id=50)
+    p, a = dgrams(50, qgood(b"retried2"), port=8443)
+    p, a = dgrams(50, qbad(b"retried2", 1), qbad(b"RETRYCID"), port=8443, t=0.5)
+    check("another name after it is denied", not a and names(p) == (True, False) and " denied " in result(p), (a, result(p, 0)))
+    do("close", id=50)
+
+    for name, dg, ok in (("the same", qgood, True), ("another", qbad, False)):
+        dgrams(50, qgood(b"retried3"), port=8444)
+        p, a = dgrams(50, dg(b"rcid"), port=8444, t=0.5)
+        check(f"a Retry with a connection ID of 4 bytes: {name} name after it " + ("goes on" if ok else "is denied"),
+              names(p) == (True, False) and bool(a) == ok and (ok or " denied " in result(p) and " quic " in result(p, 0)), (a, names(p), result(p, 0)))
+        do("close", id=50)
+
+    p, a = dgrams(50, qgood(b"firstone"))
+    dgrams(50, HS, t=0.1)
+    in_kernel(p)
+    first = logged(p)
+    dgrams(50, qbad(b"secondcn"), t=0.3)
+    check("another connection on a released flow's addresses ends it", not first and " ok " in result(p) and names(p) == (True, False), (result(p, 0), names(p)))
+    dgrams(50, qbad(b"secondcn"), t=0.3)
+    check("and is decided by its own hello", wait_for(lambda: len(logged(p)) == 2, 3) and " denied " in result(p, 0) and names(p) == (True, False), logged(p))
+    do("close", id=50)
+    p, a = dgrams(50, qgood(b"samecid2"))
+    dgrams(50, HS, t=0.1)
+    in_kernel(p)
+    dgrams(50, qbad(b"samecid2", 5), t=0.2)
+    dgrams(50, qbad(b"samecid2", 6), t=0.2)
+    check("no Initial passes on a released flow, whatever its keys", names(p) == (True, False), names(p))
+    do("close", id=50)
+
+    p, a = dgrams(50, b"plain datagram", port=5000)
+    check("plain UDP: decided, answered, carried by the kernel", a == [b"echo:plain datagram"] and in_kernel(p), (a, control("conns")))
+    p, a = dgrams(50, b"\x80\0\0\0\2 looks like a long header", port=5000, t=0.5)
+    check("a datagram that only looks like QUIC passes", len(seen(sport=p)) == 2, seen(sport=p))
+    for i in range(2):
+        dgrams(50, qbad(b"in-plain", i), port=5000, t=0.3)
+    check("a QUIC hello in it is decided as one", names(p) == (False, False) and wait_for(lambda: " quic " in result(p, 0) and " denied " in result(p, 0), 3), logged(p))
+    do("close", id=50)
+    for what, first in (("plain UDP", [b"plain datagram"]), ("QUIC", [qgood(b"idlength"), HS])):
+        for d in first:
+            p, a = dgrams(50, d, port=443, t=0.2)
+        for i in range(3):
+            p, a = dgrams(50, qbad(b"rcid", i), port=443, t=0.2)
+        check(f"a released {what} flow: an Initial is read whatever the length of its connection ID", not names(p)[1], (names(p), control("conns")))
+        do("close", id=50)
+
+    p, a = dgrams(50, qgood(b"tobecut1"))
+    dgrams(50, HS, t=0.1)
+    in_kernel(p)
+    n = len(seen(sport=p))
+    write(rules, "host example.com -> deny\n* -> allow\n")
+    control("reload")
+    check("a reload that denies it cuts a flow", wait_for(lambda: conns("dropped").get(p), 4) and "rules-changed" in result(p), (result(p, 0), control("conns")))
+    p, a = dgrams(50, b"\x40still here", t=0.5)
+    time.sleep(3)               # longer than hello_timeout
+    p, b = dgrams(50, b"\x40after a pause", t=0.8)
+    check("which does not come back as plain UDP, after a pause either", not a and not b and len(seen(sport=p)) == n and len(logged(p)) == 1, (a, b, logged(p)))
+    do("close", id=50)
+    write(rules, RULES.replace("host relay.test client 10.1.0.2", "host relay.test proto quic,udp client 10.1.0.2"))
+    control("reload")
+    p, a = dgrams(50, qgood(b"viarelay"), t=2)
+    check("a rule with a rate limit that may match leaves the flow to the listener", p not in conns("answer") and p not in conns("kernel") and
+          not seen(sport=p, peer=C4), control("conns"))
+    do("close", id=50)
+    write(rules, NO_RELAY)
+    control("reload")
+    p, a = dgrams(50, qgood(b"released"))
+    dgrams(50, HS, t=0.1)
+    check("one for what titer's end does to it", in_kernel(p), control("conns"))
+    qp = p
+
 # ---- the end of titer ----------------------------------------------------------------------------------------------
 p, a = direct(443, GOOD)
 in_kernel(p)
@@ -858,6 +1063,14 @@ do("send", id=1, d=b"still".hex())
 a = do("recv", id=1, t=3)
 check("titer killed: a released connection goes on", a["ok"] and bytes.fromhex(a["d"]) == b"echo:still", a)
 o = do("open", id=3, dst=S4, port=443)
+if QUIC:
+    p, a = dgrams(50, b"\x40on")
+    check("titer killed: a released QUIC flow goes on", a == [b"echo:\x40on"], a)
+    dgrams(50, qbad(b"unwatch1"), t=0.2)
+    p, a = dgrams(51, qgood(b"unwatch2"), t=0.3)
+    check("titer killed: no hello passes, on its addresses or others", names(qp) == (True, False) and not seen(sport=p), (names(qp), names(p)))
+    do("close", id=50)
+    do("close", id=51)
 check("titer killed: a new one is refused", o.get("e") == "ConnectionRefusedError", o)
 do("send", id=2, d=GOOD[100:].hex())
 a = do("recv", id=2, t=3)
@@ -876,6 +1089,15 @@ write(conf, text.replace("hello_timeout 2s", "hello_timeout 15s"))
 control("reload")
 p, a = direct(443, GOOD)
 in_kernel(p)
+if QUIC:
+    qk, a = dgrams(52, qgood(b"killed01"))
+    dgrams(52, HS, t=0.1)
+    in_kernel(qk)
+    control("kill", str(conns()[qk][0]))
+    qp, a = dgrams(50, qgood(b"upgraded"))
+    dgrams(50, HS, t=0.1)
+    in_kernel(qp)
+    qh, a = dgrams(51, two, t=0.1)
 c = raw_case("an upgrade in the middle of a hello")
 c.send(0, GOOD[:100])
 old = titer.pid
@@ -891,6 +1113,16 @@ c.send(100, GOOD[100:])
 check("one in the middle of its hello is decided by the new process", c.acked(len(GOOD)) and c.have(GOOD), result(c.p, 0))
 check("no record says that it ended", not logged(p), logged(p))
 c.end()
+if QUIC:
+    n = len(seen(sport=qk))
+    a = dgrams(52, b"\x40after")[1]
+    check("a killed QUIC flow stays cut in the new process", not a and len(seen(sport=qk)) == n and conns("dropped").get(qk), (a, control("conns")))
+    do("close", id=52)
+    a = dgrams(50, b"\x40after")[1]
+    check("a QUIC flow goes on in the new process too", conns("kernel").get(qp, (0, 0, ""))[2] == "example.com" and a == [b"echo:\x40after"], (a, control("conns")))
+    a = dgrams(51, one, two)[1]
+    check("a QUIC hello sent again after the upgrade is decided", a and a[0][0] == 0xe0, a)
+    do("close", id=51)
 pids = subprocess.run(["pgrep", "-x", "titer"], capture_output=True, text=True).stdout.split()
 np = [int(x) for x in pids if os.path.exists(f"/proc/{x}/cmdline") and conf in open(f"/proc/{x}/cmdline").read()]
 write(rules, "client 10.1.0.0/24 -> deny\n" + NO_RELAY)
@@ -906,6 +1138,9 @@ for x in np:
     os.kill(x, signal.SIGTERM)
 gone = wait_for(lambda: reset_seen(1), 5)
 check("a stop cuts what the kernel carries", gone and " stopped " in result(p), result(p, 0))
+if QUIC:
+    a = dgrams(50, b"\x40gone", t=0.5)[1]
+    check("also a QUIC flow", not a and " rules-changed " in result(qp), (a, result(qp, 0)))
 o = do("open", id=3, dst=S4, port=443)
 check("and new connections are refused", o.get("e") == "ConnectionRefusedError", o)
 do("close", id=1)

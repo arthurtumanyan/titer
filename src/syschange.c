@@ -92,6 +92,7 @@
 #include "capsicum.h"
 #ifdef __linux__
 #include "handover.h"
+#include "quic.h"
 #include "nfct.h"
 #endif
 
@@ -2197,41 +2198,69 @@ static void pf_ruleset(const config *c, const plan *p, uid_t uid, sbuf *b)
 #endif
 
 #ifdef __linux__
-/* the listener of family f (0 IPv4, 1 IPv6) whose connections the kernel carries once titer approved them, or NULL */
-static const listener_cfg *handed_over(const plan *p, int f)
+/* the listener of family f (0 IPv4, 1 IPv6) whose TCP connections (udp: UDP flows) the kernel carries once titer approved
+ * them, or NULL */
+static const listener_cfg *handed_over(const plan *p, bool udp, int f)
 {
-    const listener_cfg *l = p->l[P_NAT][f] ? p->l[P_NAT][f] : p->l[P_TPROXY][f];
+    const listener_cfg *l = udp ? p->l[P_QUIC][f] : p->l[P_NAT][f] ? p->l[P_NAT][f] : p->l[P_TPROXY][f];
     return l && l->handover ? l : NULL;
 }
 
-/* Listen option handover (src/handover.h): the SYN of a connection the listener would get goes to titer first. With
- * titer's label INLINE it stays in the kernel's forwarding (the chains that redirect let it pass), where the chain
- * handover holds what titer has to see; without it, or without titer (bypass), it goes to the listener. The connection's
- * entry gets room for labels by the first label set here, and is given up soon after its end, which is when titer counts
- * and logs it. */
+static bool any_handed_over(const plan *p, bool udp) { return handed_over(p, udp, 0) || handed_over(p, udp, 1); }
+
+/* Listen option handover (src/handover.h): the SYN of a connection the listener would get, or the first datagram of a UDP
+ * flow, goes to titer first. With titer's label INLINE it stays in the kernel's forwarding (the chains that redirect let it
+ * pass), where the chain handover holds what titer has to see; without it, or without titer (bypass), it goes to the
+ * listener. The entry gets room for labels by the first label set here; a TCP one is given up soon after its end, which is
+ * when titer counts and logs it, a UDP one a minute after idle_timeout, by which titer has ended it. */
 static void handover_syn(sbuf *b, const config *c, const plan *p)
 {
     static const char *const ip[2] = { "ip", "ip6" };
-    for (int f = 0; f < 2; f++)
-        if (handed_over(p, f))
-            sbuf_printf(b, "\tct timeout handover_%s {\n\t\tprotocol tcp\n\t\tl3proto %s\n"
-                           "\t\tpolicy = { close : 2s, time_wait : 2s }\n\t}\n", ip[f], ip[f]);
+    uint64_t idle = c->idle_timeout_ms ? c->idle_timeout_ms / 1000 + 60 : 86400;
+    for (int u = 0; u < 2; u++)
+        for (int f = 0; f < 2; f++)
+            if (handed_over(p, u, f)) {
+                sbuf_printf(b, "\tct timeout handover_%s%s {\n\t\tprotocol %s\n\t\tl3proto %s\n\t\tpolicy = { ",
+                            u ? "udp_" : "", ip[f], u ? "udp" : "tcp", ip[f]);
+                sbuf_printf(b, u ? "unreplied : 30s, replied : %llus }\n\t}\n" : "close : 2s, time_wait : 2s }\n\t}\n",
+                            (unsigned long long)idle);
+            }
     sbuf_printf(b, "\tchain handover_syn {\n\t\ttype filter hook prerouting priority mangle - 1; policy accept;\n");
-    for (int f = 0; f < 2; f++) {
-        if (!handed_over(p, f))
-            continue;
-        char r[1024];
-        sbuf t;
-        sbuf_init(&t, sizeof r);
-        sbuf_printf(&t, "%s meta nfproto ipv%d ", lan_daddr(c, false), f ? 6 : 4);
-        taken(&t, c, false, "dport");
-        sbuf_printf(&t, " tcp flags syn / fin,syn,rst,ack ct timeout set \"handover_%s\" ct label set %d "
-                        "queue flags bypass to %d", ip[f], CTL_ASKED, HQ_SYN);
-        snprintf(r, sizeof r, "%s", t.p ? t.p : "");
-        sbuf_free(&t);
-        per_iface(b, c, r);
-    }
+    if (any_handed_over(p, true))       /* asked once: an entry has a label from then on */
+        sbuf_printf(b, "\t\tmeta l4proto udp ct label %d accept\n", CTL_ASKED);
+    for (int u = 0; u < 2; u++)
+        for (int f = 0; f < 2; f++) {
+            if (!handed_over(p, u, f))
+                continue;
+            char r[1024];
+            sbuf t;
+            sbuf_init(&t, sizeof r);
+            sbuf_printf(&t, "%s meta nfproto ipv%d ", lan_daddr(c, u), f ? 6 : 4);
+            taken(&t, c, u, "dport");
+            sbuf_printf(&t, "%s ct timeout set \"handover_%s%s\" ct label set %d queue flags bypass to %d",
+                        u ? "" : " tcp flags syn / fin,syn,rst,ack", u ? "udp_" : "", ip[f], CTL_ASKED, HQ_SYN);
+            snprintf(r, sizeof r, "%s", t.p ? t.p : "");
+            sbuf_free(&t);
+            per_iface(b, c, r);
+        }
     sbuf_printf(b, "\t}\n");
+}
+
+/* The same for UDP. A flow is never in the flowtable: a client could open another QUIC connection on its addresses at any
+ * time, so its datagrams with a long header (the first bit) keep coming to titer, all of them of a QUIC flow, those of the
+ * versions a hello can be read of in one that is not. A packet of 2400 bytes and more may be several datagrams joined (by a
+ * virtual card, or by receive offload where someone turned it on for forwarding), of which nftables sees the first one's
+ * bytes: the queue gives titer each by itself. In a smaller one no Initial of the 1200 bytes a server asks for is behind
+ * another datagram. */
+static void handover_udp_chain(sbuf *b)
+{
+    sbuf_printf(b, "\tchain handover_udp {\n\t\tct direction original meta length >= 2400 queue to %d\n", HQ_UDP_CLIENT);
+    for (int i = 0; i < 2; i++)
+        sbuf_printf(b, "\t\tct direction reply ct label %d accept\n\t\t@th,64,8 & 0x80 == 0 ct label %d accept\n",
+                    i ? CTL_PLAIN : CTL_RELEASED, i ? CTL_PLAIN : CTL_RELEASED);
+    sbuf_printf(b, "\t\t@th,72,32 != { 0x%x, 0x%x } ct label %d accept\n"
+                   "\t\tct direction original queue to %d\n\t\tqueue to %d\n\t}\n", QUIC_V1, QUIC_V2, CTL_PLAIN,
+                HQ_UDP_CLIENT, HQ_UDP_SERVER);
 }
 
 /* The connections titer reads while the kernel forwards them. Refused: a reset, to whichever side sends. Released:
@@ -2242,7 +2271,7 @@ static void handover_syn(sbuf *b, const config *c, const plan *p)
  * flowtable, but only the uplink's devices hand their packets to it: the server's packets go to the client ahead of every
  * chain, the client's come through here. A flowtable passes a SYN on the addresses of a connection it has, and there are
  * ways to end one that it does not notice (a reset in fragments), so nothing a client sends may take it. */
-static void handover_chain(sbuf *b, const config *c)
+static void handover_chain(sbuf *b, const config *c, const plan *p)
 {
     static const struct { const char *ip; int doff; } BARE[] = {
         { "ip hdrlength 5 ip length 52", 8 }, { "ip hdrlength 5 ip length 40", 5 },
@@ -2266,12 +2295,16 @@ static void handover_chain(sbuf *b, const config *c)
                         CTL_ENDED + i, i ? "reply" : "original", CTL_ENDED + i);
         sbuf_printf(b, "\t}\n");
     }
-    sbuf_printf(b, "\tchain handover {\n"
+    bool udp = any_handed_over(p, true);
+    if (udp)
+        handover_udp_chain(b);
+    sbuf_printf(b, "\tchain handover {\n%s"
                    "\t\tmeta l4proto { icmp, ipv6-icmp } accept\n"
                    "\t\tct label %d reject with tcp reset\n%s"
                    "\t\tct label %d accept\n"
                    "\t\tct direction original tcp flags syn / fin,syn,rst,ack accept\n"
-                   "\t\ttcp flags rst / syn,rst accept\n", CTL_REFUSED, flow, CTL_RELEASED);
+                   "\t\ttcp flags rst / syn,rst accept\n",
+                udp ? "\t\tmeta l4proto udp goto handover_udp\n" : "", CTL_REFUSED, flow, CTL_RELEASED);
     for (size_t i = 0; i < sizeof BARE / sizeof BARE[0]; i++)
         sbuf_printf(b, "\t\tct direction original %s tcp doff %d tcp flags ack / fin,syn,rst,psh,ack,urg accept\n",
                     BARE[i].ip, BARE[i].doff);
@@ -2323,7 +2356,7 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
         }
         sbuf_printf(b, " }\n\t}\n");
     }
-    bool handover = handed_over(p, 0) || handed_over(p, 1);
+    bool handover = any_handed_over(p, false) || any_handed_over(p, true);
     char inline_ok[40] = "";
     if (handover) {
         handover_syn(b, c, p);
@@ -2405,7 +2438,7 @@ static void ruleset(const config *c, const plan *p, uid_t uid, sbuf *b, unsigned
         any |= tcp[f] || udp[f];
     }
     if (handover)
-        handover_chain(b, c);
+        handover_chain(b, c, p);
     if (any || c->fw_forward_deny) {
         sbuf_printf(b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n");
         if (handover)
@@ -2502,7 +2535,7 @@ static unsigned wanted(const config *c, const plan *p, unsigned route, const cha
             n++;
         }
 #ifdef __linux__
-    if (c->firewall && (handed_over(p, 0) || handed_over(p, 1))) {
+    if (c->firewall && (any_handed_over(p, false) || any_handed_over(p, true))) {
         memset(&w[n], 0, sizeof w[n]);
         w[n].kind = K_SYSCTL;                   /* the bytes and the idle time of what the kernel carries */
         snprintf(w[n].name, sizeof w[n].name, "%s", CT_ACCT);
@@ -3359,7 +3392,7 @@ static ct_result ct_flush(const config *c, const plan *p)
     for (int f = 0; f < 2; f++) {
         cm.tcp[f] = p->l[P_NAT][f] || p->l[P_TPROXY][f];
         cm.udp[f] = p->l[P_QUIC][f] != NULL;
-        cm.handover |= handed_over(p, f) != NULL;
+        cm.handover |= handed_over(p, false, f) || handed_over(p, true, f);
         any |= cm.tcp[f] || cm.udp[f];
     }
     if (!any && !c->fw_forward_deny)

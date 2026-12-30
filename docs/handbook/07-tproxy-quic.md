@@ -366,6 +366,20 @@ sum by (listener) (rate(titer_quic_flows_total{result="denied"}[5m]))
 
 One thread serves all quic listeners. A binary upgrade hands the listener socket to the new process; the old one keeps relaying its flows until they are idle (or `drain_timeout`). Flows sent to titer's own address end with the upgrade, and the clients connect again.
 
+### Leaving the flows to the kernel
+
+On Linux the option `handover` (chapter 6, "Leaving the traffic to the kernel") works on a quic listener too: titer reads the hello of each flow, and the kernel forwards an allowed one from the client's own address, as it forwards everything else. No `keep_client_ip` and no capability of the servers' network is needed for that, only the router's masquerading where it has one:
+
+```titer-conf
+listen 0.0.0.0:299 transparent handover name=lan
+listen 0.0.0.0:298 quic handover name=lan-quic
+firewall yes
+firewall_interfaces eth1
+forwarding ipv4
+```
+
+A denied flow is dropped, and the browser goes to TCP, as with the relay. `titerctl conns` shows such flows in the states `hello`, `answer` (allowed, the handshake is under way), `kernel` and `dropped`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

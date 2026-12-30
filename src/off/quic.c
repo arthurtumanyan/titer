@@ -19,9 +19,27 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
     return QUIC_NOT_QUIC;
 }
 
+unsigned quic_packets(const uint8_t *dgram, size_t len)
+{
+    (void)dgram; (void)len;
+    return 0;
+}
+
+bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch)
+{
+    (void)s; (void)dgram; (void)len; (void)scratch;
+    return false;
+}
+
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len)
 {
     (void)dgram; (void)len;
+    return 0;
+}
+
+size_t quic_retry_scid(const uint8_t *dgram, size_t len, uint8_t scid[QUIC_CID_MAX])
+{
+    (void)dgram; (void)len; (void)scid;
     return 0;
 }
 

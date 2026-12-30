@@ -499,7 +499,7 @@ firewall_flowtable eth0
 forwarding ipv4
 ```
 
-What changes for these connections: the server sees the client's address, so the router has to masquerade as it does for its other traffic; a denied HTTP request gets no page; a rule that relays (`upstream`, `via`, `ratelimit`, `header` and the like) keeps the connections it may match on the listener, so such rules are best given their `client`, `listener` or `dst` conditions; and shaping by the router's own tools does not see the downloads with a flowtable. New rules apply to open connections within about a second: those they deny are cut. If titer is not running, nothing new gets through.
+What changes for these connections: the server sees the client's address, so the router has to masquerade as it does for its other traffic; a denied HTTP request gets no page; a rule that relays (`upstream`, `via`, `ratelimit`, `header` and the like) keeps the connections it may match on the listener, so such rules are best given their `client`, `listener` or `dst` conditions; and shaping by the router's own tools does not see the downloads with a flowtable. New rules apply to open connections within about a second: those they deny are cut. If titer is not running, nothing new gets through. titer keeps CAP_NET_ADMIN with this option, also for a transparent listener: under systemd that takes the drop-in `tproxy.conf` of chapter 7.
 
 The router's own flow offloading has to be off (OpenWrt: `uci set firewall.@defaults[0].flow_offloading=0`). It would send a connection past titer before its first bytes are read. As long as any other table has a flowtable the listener therefore takes every connection, and titer's log says so (`table fw4 has a flowtable`).
 

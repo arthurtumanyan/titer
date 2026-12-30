@@ -26,7 +26,8 @@
 #include "config.h"
 #include "sbuf.h"
 
-enum { HQ_SYN = 29801, HQ_CLIENT = 29802, HQ_SERVER = 29803 };      /* the queue numbers in the ruleset */
+enum { HQ_SYN = 29801, HQ_CLIENT = 29802, HQ_SERVER = 29803, HQ_UDP_CLIENT = 29804, HQ_UDP_SERVER = 29805 };    /* the queue
+                                         * numbers in the ruleset */
 #define HANDOVER_PENDING        4096    /* connections not decided yet */
 #define HANDOVER_PENDING_CLIENT 256     /* of them from one client address */
 #define HANDOVER_HOLD           48      /* packets of one connection waiting for the decision, of each side */
@@ -57,8 +58,7 @@ void handover_give(void);
 bool handover_conns(sbuf *out);
 bool handover_kill(uint64_t id);
 
-/* The counters for the metrics, read from any thread. The results are those of the access log, plus "relay": a
- * connection left to the listener at its SYN. */
+/* The counters for the metrics, read from any thread. The results are those of the access log. */
 enum handover_result { HR_OK, HR_CLIENT_CLOSED, HR_DENIED, HR_BAD_HELLO, HR_MALFORMED_HTTP, HR_INTERNAL_PAGE, HR_REFUSED,
                        HR_CONNECT_TIMEOUT, HR_IDLE_TIMEOUT, HR_HELLO_STALLED, HR_RULES_CHANGED, HR_KILLED, HR_DRAINED, HR_STOPPED, HR_COUNT };
 extern const char *const handover_result_name[HR_COUNT];

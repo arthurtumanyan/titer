@@ -22,7 +22,7 @@ titer is one process. Its threads, and when each exists:
 | health | 1 | checks the upstreams of lists | with `health_check` not `off` |
 | dns | 1 | serves every dns listener, UDP and TCP, and forwards queries | with a dns listener |
 | quic | 1 | serves every quic listener: reads Initials, decides, relays flows | with a quic listener |
-| handover | 1 | reads the first packets of handed-over connections from nftables' queues, decides them, follows them in the kernel's connection tracking to their end (src/handover.c) | with a listener with `handover` |
+| handover | 1 | reads the first packets of handed-over connections and UDP flows from nftables' queues, decides them, follows them in the kernel's connection tracking to their end (src/handover.c) | with a listener with `handover` |
 | fwlog | 1 | reads and counts the drops of `firewall_forward deny` (NFLOG group 29801, src/fwlog.c); while it has no group bound it looks every second whether the configuration in use asks for deny; it also writes the per-flow refusal lines (the summaries due, once a second) (binding then needs `CAP_NET_ADMIN`, which titer keeps only for a quic or tproxy listener); a binary upgrade hands the bound socket over | with the build feature firewall |
 
 The workers never wait on another thread: names, classifier answers and titerctl requests come back to a worker through a queue and its eventfd. Every thread but the main one blocks all signals except SIGSYS (`thread_signals`), so the process's signals reach only the main thread.
@@ -71,7 +71,7 @@ A connection's memory is released only after the epoll batch that closed it, bec
 
 ## A connection the kernel carries
 
-With the listen option `handover` a client's TCP connection does not end at titer. nftables' queue statement hands titer the packets the decision needs, titer answers each with a verdict, and a label in the connection's tracking entry (`ct label`, bits 122 to 127: src/nfct.h) tells the chains of table inet titer what titer decided. Marks are left alone: they belong to policy routing, VPNs and other firewalls of the same router.
+With the listen option `handover` a client's TCP connection does not end at titer. nftables' queue statement hands titer the packets the decision needs, titer answers each with a verdict, and a label in the connection's tracking entry (`ct label`, bits 121 to 127: src/nfct.h) tells the chains of table inet titer what titer decided. Marks are left alone: they belong to policy routing, VPNs and other firewalls of the same router.
 
 | step | where | titer's answer |
 |---|---|---|
@@ -90,6 +90,15 @@ With the listen option `handover` a client's TCP connection does not end at tite
 **After the release.** The thread learns of a connection's end from connection tracking (destroy events), and reads the whole table every 1 to 30 s, at most a fiftieth of the time: byte counts, `idle_timeout`, ends whose event was lost, and entries with titer's label that this process does not know, which are cut. To cut is to delete the tracking entry: the next packet is tracked anew and meets the guard of the forward chain, which resets it; an entry's end is also its flowtable entry's. A reload decides every released connection again from the facts kept of its hello.
 
 With `firewall_flowtable` what the server sends on a released connection meets no chain: the uplink's interface hands it to the flowtable at ingress. What the client sends always passes the chains. A flowtable compares addresses and ports, not what a segment is, so that a SYN on the addresses of an open connection would go through it to the server; and a connection can end without its noticing, for example by a reset in IP fragments. The flowtable gives a connection back at the server's FIN, and Linux then takes the tracking entry for an open connection again, for up to days; nftables therefore notes each side's FIN in the labels 122 and 123, and titer ends an entry with both that is quiet from one sweep to the next.
+
+**QUIC and other UDP** (a quic listener with `handover`). Everything above holds with these differences:
+
+- The queue for the first datagram is the same (29801); the chain `handover_udp` sends the client's datagrams to queue 29804 and the server's to 29805. Datagrams the kernel or a card joined come apart (no `NFQA_CFG_F_GSO` on these queues): a hello's edges are the datagrams'.
+- Until one datagram of a flow is let go, the kernel gives each a tracking entry of its own. titer finds the flow by its addresses then, and takes the entry of the first datagram it lets go for the flow's.
+- The hello is read by the quic listener's reader (src/quic.c). titer keeps it until the client has answered the server's Handshake packet (a server sends one only when it has the whole hello); until then every Initial is read and passes when it repeats the hello decided on, by the relay's check (`quic_hello_again`, "QUIC listeners"). A Retry of the server's makes the client start over under another connection ID: the hello is read and decided anew.
+- Released (label 126, plain UDP 121) the kernel still hands titer the client's datagrams with a long header: an Initial there begins another connection on the same addresses. It is dropped and the entry deleted; sent again, it is decided as a flow of its own. For this reason UDP is never put into the flowtable.
+- A denied flow stays in the table as `dropped` until it has been quiet for `hello_timeout`: forgotten at once, the rest of its datagrams, which have no name any more, would be decided as plain UDP. A flow cut by new rules or `titerctl kill` stays until it has been quiet for `idle_timeout`: its server knows it, and a client that paused would go on with it.
+- An upgrade hands over the released flows and those cut in this way; the others' waiting datagrams are dropped, and their clients send them again. A titer started after a crash does not know the flows of the one before: it cuts them, and what their clients send next, without a hello, is decided as plain UDP, as by the relay.
 
 **Without titer** nobody reads the queues. The rule for the SYN has the flag bypass: the connection goes on to the redirect, to a port where nothing listens, and is refused. The rules for data have not: the packets are dropped. Released connections go on after a crash until titer starts again; a stop cuts them. A binary upgrade gives the new process the socket of the queues with the packets that wait in them, and every connection through a pipe.
 
@@ -137,7 +146,7 @@ Each limit bounds what one client, one peer or one mistake can make titer hold.
 |---|---|---|
 | `max_connections` | 65536 (configurable) | descriptors and memory; the open-file limit is raised to match (6 per connection: 2 sockets, 2 pipes; plus 64 per worker for its kept pipes, `PROXY_PIPE_POOL`) |
 | `max_connections_per_client` | off (configurable) | one client cannot take every slot |
-| connections of `handover` not decided yet | 4096, 256 per client (`HANDOVER_PENDING`, `HANDOVER_PENDING_CLIENT`); 48 packets of each side waiting, 64 MiB of first bytes in all | the memory of packets that wait in the kernel's queue and of titer's copies; past it the listener relays |
+| connections of `handover` not decided yet | 4096, 256 per client (`HANDOVER_PENDING`, `HANDOVER_PENDING_CLIENT`); 48 packets of each side waiting (UDP: 16 datagrams or 64 KiB, as on a quic listener), 64 MiB of first bytes in all | the memory of packets that wait in the kernel's queue and of titer's copies; past it the listener relays |
 | `hello_timeout` | 5 s (configurable) | silent connections are decided or closed, not kept |
 | `hello_max` | 16704 bytes (1k to 64k) | bytes buffered before a decision; a ClientHello of `TLS_HELLO_MAX_MSG` bytes in its records fits |
 | ClientHello | 16 KiB message, 128 extensions, 512 cipher suites, 128 signature algorithms, 512 bytes of ALPN kept | bounds the parser's work; real clients are far below; a larger hello is refused (`bad-hello`), never passed undecided |

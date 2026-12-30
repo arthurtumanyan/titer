@@ -48,7 +48,7 @@ From [ARCHITECTURE.md "Limits and their reasons"](../ARCHITECTURE.md#limits-and-
 |---|---|---|
 | `max_connections` | 65536 (configurable) | descriptors and memory; the open-file limit is raised to match (6 per connection: 2 sockets, 2 pipes; plus 64 per worker for its kept pipes, `PROXY_PIPE_POOL`) |
 | `max_connections_per_client` | off (configurable) | one client cannot take every slot |
-| connections of `handover` not decided yet | 4096, 256 per client (`HANDOVER_PENDING`, `HANDOVER_PENDING_CLIENT`); 48 packets of each side waiting, 64 MiB of first bytes in all | the memory of packets that wait in the kernel's queue and of titer's copies; past it the listener relays |
+| connections of `handover` not decided yet | 4096, 256 per client (`HANDOVER_PENDING`, `HANDOVER_PENDING_CLIENT`); 48 packets of each side waiting (UDP: 16 datagrams or 64 KiB, as on a quic listener), 64 MiB of first bytes in all | the memory of packets that wait in the kernel's queue and of titer's copies; past it the listener relays |
 | `hello_timeout` | 5 s (configurable) | silent connections are decided or closed, not kept |
 | `hello_max` | 16704 bytes (1k to 64k) | bytes buffered before a decision; a ClientHello of `TLS_HELLO_MAX_MSG` bytes in its records fits |
 | ClientHello | 16 KiB message, 128 extensions, 512 cipher suites, 128 signature algorithms, 512 bytes of ALPN kept | bounds the parser's work; real clients are far below; a larger hello is refused (`bad-hello`), never passed undecided |

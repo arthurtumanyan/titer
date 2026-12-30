@@ -295,7 +295,7 @@ static void writers(void)
     CHECK(nfq_put_verdict(b, sizeof b, &n, 29803, 77, NF_ACCEPT, -1));
     CHECK(!nla_find(b + NLMSG_HDRLEN + 4, (int)n - NLMSG_HDRLEN - 4, NFQA_CT));
     n = 0;
-    CHECK(nfq_put_bind(b, sizeof b, &n, 29801, 128, 1000));
+    CHECK(nfq_put_bind(b, sizeof b, &n, 29801, 128, 1000, true));
     h = (const struct nlmsghdr *)b;
     CHECK(h->nlmsg_len < n && NLMSG_ALIGN(h->nlmsg_len) + ((const struct nlmsghdr *)(b + NLMSG_ALIGN(h->nlmsg_len)))->nlmsg_len == n);
     for (size_t cap = 0; cap < 200; cap++) {                        /* no room: nothing written past it, nothing appended */
@@ -306,9 +306,53 @@ static void writers(void)
         if (!nfq_put_verdict(q, cap, &at, 1, 1, NF_DROP, 125))
             CHECK(at <= cap);
         at = was;
-        if (!nfq_put_bind(q, cap, &at, 1, 1, 1))
+        if (!nfq_put_bind(q, cap, &at, 1, 1, 1, true))
             CHECK_EQ(at, was);
         free(q);
+    }
+}
+
+/* UDP: the same IP headers, a UDP header in place of TCP's */
+static void datagrams(void)
+{
+    static uint8_t p[400];
+    size_t dl;
+    for (int v = 0; v < 6; v++) {
+        size_t n = segment(p, v > 0, v ? v - 1 : 0, NULL, 0, (const uint8_t *)"hello", 5, 0), th = n - 25;
+        for (size_t i = 0; i < th; i++)         /* the protocol number, wherever the last header names it */
+            if (p[i] == IPPROTO_TCP && (v ? i == 6 || i >= 40 : i == 9))
+                p[i] = IPPROTO_UDP;
+        p[th + 4] = 0;
+        p[th + 5] = 8 + 17;                     /* the 12 bytes left of the TCP header and hello */
+        const uint8_t *d = udp_read(p, n, n, &dl);
+        CHECK(d == p + th + 8 && dl == 17 && !memcmp(d + 12, "hello", 5));
+        CHECK(udp_read(p, n + 9, n + 9, &dl) == d && dl == 17);     /* the padding of a short frame */
+        CHECK(!udp_read(p, n - 1, n, &dl));                         /* not all of it is here */
+        CHECK(!udp_read(p, n - 1, n - 1, &dl));
+        p[th + 5] = 10;
+        CHECK(udp_read(p, n, n, &dl) == d && dl == 2);              /* shorter than the packet: its own length counts */
+        p[th + 5] = 8;
+        CHECK(udp_read(p, n, n, &dl) && dl == 0);
+        p[th + 5] = 7;
+        CHECK(!udp_read(p, n, n, &dl));
+        p[th + 5] = 26;
+        CHECK(!udp_read(p, n, n, &dl));                             /* longer than the packet */
+        p[th + 5] = 25;
+        for (size_t k = 0; k < n; k++) {
+            uint8_t *c = malloc(k + 1);
+            memcpy(c, p, k);
+            CHECK(!udp_read(c, k, n, &dl));
+            free(c);
+        }
+        tcp_seg s;
+        CHECK(!tcp_read(p, n, n, &s));
+        if (!v) {
+            p[6] = 0x20;
+            CHECK(!udp_read(p, n, n, &dl));                         /* a fragment */
+            p[6] = 0;
+            p[0] = 0x4f;
+            CHECK(!udp_read(p, n, n, &dl));                         /* options past the end */
+        }
     }
 }
 
@@ -334,6 +378,7 @@ static void flowtables(void)
 int main(void)
 {
     flowtables();
+    datagrams();
     entries();
     packets();
     segments();

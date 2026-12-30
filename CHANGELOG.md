@@ -3,7 +3,7 @@
 ## Unreleased
 
 - quic listeners relay datagrams in batches on Linux 5.0 and later: datagrams of one flow that arrive together are read in one call (UDP_GRO) and sent in one call (UDP_SEGMENT), both ways, which takes about half the CPU time or less where a server or a client sends in bursts, and changes nothing where datagrams come one at a time. Every datagram arrives with its own size and in its order, and each one with a long header is still checked on its own against the connection the rules decided on. Where the kernel does not take a batch (an older kernel, a datagram above the path's MTU, an interface that cannot send one), the datagrams go one by one, as before. FreeBSD and OpenBSD relay one by one as before.
-- **`handover`, a listen option for transparent and tproxy listeners (Linux, build feature handover).** titer decides a TCP connection by its first bytes while the kernel holds it, and the kernel forwards an allowed one from then on. Off by default; docs/ARCHITECTURE.md "A connection the kernel carries" and titer.conf(5) say what such a connection keeps and what it loses.
+- **`handover`, a listen option for transparent, tproxy and quic listeners (Linux, build feature handover).** titer decides a TCP connection by its first bytes, a QUIC flow by its hello, while the kernel holds it, and the kernel forwards an allowed one from then on. Off by default; docs/ARCHITECTURE.md "A connection the kernel carries" and titer.conf(5) say what such a connection keeps and what it loses.
 - **`firewall_flowtable INTERFACE...`** sends what comes from the uplink for these connections through the kernel's flowtable.
 
 ### Security

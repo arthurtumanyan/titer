@@ -254,7 +254,9 @@ and
 .I TABLE
 and the local default route of that table, for TPROXY) and
 .B sysctl
-(net.ipv4.ip_forward and net.ipv6.conf.all.forwarding, with the value before) and
+(net.ipv4.ip_forward and net.ipv6.conf.all.forwarding, and net.netfilter.nf_conntrack_acct for the listen option
+.BR handover ,
+with the value before) and
 .B kernel-module
 (nfnetlink_log for
 .BR "firewall_forward deny" :
