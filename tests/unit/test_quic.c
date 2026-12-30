@@ -806,6 +806,144 @@ static void crypto_edges(void)
     CHECK_EQ(feed(&st, d, n), QUIC_OK);
 }
 
+/* a packet of the type in b0 (long header, version ver) with body bytes behind it, not protected */
+static size_t header(uint8_t *o, uint8_t b0, uint32_t ver, const uint8_t *dcid, size_t dlen, size_t body)
+{
+    size_t k = 0;
+    o[k++] = b0;
+    for (int i = 3; i >= 0; i--)
+        o[k++] = (uint8_t)(ver >> (8 * i));
+    o[k++] = (uint8_t)dlen;
+    memcpy(o + k, dcid, dlen);
+    k += dlen;
+    o[k++] = 0;                                            /* no SCID */
+    k += put_varint(o + k, body, 2);
+    memset(o + k, 0x5a, body);
+    return k + body;
+}
+
+/* The client's datagrams after the hello was read: whether they could give the server another one. d has the room of
+ * the datagram alone, so that a read behind it is seen (ASan). */
+static bool again(const uint8_t *d, size_t n)
+{
+    uint8_t *x = malloc(n ? n : 1);
+    CHECK(x != NULL);
+    memcpy(x, d, n);
+    bool ok = quic_hello_again(&st2, x, n, scratch);
+    free(x);
+    return ok;
+}
+
+static void after_the_hello(void)
+{
+    /* proves: F-QUIC-RELAY */
+    uint8_t fr[4096], d[8192], other[512];
+    size_t fl, n, name = 0;
+    get_hello();
+    while (memcmp(hello + name, "example.com", 11))
+        name++;
+    memcpy(other, hello, hello_len);
+    memcpy(other + name, "badsite.com", 11);
+    for (int v = 0; v < 2; v++) {
+        uint32_t ver = v ? QUIC_V2 : QUIC_V1, ver2 = v ? QUIC_V1 : QUIC_V2;
+        fl = crypto_frame(fr, 0, hello, hello_len);
+        n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_OK);
+        memset(&st2, 0xa5, sizeof st2);                    /* whatever it held before */
+        quic_hello_whole(&st2, st.version, st.dcid, st.dcid_len, st.buf, st.need);
+        CHECK(again(d, n));                                /* sent again */
+        n = build(d, ver, NULL, 0, 70, 2, fr, fl);
+        CHECK(again(d, n));                                /* as a new packet, whatever its number */
+        /* cut in other places, the last piece a short one; one byte changed anywhere */
+        for (size_t at = 0; at < hello_len; at += 13) {
+            size_t len = hello_len - at < 40 ? hello_len - at : 40;
+            fl = crypto_frame(fr, at, hello + at, len);
+            n = build(d, ver, NULL, 0, 3, 2, fr, fl);
+            CHECK(again(d, n));
+            for (size_t i = 0; i < len; i++) {
+                fr[7 + i] ^= 1;
+                n = build(d, ver, NULL, 0, 3, 2, fr, fl);
+                CHECK(!again(d, n));
+                fr[7 + i] ^= 1;
+            }
+        }
+        /* another hello; the one read stays for the next datagram */
+        fl = crypto_frame(fr, 0, other, hello_len);
+        n = build(d, ver, NULL, 0, 1, 2, fr, fl);
+        CHECK(!again(d, n));
+        CHECK(memcmp(st2.buf, hello, hello_len) == 0);
+        /* the hello decided on in the other version, or coalesced behind it: not of this connection */
+        fl = crypto_frame(fr, 0, hello, hello_len);
+        n = build(d, ver2, NULL, 0, 1, 2, fr, fl);
+        CHECK(!again(d, n));
+        n = build(d, ver, NULL, 0, 1, 2, fr, fl);
+        CHECK(!again(d, n + build(d + n, ver2, NULL, 0, 2, 2, fr, fl)));
+        /* two of the connection; the second one with another hello */
+        CHECK(again(d, n + build(d + n, ver, NULL, 0, 2, 2, fr, fl)));
+        fl = crypto_frame(fr, 0, other, hello_len);
+        CHECK(!again(d, n + build(d + n, ver, NULL, 0, 2, 2, fr, fl)));
+        /* what follows the hello is the second one of a HelloRetryRequest: not compared, also in one frame with the
+         * hello's last bytes; far behind the hello */
+        fl = crypto_frame(fr, hello_len - 5, hello + hello_len - 5, 5);
+        memcpy(fr + fl, other, 50);
+        fr[5] = 0x40, fr[6] = 55;
+        n = build(d, ver, NULL, 0, 4, 2, fr, fl + 50);
+        CHECK(again(d, n));
+        fr[7 + 4] ^= 1;                                    /* the hello's last byte */
+        n = build(d, ver, NULL, 0, 4, 2, fr, fl + 50);
+        CHECK(!again(d, n));
+        fl = crypto_frame(fr, hello_len, other, 50);
+        n = build(d, ver, NULL, 0, 5, 2, fr, fl);
+        CHECK(again(d, n));
+        fl = crypto_frame(fr, 100000, other, 50);
+        n = build(d, ver, NULL, 0, 5, 2, fr, fl);
+        CHECK(again(d, n));
+        /* an acknowledgement alone; a frame an Initial may not carry */
+        fr[0] = 2, fr[1] = 0, fr[2] = 0, fr[3] = 0, fr[4] = 0;
+        n = build(d, ver, NULL, 0, 6, 2, fr, 5);
+        CHECK(again(d, n));
+        fr[0] = 0x1e;
+        n = build(d, ver, NULL, 0, 6, 2, fr, 5);
+        CHECK(!again(d, n));
+        /* an Initial that nothing opens, also behind one that opens; one of another connection ID */
+        fl = crypto_frame(fr, 0, hello, hello_len);
+        n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+        d[n - 1] ^= 1;
+        CHECK(!again(d, n));
+        d[n - 1] ^= 1;
+        memcpy(d + n, d, n);
+        CHECK(again(d, 2 * n));
+        d[2 * n - 1] ^= 1;
+        CHECK(!again(d, 2 * n));
+        n = build(d, ver, (const uint8_t *)"another1", 8, 0, 2, fr, fl);
+        CHECK(!again(d, n));
+        /* no Initial: Handshake and 0-RTT packets, a short header; then an Initial behind them */
+        n = header(d, v ? 0xf0 : 0xe0, ver, DCID, sizeof DCID, 50);
+        CHECK(again(d, n));
+        n += header(d + n, v ? 0xe0 : 0xd0, ver, DCID, sizeof DCID, 30);
+        CHECK(again(d, n));
+        size_t n2 = build(d + n, ver, NULL, 0, 0, 2, fr, fl);
+        CHECK(again(d, n + n2));
+        d[n + n2 - 1] ^= 1;
+        CHECK(!again(d, n + n2));
+        CHECK(!again(d, n + header(d + n, 0xe0, 0xff00001d, DCID, sizeof DCID, 30)));
+        d[n] = 0x40;
+        CHECK(again(d, n + 30));
+        /* the hello behind a packet of another connection ID, of the same length: refused by the reader of the first */
+        n = header(d, v ? 0xf0 : 0xe0, ver, (const uint8_t *)"another-10", 10, 50);
+        n += build(d + n, ver, NULL, 0, 0, 2, fr, fl);
+        memset(d + n, 0, 1200);
+        n += 1200;
+        quic_hello_init(&st);
+        CHECK_EQ(feed(&st, d, n), QUIC_MALFORMED);
+        /* a header cut anywhere, or a Length beyond the datagram: no packet, for a server neither */
+        n = build(d, ver, NULL, 0, 0, 2, fr, fl);
+        for (size_t i = 0; i < n; i++)
+            CHECK(again(d, i));
+    }
+}
+
 int main(void)
 {
     crypto_vectors();
@@ -814,5 +952,6 @@ int main(void)
     built_packets();
     retries();
     crypto_edges();
+    after_the_hello();
     return T_DONE();
 }

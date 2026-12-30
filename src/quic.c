@@ -109,8 +109,17 @@ static int crypto_add(quic_hello_state *s, uint64_t off, const uint8_t *d, size_
     return QUIC_MORE;
 }
 
-/* The frames a client Initial may carry (RFC 9000 section 12.4, table 3). */
-static int frames(quic_hello_state *s, const uint8_t *p, size_t n)
+/* CRYPTO stream bytes of a later Initial against the whole ClientHello in s: those of its length have to be the
+ * same. What follows it is the second ClientHello of a TLS HelloRetryRequest. */
+static int crypto_same(const quic_hello_state *s, uint64_t off, const uint8_t *d, size_t n)
+{
+    size_t in = off < s->need ? s->need - (size_t)off : 0;
+    return memcmp(s->buf + (in ? off : 0), d, n < in ? n : in) == 0 ? QUIC_MORE : QUIC_MALFORMED;
+}
+
+/* The frames a client Initial may carry (RFC 9000 section 12.4, table 3); again: s has the whole
+ * ClientHello, and the CRYPTO bytes are compared with it. */
+static int frames(quic_hello_state *s, const uint8_t *p, size_t n, bool again)
 {
     rd_t r = rd_init(p, n);
     while (rd_left(&r)) {
@@ -135,7 +144,7 @@ static int frames(quic_hello_state *s, const uint8_t *p, size_t n)
             rd_t data;
             if (!rd_varint(&r, &a) || !rd_varint(&r, &b) || b > rd_left(&r) || !rd_sub(&r, (size_t)b, &data))
                 return QUIC_MALFORMED;
-            int rc = crypto_add(s, a, rd_ptr(&data), data.len);
+            int rc = again ? crypto_same(s, a, rd_ptr(&data), data.len) : crypto_add(s, a, rd_ptr(&data), data.len);
             if (rc != QUIC_MORE)
                 return rc;
             break;
@@ -188,6 +197,41 @@ static int finish(quic_hello_state *s, int rc)
     return rc;
 }
 
+/* The next packet of a datagram, its long header read (RFC 9000 section 17.2; coalesced packets, section 12.2). */
+typedef struct {
+    uint8_t  b0;
+    bool     initial;
+    uint32_t ver;
+    size_t   start, hlen;               /* where it is, its header's length */
+    rd_t     dcid, body;                /* body: from the packet number on */
+} packet;
+/* P_END: a short header, which runs to the datagram's end, a Retry (no Length field: nothing after it can be found)
+ * or what does not parse */
+enum { P_END, P_READ, P_OTHER_VER };
+
+static int next_packet(rd_t *r, packet *k)
+{
+    uint64_t tlen, plen;
+    rd_t scid;
+    k->start = r->pos;
+    if (!rd_u8(r, &k->b0) || !(k->b0 & 0x80) || !rd_u32(r, &k->ver))
+        return P_END;
+    if (k->ver != QUIC_V1 && k->ver != QUIC_V2)
+        return P_OTHER_VER;
+    if (!rd_vec8(r, &k->dcid) || k->dcid.len > QUIC_CID_MAX || !rd_vec8(r, &scid) || scid.len > QUIC_CID_MAX)
+        return P_END;
+    unsigned type = k->b0 >> 4 & 3, retry = k->ver == QUIC_V2 ? 0 : 3;
+    k->initial = type == (k->ver == QUIC_V2 ? 1u : 0u);
+    if (type == retry)
+        return P_END;
+    if (k->initial && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen)))
+        return P_END;
+    if (!rd_varint(r, &plen) || plen > rd_left(r))
+        return P_END;
+    k->hlen = r->pos - k->start;
+    return rd_sub(r, (size_t)plen, &k->body) ? P_READ : P_END;
+}
+
 int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch, tls_hello *h)
 {
     if (s->result != QUIC_MORE)
@@ -197,50 +241,32 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
     const uint8_t *fdcid = NULL;     /* the connection ID of the datagram's first packet */
     size_t fdcid_len = 0;
     rd_t r = rd_init(dgram, len);
-    /* coalesced packets (RFC 9000 section 12.2); a short header runs to the datagram end */
-    while (rd_left(&r)) {
-        size_t start = r.pos;
-        uint8_t b0;
-        uint32_t ver;
-        uint64_t tlen, plen;
-        rd_t dcid, scid, body;
-        if (!rd_u8(&r, &b0) || !(b0 & 0x80) || !rd_u32(&r, &ver))
-            break;
-        if (ver != QUIC_V1 && ver != QUIC_V2) {
-            if (first && start == 0)
+    packet k;
+    for (int got; rd_left(&r) && (got = next_packet(&r, &k)) != P_END;) {
+        if (got == P_OTHER_VER) {
+            if (first && k.start == 0)
                 return finish(s, QUIC_UNKNOWN_VER);
             break;
         }
-        if (!rd_vec8(&r, &dcid) || dcid.len > QUIC_CID_MAX || !rd_vec8(&r, &scid) || scid.len > QUIC_CID_MAX)
-            break;
+        const rd_t dcid = k.dcid;
         if (!fdcid) {
             fdcid = rd_ptr(&dcid);
             fdcid_len = dcid.len;
         }
-        unsigned type = b0 >> 4 & 3, initial = ver == QUIC_V2 ? 1 : 0, retry = ver == QUIC_V2 ? 0 : 3;
-        if (type == retry)            /* no Length field: nothing after it can be found */
-            break;
-        if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen)))
-            break;
-        if (!rd_varint(&r, &plen) || plen > rd_left(&r))
-            break;
-        size_t hlen = r.pos - start;
-        if (!rd_sub(&r, (size_t)plen, &body))
-            break;
-        if (type != initial)
+        if (!k.initial)
             continue;
         if (s->version) {             /* later packets of the flow: same version and DCID */
-            if (ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0)
+            if (k.ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0)
                 continue;
         } else {
             if (dcid.len < 8)         /* RFC 9000 section 7.2: at least 8 bytes chosen by the client */
                 continue;
-            quic_initial_keys(s, ver, rd_ptr(&dcid), dcid.len);
+            quic_initial_keys(s, k.ver, rd_ptr(&dcid), dcid.len);
         }
         uint8_t *plain;
         size_t n;
         uint64_t pn;
-        if (!open_packet(s, dgram + start, hlen, rd_ptr(&body), body.len, scratch, &plain, &n, &pn))
+        if (!open_packet(s, dgram + k.start, k.hlen, rd_ptr(&k.body), k.body.len, scratch, &plain, &n, &pn))
             continue;
         /* what a server discards titer must not read either, or the two could see different
          * ClientHellos: Initials in datagrams below 1200 bytes, a packet number used before
@@ -250,21 +276,21 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
             continue;
         }
         if (!s->version)
-            s->version = ver;
+            s->version = k.ver;
         /* an authenticated Initial that titer cannot place is refused, never skipped: a server
          * reads an Initial whatever its packet number, and one behind a packet of another
          * connection ID is read by a server that does not ignore it (RFC 9000 section 12.2).
          * So is one whose fixed bit is 0 or whose reserved bits (unprotected in scratch[0]) are
          * not: most servers drop it or close the connection (RFC 9000 section 17.2), one that
          * advertised grease_quic_bit (RFC 9287) reads it, and titer cannot tell which */
-        if (pn >= 64 || !(b0 & 0x40) || (scratch[0] & 0x0c) || dcid.len != fdcid_len ||
+        if (pn >= 64 || !(k.b0 & 0x40) || (scratch[0] & 0x0c) || dcid.len != fdcid_len ||
             memcmp(rd_ptr(&dcid), fdcid, fdcid_len) != 0)
             return finish(s, QUIC_MALFORMED);
         if (s->pns >> pn & 1)
             continue;
         s->pns |= 1ull << pn;
         used = true;
-        int rc = frames(s, plain, n);
+        int rc = frames(s, plain, n, false);
         if (rc != QUIC_MORE)
             return finish(s, rc);
     }
@@ -274,6 +300,35 @@ int quic_hello_feed(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8
         return first && !small ? finish(s, QUIC_NOT_QUIC) : QUIC_IGNORED;
     int rc = hello_done(s, h);
     return rc == QUIC_MORE ? rc : finish(s, rc);
+}
+
+void quic_hello_whole(quic_hello_state *s, uint32_t version, const uint8_t *dcid, size_t dcid_len, const uint8_t *hello,
+                      size_t n)
+{
+    quic_initial_keys(s, version, dcid, dcid_len);
+    s->version = version;
+    memcpy(s->buf, hello, n);
+    s->need = (uint32_t)n;
+}
+
+bool quic_hello_again(quic_hello_state *s, const uint8_t *dgram, size_t len, uint8_t *scratch)
+{
+    rd_t r = rd_init(dgram, len);
+    packet k;
+    for (int got; rd_left(&r) && (got = next_packet(&r, &k)) != P_END;) {
+        uint8_t *plain;
+        size_t n;
+        uint64_t pn;
+        if (got == P_OTHER_VER)
+            return false;
+        /* one that does not open is refused, not skipped: titer reads the packet number as the full one, a server
+         * completes it from those it has seen on the connection, and may open what titer cannot */
+        if (k.initial && (k.ver != s->version ||
+                          !open_packet(s, dgram + k.start, k.hlen, rd_ptr(&k.body), k.body.len, scratch, &plain, &n, &pn) ||
+                          frames(s, plain, n, true) != QUIC_MORE))
+            return false;
+    }
+    return true;
 }
 
 uint32_t quic_peek_version(const uint8_t *dgram, size_t len)

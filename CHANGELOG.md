@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- quic listeners read every Initial a client sends on a relayed flow. One under the connection ID and version decided on goes on only when it repeats the ClientHello the rules decided on, byte for byte; before, it went on unread, and a client made for it could reach a name the rules deny. Setups without a quic listener are not concerned. Ordinary clients see no difference.
+
 ## 1.1.1
 
 - The tests and documentation examples that failed in other build systems than the release's own pass there: the handbook's `pages_host` example names its DNS upstream (a COPR build root has none in /etc/resolv.conf), and the tests no longer depend on the C library's error texts, on head(1) being its own program or on the version 1.0.0. titer itself is unchanged.

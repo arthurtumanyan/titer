@@ -679,11 +679,11 @@ src/dns.c:up_io:and->or | if (errno != EAGAIN && errno != EWOULDBLOCK) { | EAGAI
 src/quic.c:expand_label:+1->+0@2 | uint8_t info[2 + 1 + 6 + 16 + 1]; | room for a 16-character label; the longest label used is "quicv2 key" (10), so a buffer one byte shorter is never filled
 src/quic.c:frames:or->and@2 | if (!rd_varint(&r, &a) || !rd_varint(&r, &b) || b > rd_left(&r) || !rd_sub(&r, (size_t)b, &data)) | b > rd_left only guards the size_t cast on 32-bit hosts; rd_sub fails for the same lengths
 src/quic.c:frames:or->and@3 | if (!rd_varint(&r, &a) || !rd_varint(&r, &a) || !rd_varint(&r, &b) || b > rd_left(&r) || | b > rd_left only guards the size_t cast on 32-bit hosts; rd_skip fails for the same lengths
-src/quic.c:quic_hello_feed:or->and@3 | if (!rd_vec8(&r, &dcid) || dcid.len > QUIC_CID_MAX || !rd_vec8(&r, &scid) || scid.len > QUIC_CID_MAX) | rd_vec8 fails only at the end of the datagram, so the reads that follow fail and the loop stops either way
-src/quic.c:quic_hello_feed:gt->ge | if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen))) | a token that ends the datagram leaves no Length field, so the loop stops either way
-src/quic.c:quic_hello_feed:or->and | if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen))) | the varint fails only at the end of the datagram; the reads that follow fail and the loop stops either way
-src/quic.c:quic_hello_feed:or->and@2 | if (type == initial && (!rd_varint(&r, &tlen) || tlen > rd_left(&r) || !rd_skip(&r, (size_t)tlen))) | tlen > rd_left only guards the size_t cast on 32-bit hosts; rd_skip fails for the same lengths
-src/quic.c:quic_hello_feed:or->and | if (ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0) | an Initial of the other version is protected with that version's keys, so it fails authentication under the flow's keys and is skipped either way
+src/quic.c:next_packet:or->and@3 | if (!rd_vec8(r, &k->dcid) || k->dcid.len > QUIC_CID_MAX || !rd_vec8(r, &scid) || scid.len > QUIC_CID_MAX) | rd_vec8 fails only at the end of the datagram, so the reads that follow fail and the loop stops either way
+src/quic.c:next_packet:gt->ge | if (k->initial && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen))) | a token that ends the datagram leaves no Length field, so the loop stops either way
+src/quic.c:next_packet:or->and | if (k->initial && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen))) | the varint fails only at the end of the datagram; the reads that follow fail and the loop stops either way
+src/quic.c:next_packet:or->and@2 | if (k->initial && (!rd_varint(r, &tlen) || tlen > rd_left(r) || !rd_skip(r, (size_t)tlen))) | tlen > rd_left only guards the size_t cast on 32-bit hosts; rd_skip fails for the same lengths
+src/quic.c:quic_hello_feed:or->and | if (k.ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0) | an Initial of the other version is protected with that version's keys, so it fails authentication under the flow's keys and is skipped either way
 src/vendor/gcm.c:ghash_update:lt->le | size_t n = len < 16 ? len : 16; | len == 16 gives 16 either way
 src/vendor/gcm.c:gctr:lt->le | size_t n = len < 16 ? len : 16; | len == 16 gives 16 either way
 src/vendor/gcm.c:gctr:ge->gt | for (int i = 15; i >= 12 && ++cb[i] == 0; i--) | the carry reaches byte 12 only after 2^24 blocks (256 MB) under one IV; QUIC packets are at most 64 KB
@@ -691,7 +691,7 @@ src/vendor/hkdf.c:hkdf_expand:+1->+0 | uint8_t t[SHA256_DIGEST_LEN + 255 + 1], b
 src/vendor/hkdf.c:hkdf_expand:gt->ge | if (info_len > 255) | info_len == 255 is clamped to 255 either way
 src/vendor/hkdf.c:hkdf_expand:lt->le | size_t n = out_len < SHA256_DIGEST_LEN ? out_len : SHA256_DIGEST_LEN; | out_len == 32 gives 32 either way
 src/quic.c:expand_label:+1->+0 | uint8_t info[2 + 1 + 6 + 16 + 1]; | room for a 16-character label; the longest label used is "quicv2 key" (10), so a buffer one byte shorter is never filled
-src/quic.c:quic_hello_feed:or->and@2 | if (ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0) | a packet for another DCID of the same length is protected with that DCID's keys, so it fails authentication under the flow's keys and is skipped either way (the test with such a DCID passes for both)
+src/quic.c:quic_hello_feed:or->and@2 | if (k.ver != s->version || dcid.len != s->dcid_len || memcmp(rd_ptr(&dcid), s->dcid, dcid.len) != 0) | a packet for another DCID of the same length is protected with that DCID's keys, so it fails authentication under the flow's keys and is skipped either way (the test with such a DCID passes for both)
 src/quicrelay.c:close_fd:lt->le | if (*fd < 0) | not observable: titer's descriptor 0 is stdin, never a flow socket
 src/quicrelay.c:open_sockets:lt->le | if (f->cfd < 0) | not observable: socket() never returns 0, which is stdin
 src/quicrelay.c:open_sock:lt->le | if (fd < 0) { | not observable: socket() never returns 0, which is stdin
@@ -802,7 +802,7 @@ src/priv.c:bound_caps:lt->le | for (int cap = 0; cap < 64; cap++) | the kernel k
 src/priv.c:bound_caps:true->false:2 | return true; | as above: the loop always ends with EINVAL, this return is not reached
 src/priv.c:no_new_privs:false->true | return false; | reached only when prctl(PR_SET_NO_NEW_PRIVS) or PR_CAPBSET_DROP fails, which tests do not provoke
 src/priv.c:priv_drop:false->true:2 | return false; | as above: only when no_new_privs fails
-src/quic.c:quic_hello_feed:or->and | if (!rd_varint(&r, &plen) || plen > rd_left(&r)) | a Length that is too long fails rd_sub just after the same way; one that cannot be read ends the datagram (rd_varint fails only there), so nothing that could be a packet follows
+src/quic.c:next_packet:or->and | if (!rd_varint(r, &plen) || plen > rd_left(r)) | a Length that is too long fails rd_sub just after the same way; one that cannot be read ends the datagram (rd_varint fails only there), so nothing that could be a packet follows
 src/quic.c:quic_retry_scid:lt->le | len < 7) | a Retry of 7 bytes has no room for its tag: refused by the last check either way
 src/quic.c:quic_retry_scid:lt->le | if (dl > QUIC_CID_MAX || len < 7 + dl) | at len == 7 + dl there is no room for the SCID and the tag: refused by the last check either way
 src/proxy.c:px_read:and->or | _Static_assert(_Alignof(udp_dest) >= 8 && _Alignof(conn) >= 8 && _Alignof(lsock) >= 8, | a compile-time assertion that holds: weakening it builds the same program
@@ -815,3 +815,6 @@ src/http_host.c:host_part:+1->+0 | return rb ? (size_t)(rb + 1 - p) : n; | both 
 src/account.c:account_top:gt->ge | for (size_t k = have; k > 1; k--) {     /* heap sort: the last row to the end, largest first */ | at k == 1 the first row is swapped with itself and a heap of none is sifted: nothing changes
 src/util.c:addr_is_local:false->true:2 | return false; | reached only when socket() fails (no descriptors), which tests do not provoke
 src/sysd.c:listen_fds:lt->le | while (k < c->n_listeners && !((c->listeners[k].mode == LM_DNS || c->listeners[k].mode == LM_QUIC) && | the entry after the last listener is zero (no address: no match); with all 32 the read past the array reaches n_listeners in the place of the address family, a count of 32 that is no family of a socket from systemd
+src/quic.c:crypto_same:lt->le | size_t in = off < s->need ? s->need - (size_t)off : 0; | at off == need both give 0: nothing is compared
+src/quic.c:crypto_same:lt->le | return memcmp(s->buf + (in ? off : 0), d, n < in ? n : in) == 0 ? QUIC_MORE : QUIC_MALFORMED; | n == in and in are the same length
+src/quicrelay.c:decide_on:false->true | return false; | reached only when malloc() fails, which tests do not provoke

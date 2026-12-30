@@ -177,13 +177,17 @@ static void records(void)
     free_dead();
 }
 
-/* A protected v1 client Initial under dcid (8 bytes) with a CRYPTO frame of a hello's first bytes
- * and no padding: a datagram well below 1200 bytes that authenticates under its own keys. */
-static size_t small_initial(uint8_t *out, const uint8_t *dcid)
+/* A protected v1 client Initial under dcid (8 bytes): the frames fr, padded until the datagram has
+ * size bytes (0: no padding), and the packet number pn, of which 1 byte is sent. */
+static size_t initial(uint8_t *out, const uint8_t *dcid, unsigned pn, const uint8_t *fr, size_t fl, size_t size)
 {
     static quic_hello_state ks;
-    static const uint8_t fr[] = { 0x06, 0x00, 0x10, 0x01, 0x00, 0x00, 0xed, 0x03, 0x03, 0xeb, 0xf8,
-                                  0xfa, 0x56, 0xf1, 0x29, 0x39, 0xb9, 0x58, 0x4a, 0x38 };
+    static uint8_t pay[2048];
+    enum { HEAD = 1 + 4 + 1 + 8 + 1 + 1 + 2 };
+    memset(pay, 0, sizeof pay);
+    memcpy(pay, fr, fl);
+    if (size)
+        fl = size - HEAD - 1 - 16;
     quic_initial_keys(&ks, QUIC_V1, dcid, 8);
     size_t k = 0;
     out[k++] = 0xc0;                                    /* Initial, packet number of 1 byte */
@@ -193,12 +197,16 @@ static size_t small_initial(uint8_t *out, const uint8_t *dcid)
     k += 8;
     out[k++] = 0;                                       /* no SCID, no token */
     out[k++] = 0;
-    out[k++] = 0x40;                                    /* Length: packet number, frames, tag */
-    out[k++] = (uint8_t)(1 + sizeof fr + 16);
+    out[k++] = (uint8_t)(0x40 | (1 + fl + 16) >> 8);    /* Length: packet number, frames, tag */
+    out[k++] = (uint8_t)(1 + fl + 16);
     size_t pn_off = k;
-    out[k++] = 0;                                       /* packet number 0 */
-    aes128_gcm_seal(&ks.key, ks.iv, out, k, fr, sizeof fr, out + k, out + k + sizeof fr);
-    k += sizeof fr + 16;
+    out[k++] = (uint8_t)pn;
+    uint8_t iv[12];
+    memcpy(iv, ks.iv, 12);
+    iv[11] ^= (uint8_t)pn;
+    iv[10] ^= (uint8_t)(pn >> 8);
+    aes128_gcm_seal(&ks.key, iv, out, k, pay, fl, out + k, out + k + fl);
+    k += fl + 16;
     uint8_t mask[16];
     aes128_encrypt(&ks.hp, out + pn_off + 4, mask);
     out[0] ^= mask[0] & 0x0f;
@@ -206,7 +214,147 @@ static size_t small_initial(uint8_t *out, const uint8_t *dcid)
     return k;
 }
 
+/* one with a CRYPTO frame of a hello's first bytes and no padding: a datagram well below 1200 bytes
+ * that authenticates under its own keys */
+static size_t small_initial(uint8_t *out, const uint8_t *dcid)
+{
+    static const uint8_t fr[] = { 0x06, 0x00, 0x11, 0x01, 0x00, 0x00, 0xed, 0x03, 0x03, 0xeb, 0xf8,
+                                  0xfa, 0x56, 0xf1, 0x29, 0x39, 0xb9, 0x58, 0x4a, 0x38 };
+    return initial(out, dcid, 0, fr, sizeof fr, 0);
+}
+
+/* the connection of the client Initial d is the one decided on */
+static void decided_by(flow *f, const uint8_t *d, size_t n)
+{
+    static quic_hello_state s;
+    tls_hello th;
+    quic_hello_init(&s);
+    CHECK_EQ(quic_hello_feed(&s, d, n, g_scratch, &th), QUIC_OK);
+    CHECK(decide_on(f, &s));
+}
+
 static size_t long_head(uint8_t *p, uint8_t first, const uint8_t *cid, uint8_t n);
+
+/* An Initial under the DCID and version decided on: relayed while it repeats the hello decided on, dropped when it
+ * carries another one or does not open; from the client on a relayed flow, among what was held until the decision, and
+ * under a Retry's connection ID. */
+static void same_id(void)
+{
+    /* proves: F-QUIC-RELAY */
+    static const uint8_t cid[8] = { 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68 };
+    static const uint8_t rcid[8] = { 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
+    static uint8_t gold[2048], hello[4 + 512], first[1200], again[1200], other[1200], shut[1200], got[2048];
+    FILE *fp = fopen("tests/golden/quic-v1-rfc9001.bin", "rb");
+    CHECK(fp != NULL);
+    if (!fp)
+        return;
+    size_t gn = fread(gold, 1, sizeof gold, fp);
+    fclose(fp);
+    static quic_hello_state s;
+    tls_hello th;
+    quic_hello_init(&s);
+    CHECK_EQ(quic_hello_feed(&s, gold, gn, g_scratch, &th), QUIC_OK);
+    CHECK(s.need == 0xf1 && !strcmp(th.sni, "example.com"));
+    hello[0] = 0x06;                                   /* CRYPTO, offset 0, 241 bytes */
+    hello[1] = 0;
+    hello[2] = 0x40;
+    hello[3] = 0xf1;
+    memcpy(hello + 4, s.buf, s.need);
+    size_t hl = 4 + s.need, name = 0;
+    while (memcmp(hello + name, "example.com", 11))
+        name++;
+    /* under each ID: the hello, the hello in a packet of its own, another name, a packet that does not open: its
+     * number is 256, sent as 0, which a server that has read number 255 completes and titer does not */
+    for (int retry = 0; retry < 2; retry++) {
+        const uint8_t *id = retry ? rcid : cid;
+        initial(first, id, 0, hello, hl, 1200);
+        initial(again, id, 1, hello, hl, 1200);
+        initial(shut, id, 256, hello, hl, 1200);
+        memcpy(hello + name, "badsite.com", 11);
+        initial(other, id, 1, hello, hl, 1200);
+        memcpy(hello + name, "example.com", 11);
+        int sp[2];
+        CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+        flow *f = calloc(1, sizeof *f);
+        f->sfd = sp[0];
+        f->state = F_RELAY;
+        f->peer = v4("10.1.0.2", 5000);
+        f->held_tail = &f->held;
+        str_copy(f->host, "example.com");
+        size_t sent = 0;
+        if (retry) {
+            static uint8_t c0[1200];
+            initial(c0, cid, 0, hello, hl, 1200);
+            decided_by(f, c0, 1200);
+            f->rqs = malloc(sizeof *f->rqs);
+            quic_hello_init(f->rqs);
+            f->rdcid_len = 8;
+            memcpy(f->rdcid, rcid, 8);
+            /* a hello of two datagrams, and between them a packet that does not open: held, then dropped */
+            static uint8_t p1[1200], p2[1200], half[4 + 512];
+            half[0] = 0x06, half[1] = 0, half[2] = 0x40, half[3] = 100;
+            memcpy(half + 4, s.buf, 100);
+            initial(p1, rcid, 0, half, 104, 1200);
+            half[1] = 0x40, half[2] = 100, half[3] = 0x40, half[4] = 0xf1 - 100;
+            memcpy(half + 5, s.buf + 100, 0xf1 - 100);
+            initial(p2, rcid, 1, half, 5 + 0xf1 - 100, 1200);
+            from_client(f, p1, 1200);
+            from_client(f, shut, 1200);
+            CHECK(f->rqs && f->n_held == 2 && recv(sp[1], got, sizeof got, MSG_DONTWAIT) < 0);
+            from_client(f, p2, 1200);
+            CHECK(!f->rqs && !f->rdcid_len && !f->n_held && !memcmp(f->dcid, rcid, 8));
+            CHECK(recv(sp[1], got, sizeof got, MSG_DONTWAIT) == 1200 && !memcmp(got, p1, 1200));
+            CHECK(recv(sp[1], got, sizeof got, MSG_DONTWAIT) == 1200 && !memcmp(got, p2, 1200));
+            sent = 3 * 1200;
+        } else
+            decided_by(f, first, 1200);
+        CHECK(f->hello_len == 0xf1 && !memcmp(f->hello, s.buf, 0xf1));
+        const uint8_t *go[] = { first, other, again, shut, first, other };
+        for (int i = 0; i < 6; i++) {
+            from_client(f, go[i], 1200);
+            bool on = go[i] == first || go[i] == again;
+            ssize_t g = recv(sp[1], got, sizeof got, MSG_DONTWAIT);
+            CHECK(on ? g == 1200 && !memcmp(got, go[i], 1200) : g < 0);
+        }
+        CHECK_EQ(f->up, sent + 6 * 1200);              /* the dropped ones counted, as ever */
+        close(sp[0]);
+        close(sp[1]);
+        free(f->hello);
+        free(f);
+    }
+}
+
+/* a datagram of the non-blocking socket fd, waited for up to ms: FreeBSD and OpenBSD deliver loopback UDP through a
+ * queue of the kernel (netisr), not within the sender's call as Linux does; -1 when none came */
+static ssize_t recv_wait(int fd, void *b, size_t n, int ms)
+{
+    struct pollfd pf = { .fd = fd, .events = POLLIN };
+    return poll(&pf, 1, ms) == 1 ? recv(fd, b, n, 0) : -1;
+}
+
+/* held until the decision, unread (during a lookup): the same */
+static void same_id_held(flow *f, int srv)
+{
+    static uint8_t gold[2048], d[1200], got[2048];
+    static const uint8_t frame[] = { 0x06, 0x00, 0x04, 0x01, 0x00, 0x00, 0xee };   /* a hello of another length */
+    FILE *fp = fopen("tests/golden/quic-v1-rfc9001.bin", "rb");
+    CHECK(fp != NULL);
+    size_t n = fp ? fread(gold, 1, sizeof gold, fp) : 0;
+    if (fp)
+        fclose(fp);
+    tls_hello th;
+    CHECK_EQ(quic_hello_feed(f->qs, gold, n, g_scratch, &th), QUIC_OK);
+    initial(d, f->qs->dcid, 3, frame, sizeof frame, sizeof d);
+    from_client(f, gold, n);
+    from_client(f, d, sizeof d);
+    from_client(f, gold, n);
+    CHECK(f->n_held == 3 && f->up == 0);
+    decided(f, NULL);
+    CHECK(f->state == F_RELAY && f->up == 2 * n + sizeof d && !f->n_held);
+    for (int i = 0; i < 2; i++)
+        CHECK(recv_wait(srv, got, sizeof got, 1000) == (ssize_t)n && !memcmp(got, gold, n));
+    CHECK(recv_wait(srv, got, sizeof got, 100) < 0);
+}
 
 static void other_connection(void)
 {
@@ -223,9 +371,8 @@ static void other_connection(void)
     flow f;
     memset(&f, 0, sizeof f);
     CHECK(new_connection(&f, d, n));                   /* a flow decided as plain UDP: any QUIC Initial */
-    f.dcid_len = 8;
-    memcpy(f.dcid, rfc_dcid, 8);
-    f.version = QUIC_V1;
+    decided_by(&f, d, n);
+    CHECK(f.dcid_len == 8 && !memcmp(f.dcid, rfc_dcid, 8) && f.version == QUIC_V1);
     CHECK(!new_connection(&f, d, n));                  /* the connection decided on */
     f.version = QUIC_V2;
     CHECK(new_connection(&f, d, n));                   /* its DCID in another version: another connection */
@@ -328,6 +475,7 @@ static void other_connection(void)
     if (fp)
         fclose(fp);
     CHECK(n2 >= QUIC_MIN_DGRAM && d2[5] == 8 && !memcmp(d2 + 6, rfc_dcid, 8));
+    free(r->hello);
     memset(r, 0, sizeof *r);
     r->sfd = sp[0];
     r->state = F_RELAY;
@@ -355,7 +503,9 @@ static void other_connection(void)
     CHECK(g1 == (ssize_t)n && g2 < 0);                 /* the v1 hello alone reached the server */
     close(sp[0]);
     close(sp[1]);
+    free(r->hello);
     free(r);
+    free(f.hello);
 }
 
 /* a long header up to the DCID: v1, the DCID of n bytes */
@@ -491,13 +641,6 @@ static void holds(void)
  * a client Initial of another connection among them (sent while the hello was read, or during a
  * lookup) is dropped, the rest is sent in order. */
 
-/* a datagram of the non-blocking socket fd, waited for up to ms: FreeBSD and OpenBSD deliver loopback UDP through a
- * queue of the kernel (netisr), not within the sender's call as Linux does; -1 when none came */
-static ssize_t recv_wait(int fd, void *b, size_t n, int ms)
-{
-    struct pollfd pf = { .fd = fd, .events = POLLIN };
-    return poll(&pf, 1, ms) == 1 ? recv(fd, b, n, 0) : -1;
-}
 static void decision(void)
 {
     /* proves: F-QUIC-RELAY */
@@ -548,9 +691,9 @@ static void decision(void)
     f = flow_new(1, &p, &o, &o);
     CHECK(f != NULL);
     if (f) {
-        f->qs->version = QUIC_V1;
-        f->qs->dcid_len = 8;
-        memcpy(f->qs->dcid, ocid, 8);
+        tls_hello th;
+        CHECK_EQ(quic_hello_feed(f->qs, other, on, g_scratch, &th), QUIC_OK);
+        CHECK(f->qs->dcid_len == 8 && !memcmp(f->qs->dcid, ocid, 8));
         f->proto = P_QUIC;
         f->dst = sa;
         f->state = F_RESOLVE;
@@ -574,9 +717,9 @@ static void decision(void)
             if (i >= 2)
                 odd[i][6] ^= 0x55;                      /* another DCID */
         }
-        f->qs->version = QUIC_V1;
-        f->qs->dcid_len = 8;
-        memcpy(f->qs->dcid, ocid, 8);
+        tls_hello th;
+        CHECK_EQ(quic_hello_feed(f->qs, other, on, g_scratch, &th), QUIC_OK);
+        CHECK(f->qs->dcid_len == 8 && !memcmp(f->qs->dcid, ocid, 8));
         f->proto = P_QUIC;
         f->dst = sa;
         f->state = F_RESOLVE;
@@ -595,6 +738,16 @@ static void decision(void)
         CHECK(f->state == F_RELAY && f->up == 5 * on + sn && !f->n_held);
         from_client(f, sm, sn);                         /* after the decision: dropped as well */
         CHECK(recv_wait(srv, got, sizeof got, 100) < 0 && f->up == 5 * on + 2 * sn);
+        flow_free(f, NULL);
+        free_dead();
+    }
+    f = flow_new(1, &p, &o, &o);
+    CHECK(f != NULL);
+    if (f) {
+        f->proto = P_QUIC;
+        f->dst = sa;
+        f->state = F_RESOLVE;
+        same_id_held(f, srv);
         flow_free(f, NULL);
         free_dead();
     }
@@ -926,6 +1079,7 @@ int main(void)
     addresses();
     records();
     other_connection();
+    same_id();
     retries();
     holds();
     decision();
