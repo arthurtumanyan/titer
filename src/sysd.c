@@ -87,8 +87,8 @@ int sysd_notify_fd(void)
 
 void sysd_handover(pid_t pid)
 {
-    char m[32];
-    snprintf(m, sizeof m, "MAINPID=%ld", (long)pid);
+    char m[48];                                    /* one message: from the next on systemd listens to pid alone */
+    snprintf(m, sizeof m, "MAINPID=%ld%s", (long)pid, g_watchdog_ms ? "\nWATCHDOG=1" : "");
     sysd_notify(m);
     int fd = atomic_exchange(&g_notify, -1);       /* signals reach only this (the main) thread */
     if (fd >= 0)

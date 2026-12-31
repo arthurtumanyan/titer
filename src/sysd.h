@@ -25,7 +25,8 @@ void sysd_init(void);
 void sysd_notify(const char *msg);
 
 /* A binary upgrade. sysd_notify_fd: the connection, for the new process (-1: none);
- * sysd_handover: tells systemd that pid is the main process now, and sends nothing more. */
+ * sysd_handover: tells systemd that pid is the main process now, with WATCHDOG=1, which starts the watchdog's
+ * time anew (MAINPID= alone does not), and sends nothing more. */
 int sysd_notify_fd(void);
 void sysd_handover(pid_t pid);
 

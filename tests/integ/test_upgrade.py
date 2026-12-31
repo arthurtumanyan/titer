@@ -898,8 +898,8 @@ if netlab.LINUX:
     new = upgrade(len(err_text()), lambda: p.send_signal(signal.SIGUSR2))
     got = notes(1.0)
     first = [(pid, m) for pid, m in got if m != "WATCHDOG=1"]
-    check("... after SIGUSR2 the old one sends MAINPID=<new pid> and nothing else; the new one sends no READY=1",
-          first == [(p.pid, f"MAINPID={new}")], got)
+    check("... after SIGUSR2 the old one sends MAINPID=<new pid>, which starts the watchdog's time anew, and nothing "
+          "else; the new one sends no READY=1", first == [(p.pid, f"MAINPID={new}\nWATCHDOG=1")], got)
     check("... the new one sends WATCHDOG=1 (WATCHDOG_PID is not passed on)",
           sum(1 for pid, m in got if (pid, m) == (new, "WATCHDOG=1")) >= 2, got)
     check("... the old one no more", not any(pid == p.pid and m == "WATCHDOG=1" for pid, m in got[got.index(first[0]):]),
@@ -908,6 +908,13 @@ if netlab.LINUX:
     os.kill(new, signal.SIGTERM)
     got = note("STOPPING=1")
     check("... SIGTERM to the new one: it sends STOPPING=1", got is not None and got[0] == new and gone(new) == 0, got)
+
+    p = start("", (), dict(NOTIFY_SOCKET=NOTIFY, WATCHDOG_USEC="20000000"))
+    note("READY=1")
+    new = upgrade(len(err_text()), lambda: p.send_signal(signal.SIGUSR2))
+    got = notes(2.5)
+    check("WatchdogSec=20s: the new one sends its first WATCHDOG=1 within 2.5 s, not after 10 s",
+          (new, "WATCHDOG=1") in got and p.wait(5) == 0 and stop_pid(new) == 0, got)
 
     p = start("", (), dict(NOTIFY_SOCKET=NOTIFY))
     note("READY=1")

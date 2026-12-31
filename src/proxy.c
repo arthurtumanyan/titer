@@ -5563,11 +5563,14 @@ int proxy_run(const config *c)
         log_error("cannot start the reader of the forward drops; firewall_forward deny drops are not counted");
 #endif
     log_info("started %u worker(s), %u listener(s)", g_nw, c->n_listeners);
+    bool upgraded = upgrade_inherited();        /* upgrade_ready forgets it */
     upgrade_ready();
     /* the main thread: joins the workers as they exit, starts a binary upgrade when asked, and is
      * the watchdog: alive when every worker that still runs answers a ping (a worker stuck in a
      * loop or a lock answers nothing, and systemd restarts titer) */
     uint64_t wd = sysd_watchdog_ms(), next = wd ? mono_ms() + wd : 0;
+    if (wd > 1000 && upgraded)          /* the titer before may be one that did not start the watchdog's time anew */
+        next -= wd - 1000;
     for (uint32_t joined = 0; joined < g_nw;) {
         uint64_t now = mono_ms(), left = upgrade_left_ms();
         uint64_t t = next ? (next > now ? next - now : 0) : UINT64_MAX;

@@ -229,6 +229,13 @@ pid = newpid
 time.sleep(2.5)
 check("WatchdogSec=2s: the new titer is still running after 2.5 s (its WATCHDOG=1 reaches systemd)",
       prop(f"{NAME}.service", "MainPID") == pid and prop(f"{NAME}.service", "NRestarts") == "0")
+for _ in range(8):                            # none lives the 1 s after which a started titer sends its first WATCHDOG=1
+    before = pid
+    sctl("kill", "--kill-whom=main", "--signal=SIGUSR2", f"{NAME}.service")
+    pid = wait_for(lambda: (q := prop(f"{NAME}.service", "MainPID")) not in ("0", before) and q, 5) or pid
+    time.sleep(0.4)
+check("eight binary upgrades in a row, each process replaced before its first WATCHDOG=1 is due: no watchdog restart",
+      pid != before and prop(f"{NAME}.service", "NRestarts") == "0" and not logged("Watchdog timeout"), journal()[-600:])
 os.kill(int(pid), 19)                         # SIGSTOP: nothing answers any more
 new = wait_for(lambda: (q := prop(f"{NAME}.service", "MainPID")) not in ("0", pid) and
                prop(f"{NAME}.service", "ActiveState") == "active" and q, 10)

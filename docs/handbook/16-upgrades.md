@@ -566,6 +566,8 @@ titer: once the cause is fixed (titer -t as titer's user names it), systemctl --
 
 (the output of tests/integ/test_systemd.py, which runs those lines of the package against the shipped unit under a user's systemd, `TITER_SHOW_UPGRADE=1`, with a titer.conf the new process refuses; a packaged node names `titer.service` and `systemctl restart`.)
 
+**Two upgrades in a row** need no pause between them under systemd: the hand-over starts the 20 s of `WatchdogSec=` anew, and the new process gives its first sign of life after 1 s. In packages up to 1.1.1-98 neither is so: several upgrades between such versions within 20 s can end in `Watchdog timeout (limit 20s)!`, a restart that cuts the open connections.
+
 **A changed unit** is the exception under systemd. The binary upgrade keeps what systemd fixed at the unit's start: its sandbox (`RestrictAddressFamilies=`, `SystemCallFilter=`, `ProtectSystem=` ...), capabilities, limits and environment; the new process inherits them from the old one. Every start of `titer.service` and `titer@NAME.service` therefore records the unit files it was made from: its `ExecStartPost=` writes a hash of the unit file and its drop-ins (`FragmentPath` and `DropInPaths`, the administrator's own drop-ins included), with the unit's invocation id, to `/run/titer-unit/UNIT`. After `systemctl daemon-reload` the package scripts compare that record with the files installed now, for each running unit:
 
 | Record against the installed unit files | What the package does |
