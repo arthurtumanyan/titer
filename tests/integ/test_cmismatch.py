@@ -65,6 +65,9 @@ open(hosts, "w").write("127.0.0.1 localhost\n")
 open(rconf, "w").write("nameserver 10.2.0.2\noptions timeout:5 attempts:1\n")
 netlab.etc_file(hosts, "/etc/hosts")
 netlab.etc_file(rconf, "/etc/resolv.conf")
+nss = os.path.join(work, "nsswitch.conf")                       # not the host's systemd-resolved, whose socket is reached
+open(nss, "w").write("hosts: files dns\n")                     # from every network namespace
+netlab.etc_file(nss, "/etc/nsswitch.conf")
 
 cert, key = os.path.join(work, "srv.crt"), os.path.join(work, "srv.key")
 netlab.sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",

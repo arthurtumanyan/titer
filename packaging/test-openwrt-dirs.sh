@@ -46,7 +46,8 @@ t_ok() { n=$((n + 1)); echo "ok   $*"; }
 t_bad() { n=$((n + 1)); echo "FAIL $*"; fail=$((fail + 1)); }
 t_check() { name=$1; shift; if "$@" > /tmp/out 2>&1; then t_ok "$name"; else t_bad "$name"; sed 's/^/     /' /tmp/out; fi; }
 as_nobody() { setpriv --reuid=65534 --regid=65534 --clear-groups "$@"; }
-owner_mode() { set -- $(ls -ld "$1"); echo "$3 $1"; }
+# the owner and the 10 letters of the mode: ls -l adds a marker to them on some systems (SELinux ".", an ACL "+")
+owner_mode() { set -- $(ls -ld "$1"); printf '%s %.10s\n' "$3" "$1"; }
 logger() { :; }                                     # no syslog here
 
 mkdir -m 1777 /tmp /var                             # OpenWrt: /var is /tmp
