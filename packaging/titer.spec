@@ -5,7 +5,7 @@
 # make install; rpm's own post-install step moves the debug information into titer-debuginfo and the sources it
 # names into titer-debugsource, and leaves the installed binary without it.
 Name:           titer
-Version:        1.1.1
+Version:        1.1.2
 Release:        1%{?dist}
 Summary:        Hostname-aware traffic router and proxy that never decrypts
 License:        AGPL-3.0-only
@@ -306,6 +306,10 @@ fi
 %dir %attr(0750,titer,titer) %{_localstatedir}/log/titer
 
 %changelog
+* Sat Jan 02 2027 Arthur Tumanyan <arthurtumanyan@gmail.com> - 1.1.2-1
+- Security fixes: TCP urgent data in the relay, a second ClientHello over TCP, client Initials that quic listeners left unread.
+- Fixes: name lookups through systemd 262 under seccomp, binary upgrades within seconds under systemd, memory after a reload of lists.
+
 * Fri Dec 25 2026 Arthur Tumanyan <arthurtumanyan@gmail.com> - 1.1.1-1
 - Fixes of the tests and documentation examples of 1.1.0 for other build systems; titer itself is unchanged.
 

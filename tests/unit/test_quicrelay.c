@@ -301,7 +301,7 @@ static void relayed_end(flow *f, int sp[2])
 }
 
 /* The client's Initials after the server's first packet: under the server's connection ID, with the keys of the
- * connection decided on. Read as those under the ID decided on are; then the second ClientHello, which follows a TLS
+ * connection decided on. They are read as those under the ID decided on; then the second ClientHello, which follows a TLS
  * HelloRetryRequest: relayed when it asks for what the first one did. */
 static void server_id(void)
 {

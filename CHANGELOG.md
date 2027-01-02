@@ -1,11 +1,27 @@
 # Changelog
 
-## Unreleased
+## 1.1.2
+
+Security and bug fixes, no new features. An update is recommended for every installation that relays connections, and above all for those with a quic listener.
+
+### Before the upgrade
+
+- **With `seccomp yes`, the first start of 1.1.2 is a restart.** The system call filter changed, so a binary upgrade from an older titer that runs with `seccomp yes` is refused once (titer.conf(5) `seccomp`).
 
 ### Security
 
-- quic listeners read every Initial a client sends on a relayed flow. One under the connection ID and version decided on goes on only when it repeats the ClientHello the rules decided on, byte for byte; before, it went on unread, and a client made for it could reach a name the rules deny. Setups without a quic listener are not concerned. Ordinary clients see no difference.
-- quic listeners read a client's Initials under a connection ID shorter than 8 bytes, which a server may choose for its Retry. A client of such a server now gets through at once, and an Initial with another name under such an ID is dropped.
+- Relay (Linux): a byte sent as TCP urgent data no longer makes a worker use a whole CPU core, nor stops the connection or cuts off its end. Any client allowed to connect, or a server, could cause this. What follows the byte is now relayed; the urgent byte itself is not.
+- TLS over TCP: a second ClientHello, which a server may ask for (TLS HelloRetryRequest), goes on only with the server name, the ALPN protocols and the ECH extension of the first, the one the rules decided on; otherwise the connection is closed (`bad-hello`). Before, a client made for it could name an allowed host first and a denied one second, with a server that takes the change. Clients that follow the TLS standard notice nothing.
+- quic listeners: every Initial a client sends on a flow relayed as QUIC is read, also under the connection ID the server chose. It goes on only when it repeats the ClientHello the rules decided on, byte for byte; a second ClientHello goes on only with the server name, the ALPN protocols and the ECH extension of the first. A flow decided as plain UDP relays no QUIC Initial of version 1 or 2, one behind a packet of another version excepted. Before, such Initials went on unread, and a client made for it could reach a name the rules deny. Setups without a quic listener are not concerned.
+- quic listeners: a client's Initials under a connection ID shorter than 8 bytes, which a server may choose for its Retry, are read. A client of such a server now gets through at once, and an Initial with another name under such an ID is dropped.
+- quic listeners: a datagram with a QUIC packet of version 1 or 2 whose header cannot be read (cut short, a connection ID of more than 20 bytes, a length beyond the datagram) is dropped. Before, such a packet and what came behind it in the datagram went on unread.
+
+### Fixed
+
+- With `seccomp yes`, titer no longer stops at its first lookup of a name, user or group on hosts whose name service uses nss-resolve or nss-systemd of systemd 262, such as Fedora 45.
+- Binary upgrades that follow each other within seconds no longer end in a watchdog restart under systemd, which cut the open connections.
+- The memory of the rules and lists a reload replaces is given back to the system once no connection uses them (Linux with glibc).
+- The lists of a rule with `hostlist` are searched after the rule's other conditions, so that lists in rules of other listeners no longer slow every DNS query.
 
 ## 1.1.1
 

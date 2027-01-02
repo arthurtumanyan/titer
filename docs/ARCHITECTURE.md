@@ -95,7 +95,7 @@ Sizes are those of an x86_64 build (`sizeof` from its debug information); other 
 | connection waiting for its hello | 2176 bytes of state (`conn`) and a `hello_max` buffer (16704 bytes by default) | one socket |
 | relayed connection | 2176 bytes (with the login and the hello's facts for the records); the hello buffer is freed once its bytes are sent | two sockets (their buffers as `tcp_rmem`/`tcp_wmem` tune them) and two pipes, whose pages (at most 64 KiB each) are held only while data waits in them |
 | connection with `header` rules | as above, plus a 16 KiB read buffer for the request body and a `hello_max` buffer while the response head is read | as above |
-| quic flow | 1336 bytes (`flow`) and, for QUIC, its ClientHello (mostly below 2 KB); while the hello is read, 9752 more (`quic_hello_state`) and again after a second hello (TLS HelloRetryRequest) and the held datagrams (at most 16, 64 KiB) | two connected UDP sockets |
+| quic flow | 1264 bytes (`flow`) and, for QUIC, its ClientHello (mostly below 2 KB); while the hello is read, 9752 more (`quic_hello_state`) and again after a second hello (TLS HelloRetryRequest) and the held datagrams (at most 16, 64 KiB) | two connected UDP sockets |
 | SOCKS5 UDP association | 7040 bytes (`udp_assoc`), with up to 16 destinations | one UDP socket per destination |
 | rule | 224 bytes (`rule_t`), 40 bytes of run-time counters, its lists (16 bytes a host pattern, 392 an upstream) and its text (about 30 bytes) | |
 | host list name | about 50 bytes (8-byte slot, table at most half full, the name in an arena) | |

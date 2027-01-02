@@ -87,7 +87,7 @@ static const int upgrade_calls[] = {
 #define N_CALLS (sizeof calls / sizeof calls[0] + sizeof upgrade_calls / sizeof upgrade_calls[0] + sizeof nss_calls / sizeof nss_calls[0])
 /* timerfd_create and timerfd_settime (timerfd_settime64 on 32-bit ones) are made by systemd's nss-systemd (systemd
  * 262) for the timeout of its question to systemd-userdbd, in getpwnam, getpwuid and getgrgid of a user or group no
- * file holds (titer: owner_hint at a reload when it runs as root, the panel's file list). Refused with an error,
+ * file holds (titer: owner_hint at a reload when it runs as root). Refused with an error,
  * the module connects but never asks, and a user only systemd knows is not found; refused with a stop, titer stops
  * (gdb catch syscall, 26 December 2026). They make and arm a timer descriptor and nothing else; the alarm clocks
  * need CAP_WAKE_ALARM, which titer does not keep after its user switch. Compared after every other list, so the calls of those lists

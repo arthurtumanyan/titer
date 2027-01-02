@@ -34,7 +34,7 @@ The same titer runs on a server, in a container, in a Kubernetes pod and on a ro
 |---|---|---|
 | relayed connection | 2176 bytes of state (2548 bytes measured per open connection) | two sockets and two pipes; pipe pages only while data waits |
 | connection waiting for its hello | the same and a `hello_max` buffer (16704 bytes by default) | one socket |
-| quic flow | 1336 bytes; 9752 more while its hello is read, and again after a second hello (TLS HelloRetryRequest) | two UDP sockets |
+| quic flow | 1264 bytes; 9752 more while its hello is read, and again after a second hello (TLS HelloRetryRequest) | two UDP sockets |
 | host list name | a list of a million names: 42.7 MiB | |
 | rule | 447 bytes per host rule, its text included | |
 
